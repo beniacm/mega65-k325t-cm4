@@ -305,7 +305,7 @@ class Daemon:
 
     # ---- cores (flash slots: 0 = MEGA65 at 0x000000, 1 = C64 or Amiga at 0x800000)
     CORE_IDS = {"mega65": 1, "c64": 2, "amiga": 3}
-    CORE_NAMES = {1: "mega65", 2: "c64", 3: "amiga"}
+    CORE_NAMES = {1: "mega65", 2: "c64", 3: "amiga", 4: "vixen32"}
     # cores whose bitstream shows the Rockchip's picture (linux_fb behind the VIDEO register 0x70).
     # The bridge reports no such capability: STATUS 59 echoes the VIDEO register in every build,
     # and STATUS 60..71 carry other diagnostics in other cores (the Amiga's VIDEO register even
@@ -905,7 +905,8 @@ class Daemon:
                     self.CORE_NAMES.get(c, c),
                     "as dedicated keys + RSHIFT/cursor matrix" if self.inp.matrix_cursor
                     else "as dedicated keys only",
-                    ", Amiga key map + mouse" if self.inp.amiga else ""), flush=True)
+                    ", Amiga key map + mouse" if self.inp.amiga else
+                    ", Amiga mouse" if self.inp.qmouse else ""), flush=True)
         if self.rtc_due and time.time() >= self.rtc_due:
             self.rtc_write()
         changed, wait = self.inp.maintain(time.monotonic())   # hot-plug, mouse rate limit

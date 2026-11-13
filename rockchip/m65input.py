@@ -399,6 +399,7 @@ class InputHub:
         self.amiga_kbd = "amiga"            # its keyboard mode (m65d from the shell): "amiga" =
                                             # positional (AMIGA_KEYMAP), "mega65" = AMIGA_M65_KEYMAP
         self.latched = {}                   # keycode -> (names, drops the PC Shift), MEGA65 mode
+        self.qmouse = False                 # Amiga-style mouse (counters, port 1): Amiga, VIXEN-32
         self.actions = []                   # system-key actions for m65d (reset / core switch)
         self.linux_focus = False            # keyboards released to Linux (view linux)
         self.lead = {}                      # keycode -> press time (modifier-first combos)
@@ -777,20 +778,25 @@ class InputHub:
             mode, "positional" if mode == "amiga" else "MEGA65 legends"))
 
     def set_core(self, core_id):
-        """the running core (rk_bridge core id): 2 C64 and 3 Amiga read the cursor up/left keys
-        as dedicated keys only; 3 = Amiga: AMIGA_KEYMAP + quadrature mouse"""
-        self.matrix_cursor = core_id not in (2, 3)
+        """the running core (rk_bridge core id): 2 C64, 3 Amiga and 4 VIXEN-32 (M2M) read the
+        cursor up/left keys as dedicated keys only; 3 = Amiga: AMIGA_KEYMAP + quadrature mouse;
+        4 = VIXEN-32: the MEGA65 key map + the Amiga mouse (counters, port 1; VIXEN-32 decodes
+        an Amiga mouse on its port 1)"""
+        self.matrix_cursor = core_id not in (2, 3, 4)
         amiga = core_id == 3
+        qmouse = core_id in (3, 4)
         if amiga != self.amiga:
             self.amiga = amiga
             self.caps = self.restore = False
+        if qmouse != self.qmouse:
+            self.qmouse = qmouse
             for a in (self.ax, self.ay):
                 a.rate, a.burst, a.backlog = ((AMIGA_MOUSE_RATE, AMIGA_MOUSE_BURST, AMIGA_MOUSE_BACKLOG)
-                                              if amiga else (MOUSE_RATE, MOUSE_BURST, MOUSE_BACKLOG))
+                                              if qmouse else (MOUSE_RATE, MOUSE_BURST, MOUSE_BACKLOG))
 
     def _mouse_port(self):
-        # C64: 1351 on port 2; Amiga: mouse on port 1, joystick on port 2 (like an A500)
-        if self.amiga:
+        # C64: 1351 on port 2; Amiga / VIXEN-32: mouse on port 1, joystick on port 2 (like an A500)
+        if self.qmouse:
             return 2 if self.joy_swap else 1
         return 1 if self.joy_swap else 2
 
@@ -800,7 +806,7 @@ class InputHub:
         j = {1: 0, 2: 0}
         for p in self.pads:
             j[(3 - p.port) if self.joy_swap else p.port] |= p.joy()
-        if self.amiga:                      # Amiga: buttons travel with the counters (pots())
+        if self.qmouse:                     # Amiga mouse: buttons travel with the counters (pots())
             return j[1], j[2]
         btn = set().union(*(m.buttons for m in self.mice)) if self.mice else set()
         mb = (0x10 if BTN_LEFT in btn or self.script_buttons & 1 else 0) | \
@@ -820,8 +826,9 @@ class InputHub:
         """SID values (pot1 x, pot1 y, pot2 x, pot2 y); $FF = nothing connected.
         1351 proportional mode: bits 6..1 = position mod 64, bit 0 = noise (0 here).
         Amiga core: X position, Y position (increasing = down), buttons active low (b0 left,
-        b1 right, b2 middle), $01 = mouse on port 2 / $00 = port 1 (AExp K325T amiga_mouse.vhd)."""
-        if self.amiga:
+        b1 right, b2 middle), $01 = mouse on port 2 / $00 = port 1 (AExp K325T amiga_mouse.vhd);
+        the same for VIXEN-32 (core id 4)."""
+        if self.qmouse:
             btn = set().union(*(m.buttons for m in self.mice)) if self.mice else set()
             b = ((1 if BTN_LEFT in btn or self.script_buttons & 1 else 0) |
                  (2 if BTN_RIGHT in btn or self.script_buttons & 2 else 0) |
