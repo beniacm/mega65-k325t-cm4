@@ -312,6 +312,8 @@ class Daemon:
         return " ".join(out)
 
     # ---- cores (flash slots: 0 = MEGA65 at 0x000000, 1 = C64 or Amiga at 0x800000)
+    key_ctrl = 0     # class default too: test fixtures build a Daemon with __new__
+
     CORE_IDS = {"mega65": 1, "c64": 2, "amiga": 3}
     CORE_NAMES = {1: "mega65", 2: "c64", 3: "amiga", 4: "vixen32"}
     # cores whose bitstream shows the Rockchip's picture (linux_fb behind the VIDEO register 0x70).
