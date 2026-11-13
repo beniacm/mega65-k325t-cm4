@@ -176,6 +176,7 @@ class Daemon:
         print("m65d: rk_bridge %s v%d" % ("found" if st["magic"] == b"Me" else "NOT found", st["ver"]),
               flush=True)
         self.ctrl = 0
+        self.key_ctrl = 0               # scripted dedicated cursor up / left (queue_keys)
         self.ja = self.jb = 0
         self.cols = [0] * 9
         self.input_dirty = True
@@ -214,7 +215,7 @@ class Daemon:
         if self.input_dirty:
             pcols = self.inp.matrix()
             pj1, pj2 = self.inp.joysticks()
-            ctrl = self.ctrl | self.inp.ctrl_bits()
+            ctrl = self.ctrl | self.key_ctrl | self.inp.ctrl_bits()
             cols = [a | b for a, b in zip(self.cols, pcols)]
             if self.lx is not None:
                 # the Amiga menu owns the keyboard while it is open; the open key never reaches
@@ -247,6 +248,11 @@ class Daemon:
 
     def queue_keys(self, combos, hold=0.06, gap=0.04):
         for combo in combos:
+            if combo == "UP" or combo == "LEFT":
+                # the MEGA65 keyboard's own cursor up / left keys (INPUT ctrl b4 / b5), as a real
+                # USB key gives them to cores that read them (C64, Amiga, VIXEN-32)
+                self.keyq += [(hold, [0] * 9, 0x10 if combo == "UP" else 0x20), (gap, [0] * 9)]
+                continue
             mods = [k for k in combo if k in MODIFIERS]
             cols, mcols = [0] * 9, [0] * 9
             for c, r in combo:
@@ -263,7 +269,9 @@ class Daemon:
 
     def run_keys(self, now):
         if self.keyq and now >= self.key_until:
-            dur, cols = self.keyq.pop(0)
+            item = self.keyq.pop(0)
+            dur, cols = item[0], item[1]
+            self.key_ctrl = item[2] if len(item) > 2 else 0
             self.cols = cols
             self.input_dirty = True
             self.key_until = now + dur
@@ -819,7 +827,10 @@ class Daemon:
             return "ok"
         if cmd == "key":
             hold = int(a[1]) / 1000.0 if len(a) > 1 else 0.06
-            self.queue_keys([key_combo(a[0])], hold=hold)
+            if a[0].upper() in ("UP", "LEFT") and not self.inp.matrix_cursor:
+                self.queue_keys([a[0].upper()], hold=hold)   # the dedicated key
+            else:
+                self.queue_keys([key_combo(a[0])], hold=hold)
             return "ok"
         if cmd in ("type", "typecase"):
             text = rest.replace("\\n", "\n")
