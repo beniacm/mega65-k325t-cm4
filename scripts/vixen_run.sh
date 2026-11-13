@@ -3,14 +3,19 @@
 # only, nothing written to the flash), then the bootstrap loads /VIXEN-32/BOOT.BIN from the card
 # image and EhBASIC comes up.  m65d recognises the core by itself (bridge core id 4: MEGA65 key
 # map, Amiga mouse on port 1, first pad on port 2) within ~0.25 s.
-#   scripts/vixen_run.sh [bitstream]
-# Default bitstream: the M2 reference build, ext/vixen32/logs/build4/vixen32_k325t_cm4_radxacm3.bit.
+#   scripts/vixen_run.sh [b5|b4|bitstream]
+# b5 (default): build 5 = v0.76 + parity batch 1 (reset returns to BASIC, TEMP, blitter queue, ...);
+# b4: build 4 = the M2 reference, exactly v0.76.  Both under ext/vixen32/logs/buildN/.
 # The bitstream is for the Radxa CM3 module only: the script uses that rig's JTAG cable and refuses
 # any other target.  Back to the MEGA65 core: Ctrl+Alt+F1 on the USB keyboard, or
 #   M65_HOST=192.168.1.215 scripts/m65ctl.py core mega65     (warm boot into flash slot 0)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIT="$(realpath "${1:-$HOME/projects/mega65/ext/vixen32/logs/build4/vixen32_k325t_cm4_radxacm3.bit}")"
+case "${1:-}" in
+  ""|b5) BIT="$HOME/projects/mega65/ext/vixen32/logs/build5/vixen32_k325t_cm4_radxacm3.bit" ;;  # default
+  b4)    BIT="$HOME/projects/mega65/ext/vixen32/logs/build4/vixen32_k325t_cm4_radxacm3.bit" ;;  # v0.76 exact
+  *)     BIT="$(realpath "$1")" ;;
+esac
 export M65_JTAG="${M65_JTAG:-80802026a94901}"   # Radxa rig's Xilinx cable
 export M65_HOST="${M65_HOST:-192.168.1.215}"    # Radxa CM3 module
 [ -f "$BIT" ] || { echo "bitstream not found: $BIT" >&2; exit 1; }
