@@ -5,6 +5,7 @@
 2. m65d 'key UP' / 'key LEFT': on cores reading the dedicated keys (2, 3, 4) they hold INPUT ctrl
    b4 / b5 and nothing in the matrix; on the MEGA65 (1) they stay SHIFT + cursor in the matrix.
 3. core id 4 never attaches the Linux shell (covered too by lxshell/test_m65d_lx.py other_cores).
+4. the Amiga's keyboard mode (set from its menu) leaves core id 4 on the MEGA65 key map.
 """
 
 import os
@@ -78,6 +79,19 @@ def scripted_cursor():
     print('PASS key UP / LEFT: dedicated keys on ids 2-4, SHIFT + cursor matrix on id 1')
 
 
+def amiga_mode_not_on_4():
+    h = m65input.InputHub({}, log=lambda *a: None)
+    h.set_core(3)
+    h.set_amiga_keyboard('mega65')
+    h.set_core(4)
+    codes = [c for c in m65input.KEYMAP if c not in m65input.CURSOR_UP_LEFT]
+    bad = [c for c in codes if h._names(c) != m65input.KEYMAP[c]]
+    assert not bad, bad[:5]
+    assert h._m65_shifted is not None
+    print('PASS Amiga MEGA65 keyboard mode: core id 4 keeps the MEGA65 key map (%d keys)' % len(codes))
+
+
 if __name__ == '__main__':
     set_core_table()
     scripted_cursor()
+    amiga_mode_not_on_4()
