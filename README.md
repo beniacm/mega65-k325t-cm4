@@ -445,6 +445,18 @@ CMD17 -- the cache gives us the same.
 Audio recorded through the capture dongle: no gaps or repeated buffers in the music. The C64 core
 uses the same bridge and needs its own build to get the cache.
 
+**Transmit-only sector transfers (2026-11-15).** The Rockchip modules' SPI driver (Linux
+`spi-rockchip`) receives with DMA at a burst size taken from the lowest set bit of the transfer
+length, so an odd length runs at a third of SCK (Radxa, 49.5 MHz: 3591 bytes with a receive buffer
+2,230 us, transmit-only 661 us; `rockchip/disktest/spibench.c`). `m65io` sends SD_PUT and SD_PREF
+transmit-only (their MISO bytes were never used) and reads SD_GET as 520 bytes (a multiple of 8).
+MEGA65 core on the Radxa rig, sectors read by the MEGA65's own SD controller: sequential 2,304 →
+**3,877/s** (+68 %), scattered reads that miss the cache 1,520 → **2,002/s** (+32 %); data compared
+with the image (checksums, `scripts/sdlinktest.py` 0 mismatches); writes 1,021 → 1,246/s (+22 %, a
+scratch image: pattern and read-back exact). C64 core: D64 mount and write-back (342 sectors) as before
+(QNICE-bound), the saved file exact. `M65IO_OLDXFER=1` in
+`/root/m65/m65d.env` restores the old transfers. Simulation: `rockchip/disktest/run.sh`.
+
 ## SD write guard in m65io (2026-11-14)
 
 A STATUS frame has no checksum.  On 2026-11-13 a VIXEN-32 bitstream on the Radxa rig, read at

@@ -19,6 +19,8 @@ ExecStartPre=-/bin/ln -sfn /run/m65io.stats /root/m65/m65io.stats
 # M65IO_HZ=... install), e.g. 50000000 = 49.5 MHz on the RK3566's 198 MHz SPI clock
 Environment=M65IO_HZ=40000000
 EnvironmentFile=-/root/m65/m65d.env
+# m65d.env may also hold M65IO_OLDXFER=1: m65io's sector transfers as before 2026-11-15 (with a receive
+# buffer, odd lengths: a third of the rate on spi-rockchip), for A/B tests or as the way back
 # extra arguments until the next reboot: m65d_restart.sh <args> (systemctl set-environment); a -s
 # there wins over M65IO_HZ
 ExecStart=/root/m65/m65io -s $M65IO_HZ $M65IO_ARGS

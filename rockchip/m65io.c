@@ -48,6 +48,9 @@
  * Run:    m65io [-d /dev/spidev3.0] [-s hz] [-i card.img] [-p 4510] [-S stats]
  *               [-e eth0|none] [-v]
  * Without -e: eth0, or (Radxa CM3: predictable names, "end1") the first en* interface.
+ * Environment: M65IO_OLDXFER=1 = the sector transfers as before 2026-11-15 (SD_PUT / SD_PREF with a
+ *   receive buffer, SD_GET 514 bytes) instead of transmit-only / even lengths (see xfer_tx); for A/B
+ *   tests and as the way back without a rebuild (m65d.env line, then systemctl restart m65io).
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -169,6 +172,29 @@ static int xfer(const uint8_t *tx, uint8_t *rx, unsigned len)
 		return -1;
 	}
 	return 0;
+}
+
+/* 2026-11-15: the SPI driver of the Rockchip modules (Linux spi-rockchip) receives with DMA at a
+ * burst size taken from the lowest set bit of the transfer length (1, 2, 4 or 8): an ODD length
+ * runs the receive DMA one request per byte and the transfer at a third of SCK (Radxa, 49.5 MHz:
+ * 3591 bytes 2250 us vs 3592 bytes 782 us).  So transfers whose MISO bytes are never looked at
+ * (SD_PUT, SD_PREF) go out transmit-only (rx_buf = 0: no receive at all), and SD_GET reads 520
+ * bytes (a multiple of 8; the bridge just sends 6 more bytes of the write buffer, ignored).
+ * M65IO_OLDXFER=1 in the environment restores the old transfers (A/B tests). */
+static int old_xfer = -1;
+static int use_old_xfer(void)
+{
+	if (old_xfer < 0)
+		old_xfer = getenv("M65IO_OLDXFER") != NULL;
+	return old_xfer;
+}
+
+static int xfer_tx(const uint8_t *tx, unsigned len)
+{
+	static uint8_t rxdummy[XFER_MAX];
+	if (use_old_xfer())
+		return xfer(tx, rxdummy, len);
+	return xfer(tx, NULL, len);
 }
 
 struct bstat {
@@ -616,10 +642,11 @@ static int same_req(const struct bstat *a, const struct bstat *c)
 
 static void sd_get(uint8_t *tx, uint8_t *rx)
 {
-	memset(tx, 0, 514);
+	unsigned len = use_old_xfer() ? 514 : 520;   /* 520: a multiple of 8 (see xfer_tx) */
+	memset(tx, 0, len);
 	tx[0] = 0x11;
-	if (xfer(tx, rx, 514))
-		memset(rx, 0xA5, 514);
+	if (xfer(tx, rx, len))
+		memset(rx, 0xA5, len);
 }
 
 static int serve_write(const struct bstat *b)
@@ -732,7 +759,7 @@ static int serve_sd(const struct bstat *b)
 		ssize_t n = pread(img_fd, tx + 1, 512, (off_t)b->lba * 512);
 		if (n < 512)
 			memset(tx + 1 + (n > 0 ? n : 0), 0, 512 - (n > 0 ? n : 0));
-		xfer(tx, rx, 513);
+		xfer_tx(tx, 513);
 		st.rd++;
 		if (verbose)
 			fprintf(stderr, "rd %u\n", b->lba);
@@ -873,7 +900,7 @@ static int prefetch_step(const struct bstat *b)
 		n = bsize - off;
 	if (p->next + n > img_sectors)
 		n = img_sectors - p->next;
-	static uint8_t tx[XFER_MAX], rx[XFER_MAX];
+	static uint8_t tx[XFER_MAX];
 	tx[0] = 0x14;
 	tx[1] = bbase + off;
 	tx[2] = n;
@@ -881,7 +908,7 @@ static int prefetch_step(const struct bstat *b)
 	ssize_t got = pread(img_fd, tx + 7, n * 512, (off_t)p->next * 512);
 	if (got < (ssize_t)(n * 512))
 		memset(tx + 7 + (got > 0 ? got : 0), 0, n * 512 - (got > 0 ? got : 0));
-	if (xfer(tx, rx, 7 + n * 512))
+	if (xfer_tx(tx, 7 + n * 512))
 		return 1;
 	p->next += n;
 	st.pf += n;
@@ -998,6 +1025,7 @@ int main(int argc, char **argv)
 	bridge_status(&b);
 	logmsg("m65io: %s at %u Hz, image %s (%llu sectors), bridge %s v%u\n", dev, spi_hz,
 	       image, (unsigned long long)img_sectors, b.ok ? "found" : "NOT found", b.ver);
+	logmsg("m65io: sector transfers %s\n", use_old_xfer() ? "old (M65IO_OLDXFER)" : "transmit-only / even");
 	if (b.ok && b.ver >= 4) {
 		pf_on = 1;                           /* SD_INVAL: nothing cached from a previous image */
 		inval_pending = 1;
