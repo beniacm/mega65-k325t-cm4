@@ -15,6 +15,7 @@ DX, DY = 45, 36                     # default grid (the M2M overlay: 720 x 576 i
 
 # attributes and characters (M2M/rom/sysdef.asm, font Anikki 16x16)
 SA_STD, SA_STD_INV, SA_TTLE, SA_TTLE_INV = 0x0B, 0x8B, 0x0E, 0x8E
+SA_DIM = 0x08                       # greyed-out menu item: black on the menu's blue (not in M2M)
 FC_TL, FC_SH, FC_TR, FC_SV, FC_BL, FC_BR = 201, 205, 187, 186, 200, 188
 FC_HE_LEFT, FC_HE_RIGHT = 185, 204
 NC_SH, NC_VE_LEFT, NC_VE_RIGHT = 196, 199, 182

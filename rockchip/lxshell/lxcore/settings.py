@@ -11,12 +11,16 @@ is written back with the next save, so the setting is in effect again when a bit
 runs (a setting belongs to the user's profile, not to one bitstream).
 Written only when a setting changed, via a temporary file + rename (a power cut leaves the old or
 the new file, never half of one).  Nothing periodic.
+Values are 0 / 1; a key starting with "shell:" may hold a string instead (a choice of the shell that is
+not a menu bit: "shell:machine": "a1200", "shell:kickstart": "kick40068.rom").  A shell from before
+those keys drops the strings when it loads such a file (it never crashes on them).
 """
 
 import json
 import os
 
 FORMAT = 1
+STR_PREFIX = 'shell:'
 
 
 def factory(mdef):
@@ -54,7 +58,14 @@ def load(path):
         return None
     if not isinstance(d, dict) or d.get('format') != FORMAT or not isinstance(d.get('values'), dict):
         return None
-    return {k: int(v) for k, v in d['values'].items() if v in (0, 1, True, False)}
+    out = {}
+    for k, v in d['values'].items():
+        if isinstance(v, str):
+            if k.startswith(STR_PREFIX):        # a shell choice (machine, Kickstart file name)
+                out[k] = v
+        elif v in (0, 1, True, False):
+            out[k] = int(v)
+    return out
 
 
 def save(path, values, menu_id):

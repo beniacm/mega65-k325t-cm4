@@ -47,7 +47,7 @@ FILES="m65d_restart.sh m65d_stop.sh m65_bootreset.py m65io.c m65d.py m65input.py
        lxshell/lxcore/bus.py lxshell/lxcore/display.py lxshell/lxcore/keys.py lxshell/lxcore/menu.py
        lxshell/lxcore/browser.py lxshell/lxcore/pages.py lxshell/lxcore/settings.py
        lxshell/lxcore/runner.py lxshell/lxcore/fatimg.py lxshell/lxamiga/__init__.py
-       lxshell/lxamiga/m2m.py lxshell/lxamiga/shell.py"
+       lxshell/lxamiga/m2m.py lxshell/lxamiga/shell.py lxshell/lxamiga/machine.py"
 UNITS="m65d.service m65io.service m65-bootreset.service"
 # the Amiga shell's screen presets: the AExp project's two ready-made aexp_screen.cfg files, taken from
 # the core repo (like hddsrv's sources); used when the Amiga directory holds no aexp_screen.cfg, chosen

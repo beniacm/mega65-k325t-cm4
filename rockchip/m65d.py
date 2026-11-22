@@ -31,10 +31,12 @@ Control: TCP port 4511, one text command per line, reply "ok ..."/"err ...":
                                dy>0 = up; btn b0 L b1 R b2 M)
     mouse off                  no mouse (POTs read $FF)
     pots <p1x> <p1y> <p2x> <p2y>   raw SID POT values in hex (paddles); "pots off" = back to mouse
-    amiga [status|import]      the Amiga core's Linux shell (bitstreams with a host master: the
+    amiga [status|import|screen]   the Amiga core's Linux shell (bitstreams with a host master: the
                                M2M menu runs here instead of QNICE); import = copy the Kickstart
                                files (*.rom), aexp_screen.cfg and the ADFs from card.img's /amiga
-                               to the module's Amiga directory (never overwriting)
+                               to the module's Amiga directory (never overwriting); screen = the
+                               shell's own text cells as JSON on one line (rows, highlighted and
+                               greyed rows, the overlay window): a menu check without HDMI capture
     restore 0|1  capslock 0|1  sd emu|phys
     rtc                        set the MEGA65's clock now (also on core start and hourly)
     poweroff                   shut the Rockchip down safely (USB keyboard: Ctrl+Alt+End)
@@ -705,9 +707,22 @@ class Daemon:
             if self.lx is None:
                 return "ok lxshell=off (core %s)" % self.CORE_NAMES.get(self.core, self.core)
             x = self.lx
-            return "ok lxshell=on task=%s menu=%s kbd_to_core=%s adf=%s rtc=%s bus=%s" % (
-                x.task_kind, x.menu_open, x.kbd_to_core, x.adf, x.rtc_on(),
-                ",".join("%s=%d" % kv for kv in x.bus.stats.items()))
+            mach = getattr(x, "values", None) is not None and x.values.get("shell:machine")
+            return ("ok lxshell=on task=%s menu=%s kbd_to_core=%s adf=%s rtc=%s machine=%s kick=%s cfm=%s bus=%s"
+                    % (x.task_kind, x.menu_open, x.kbd_to_core, x.adf, x.rtc_on(), mach or "-",
+                       getattr(x, "kick_loaded", None), "".join("%04x" % w for w in getattr(x, "cfm", None) or []),
+                       ",".join("%s=%d" % kv for kv in x.bus.stats.items())))
+        if arg == "screen":
+            if self.lx is None:
+                return "err lxshell=off"
+            import json as _json
+            from lxcore.display import glyph, SA_DIM
+            sc = self.lx.scr
+            rows = ["".join(glyph(sc.ch[y * sc.dx + x]) for x in range(sc.dx)) for y in range(sc.dy)]
+            inv = [y for y in range(sc.dy) if any(sc.at[y * sc.dx + x] & 0x80 for x in range(1, sc.dx - 1))]
+            dim = [y for y in range(sc.dy) if any(sc.at[y * sc.dx + x] == SA_DIM for x in range(1, sc.dx - 1))]
+            return "ok " + _json.dumps({"menu": self.lx.menu_open, "window": getattr(self.lx, "window_now", None),
+                                        "inv": inv, "dim": dim, "rows": rows}, separators=(",", ":"))
         if arg == "import":
             from lxcore import fatimg
             dst = self.args.amiga_dir
@@ -729,7 +744,7 @@ class Daemon:
             finally:
                 img.close()
             return "ok imported %d file(s): %s" % (len(done), " ".join(done) or "-")
-        return "err amiga [status|import]"
+        return "err amiga [status|import|screen]"
 
     # ---- control commands
     def command(self, line):

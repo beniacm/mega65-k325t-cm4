@@ -35,6 +35,7 @@ class Runner:
         self.kbd_to_core = False        # keyboard forwarded (menu closed and connected)
         self.open_key = (67, 67, False)  # MEGA65 Help
         self.started = False
+        self.window_now = None
 
     # ---- to be provided by the core adapter
     def menu_session(self):
@@ -146,6 +147,8 @@ class Runner:
             return
         if req == 'off':
             self.port.window(None)
+            self.window_now = None
             return
         self.scr.flush(self.port)
         self.port.window(req)
+        self.window_now = req           # (m65d "amiga screen": what the overlay shows)

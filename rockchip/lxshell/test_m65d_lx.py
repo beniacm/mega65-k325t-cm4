@@ -133,6 +133,16 @@ def main():
         d.input_dirty = True
         spin(0.2)
         assert d.lx.menu_open and m.csr & 4
+        # "amiga screen": the shell's own cells, one JSON line (the board check without HDMI capture)
+        import json
+        scr = d.amiga('screen')
+        assert scr.startswith('ok {') and '\n' not in scr, scr[:80]
+        js = json.loads(scr[3:])
+        assert js['menu'] and js['window'] == [20, 0, 25, 30], js['window']
+        assert any('Machine: Custom' in row for row in js['rows']) and len(js['inv']) == 1, js
+        assert 'ADF' in js['rows'][js['inv'][0]] and js['dim'] == [], js
+        st_ = d.amiga('status')
+        assert ' machine=- kick=kick.rom cfm=' in st_, st_
         d.inp.cols[1] = 1 << 2                          # "A" while the menu is open: not forwarded
         d.input_dirty = True
         spin(0.1)
