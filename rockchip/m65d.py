@@ -35,7 +35,16 @@ Control: TCP port 4511, one text command per line, reply "ok ..."/"err ...":
                                M2M menu runs here instead of QNICE); import = copy the Kickstart
                                files (*.rom), aexp_screen.cfg and the ADFs from card.img's /amiga
                                to the module's Amiga directory (never overwriting)
-    restore 0|1  capslock 0|1  sd emu|phys
+    restore 0|1  capslock 0|1
+    sd [auto|image]            MEGA65 SD cards: show / choose.  auto (default): a card in the J12 Pmod
+                               (SD bus 1) is what HYPPO boots when it answers, else bus 0 = card.img;
+                               image: the Pmod card is cut off, card.img only (takes effect at the
+                               next reset).  Old names: phys = auto, emu = image.  M65_SD=auto|image
+                               in m65d.env sets it at start.  The reply shows the mode, the Pmod's card
+                               detect and the bus the MEGA65 uses ($D680 bit 7)
+    ethremote [on|off]         the MEGA65's DIP switch 2 (Ethernet remote control: etherload,
+                               mega65_ftp -e; then MEGA+SHIFT+POUND on the MEGA65); default off,
+                               M65_ETHREMOTE=on in m65d.env turns it on at start
     rtc                        set the MEGA65's clock now (also on core start and hourly)
     poweroff                   shut the Rockchip down safely (USB keyboard: Ctrl+Alt+End)
     view linux|mega65|toggle   HDMI picture + keyboard: Linux (linux_fb) or the MEGA65 (Ctrl+Alt+Insert);
@@ -112,6 +121,10 @@ def key_combo(name):
     raise KeyError(name)
 
 
+CTRL_SD_HIDE = 0x40        # INPUT ctrl b6: the J12 Pmod card (MEGA65 SD bus 1) is cut off
+CTRL_ETHREMOTE = 0x80      # INPUT ctrl b7: the MEGA65's DIP switch 2 (Ethernet remote control)
+
+
 # ---------------------------------------------------------------- SPI bridge
 class Bridge:
     def __init__(self, hz):
@@ -146,6 +159,12 @@ class Bridge:
         """0x70 VIDEO: b0 = 1 the Rockchip's own picture (linux_fb), b1 = BT1120 rising-edge capture"""
         self.spi.xfer2([0x70, sel & 0xFF])
 
+    def sd_status(self):
+        """STATUS 24 (K325T SD buses): b0 card detected in the J12 Pmod, b1 Pmod card hidden
+        (ctrl b6); older bitstreams: 0.  (Not 20/21: m65io's frame check wants those zero.)"""
+        r = self.spi.xfer2([0x01, 0] + [0] * 25)[2:]
+        return r[24] if bytes(r[0:2]) == b"Me" else None
+
     def video_diag(self):
         """STATUS 59..63: VIDEO register + linux_fb diagnostics (older bitstreams: zeros)"""
         r = self.spi.xfer2([0x01, 0] + [0] * 72)[2:]
@@ -175,7 +194,9 @@ class Daemon:
         st = self.br.status()
         print("m65d: rk_bridge %s v%d" % ("found" if st["magic"] == b"Me" else "NOT found", st["ver"]),
               flush=True)
-        self.ctrl = 0
+        # INPUT ctrl b6: hide the J12 Pmod SD card (SD bus 1); b7: Ethernet remote control (DIP 2)
+        self.ctrl = ((CTRL_SD_HIDE if os.environ.get("M65_SD", "auto").strip().lower() in ("image", "emu") else 0) |
+                     (CTRL_ETHREMOTE if os.environ.get("M65_ETHREMOTE", "off").strip().lower() in ("on", "1", "yes") else 0))
         self.ja = self.jb = 0
         self.cols = [0] * 9
         self.input_dirty = True
@@ -325,6 +346,21 @@ class Daemon:
             if wait:
                 time.sleep(0.3)
             # (closing at once is fine: m65io queues what it received for the monitor)
+
+    def sd_report(self):
+        """mode (auto / image), the J12 card detect, and which SD bus the MEGA65 uses now ($D680
+        bit 7 through the monitor; only on the MEGA65 core)"""
+        st = self.br.sd_status()
+        card = "?" if st is None else ("present" if st & 1 else "absent")
+        bus = "?"
+        if self.br.core_id() == 1:
+            try:
+                d = self.monitor_read(0xFFD3680, 1)
+                if d:
+                    bus = "1 (J12 card)" if d[0] & 0x80 else "0 (card.img)"
+            except OSError:
+                pass
+        return "ok sd=%s j12card=%s bus=%s" % ("image" if self.ctrl & CTRL_SD_HIDE else "auto", card, bus)
 
     def monitor_read(self, addr, n):
         """read n <= 256 bytes through the monitor ('M' dumps 256 from addr)"""
@@ -788,9 +824,24 @@ class Daemon:
             self.input_dirty = True
             return "ok"
         if cmd == "sd":
-            self.ctrl = (self.ctrl | 8) if a and a[0] == "phys" else (self.ctrl & ~8)
-            self.input_dirty = True
-            return "ok"
+            # ctrl b3 (the old "J12 MISO instead of the emulator's" switch) is never set any more
+            if a:
+                m = a[0].lower()
+                if m in ("image", "emu"):
+                    self.ctrl = (self.ctrl | CTRL_SD_HIDE) & ~8
+                elif m in ("auto", "card", "phys"):
+                    self.ctrl = self.ctrl & ~(CTRL_SD_HIDE | 8)
+                else:
+                    return "err sd [auto|image]"
+                self.input_dirty = True
+            return self.sd_report()
+        if cmd == "ethremote":
+            if a:
+                if a[0].lower() not in ("on", "off"):
+                    return "err ethremote [on|off]"
+                self.ctrl = (self.ctrl | CTRL_ETHREMOTE) if a[0].lower() == "on" else (self.ctrl & ~CTRL_ETHREMOTE)
+                self.input_dirty = True
+            return "ok ethremote=%s" % ("on" if self.ctrl & CTRL_ETHREMOTE else "off")
         if cmd == "joy":
             self.ja, self.jb = int(a[0], 0), int(a[1], 0)
             self.input_dirty = True
