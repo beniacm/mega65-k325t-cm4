@@ -103,7 +103,8 @@ begin
               wbuf_we => wbwe, wbuf_addr => wba, wbuf_data => wbd,
               mon_rx => mon_rx, mon_tx => mon_tx,
               matrix_col_idx => col_idx, matrix_col => col, joya => joya, joyb => joyb,
-              ctrl => ctrl, pots => pots, spi_active => open);
+              ctrl => ctrl, pots => pots, spi_active => open,
+              sd_status => x"FF", sd_diag => (others => '1'));   -- K325T SD bus status: all ones
 
   sck_d <= transport sck after DIN; scs_d <= transport scs after DIN;
   smosi_d <= transport smosi after DIN; smiso_d <= transport smiso after DOUT;
@@ -174,6 +175,29 @@ begin
              " into slots " & integer'image(slot) & "..";
     end procedure;
 
+    -- STATUS frame bytes the INSTALLED m65io (frame_sane) requires: bytes 20 and 21 zero for
+    -- bridge v4 (a non-zero byte there makes m65io see the bridge as down: 2026-12-03, the
+    -- J12 SD status first sat in byte 20).  The SD status / analyser (24..36) is driven with
+    -- all ones here and must not leak into 20..23.
+    procedure status_guard is
+      variable v : std_logic_vector(7 downto 0);
+    begin
+      scs <= '0'; wait for TSPI;
+      xfer(x"01", v); xfer(x"00", v);
+      for i in 0 to 36 loop
+        xfer(x"00", v);
+        if i = 2 then assert unsigned(v) >= 4 report "bridge version < 4" severity failure; end if;
+        if i >= 20 and i <= 23 then
+          assert v = x"00" report "STATUS byte " & integer'image(i) &
+            " not zero: an installed m65io would treat every frame as insane" severity failure;
+        end if;
+        if i = 24 then assert v = x"FF" report "STATUS 24 (SD status) not passed" severity failure; end if;
+        if i = 36 then assert v = x"FF" report "STATUS 36 (SD analyser) not passed" severity failure; end if;
+      end loop;
+      wait for TSPI; scs <= '1'; wait for 4*TSPI;
+      report "STATUS guard ok: bytes 20..23 zero, 24..36 carry the SD status";
+    end procedure;
+
     procedure cmd1(c : std_logic_vector(7 downto 0)) is
       variable v : std_logic_vector(7 downto 0);
     begin
@@ -181,6 +205,7 @@ begin
     end procedure;
   begin
     wait for 2 us;
+    status_guard;
     -- INPUT register: ctrl=0, joyA=0x11, joyB=0x02, col0=0x80 ... col8=0x01
     scs <= '0'; wait for TSPI;
     xfer(x"30", b); xfer(x"00", b); xfer(x"11", b); xfer(x"02", b);
