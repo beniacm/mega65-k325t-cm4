@@ -1114,7 +1114,8 @@ card HYPPO on this core skips ONBOARD ("K325T: NO CONFIG, USING DEFAULTS"); the 
 
 ### FPGA cores
 
-- MEGA65: `mega65-core` branch **`radxacm3`**, `make bin/qmtech-k325t-cm4-radxacm3.bit` (the
+- MEGA65: `mega65-core` branch **`qmtech-k325t-cm4`** (the Radxa target is merged there since
+  2026-12; the branch `radxacm3` is kept at the same commit), `make bin/qmtech-k325t-cm4-radxacm3.bit` (the
   Makefile generates the project from the default one, replacing the CM bus section of the pin
   file with `src/vhdl/qmtech-k325t-cm4-radxacm3-bus.xdc` and setting the top generic `bt656`;
   receiver `src/verilog/bt656_video.v`).  Timing met, WNS 0.417 ns, 7,640,174 bytes.  The
