@@ -92,7 +92,7 @@ CPU reset ─────────────────────┘    
 |---|---|
 | **J11** (bank 15) | Sipeed DVI Pmod: TMDS 576p50 @ 27 MHz. Green + clock pairs inverted in RTL (board P/N swap) |
 | **CM4 BCM18/19/20/21** = B15/B9/A9/A8 | `rk_bridge` SPI slave: CS/MISO/MOSI/CLK; the Rockchip's `spi3-m1` is master (Radxa CM3: BCM8-11, see "Radxa CM3 variant") |
-| J12 (bank 14) | optional physical SD Pmod (Digilent order), selected with `sd phys` |
+| J12 (bank 14) | optional microSD Pmod (Sipeed TF card, Digilent order) = the MEGA65's **SD bus 1**: a card there is what HYPPO boots, else bus 0 = the card image (see "Two SD cards") |
 | J13 (bank 14) | optional Sipeed DS2x2 Pmod: pad 1 → port 2, pad 2 → port 1 (OR'd with the Rockchip joysticks) |
 | SW3 / SW2 | CPU reset / RESTORE |
 | LED2/3/4 | heartbeat / SYSCTL `$D61A.4` / Rockchip SPI or SD request |
@@ -114,7 +114,7 @@ to GPIO, which cut data bits 5, 14 and 15 of the video. Both are gone.)
 | `13` | cmd | pending read is past the end of the card → data-error token `0x08` (out of range) |
 | `20` | cmd, N bytes | → monitor RX (2.025 Mbaud internally) |
 | `21` | cmd, dummy, N bytes | ← monitor TX FIFO (16 KiB) |
-| `30` | cmd, ctrl, joyA, joyB, col0..8 [, pot1x, pot1y, pot2x, pot2y] | ctrl b0 reset, b1 RESTORE, b2 CAPS, b3 physical SD; optional POT bytes = SID values (paddles / 1351 mouse, `$FF` = open) |
+| `30` | cmd, ctrl, joyA, joyB, col0..8 [, pot1x, pot1y, pot2x, pot2y] | ctrl b0 reset, b1 RESTORE, b2 CAPS, b3 unused (was: J12 MISO), b4/b5 cursor up/left, b6 hide the J12 SD card, b7 Ethernet remote control (DIP switch 2); optional POT bytes = SID values (paddles / 1351 mouse, `$FF` = open) |
 | `50` | cmd, len_hi, len_lo, len bytes, 2 pads | **configuration flash pass-through** (x1 SPI, ~27 MHz, CS low for exactly len bytes); the answer to data byte k comes back in frame byte k+5 |
 | `60` | cmd, addr[4] (big endian), `A5` | reboot the FPGA into the bitstream at flash byte address `addr` (C64 core: `rk_iprog`; the MEGA65 core reboots via `$D6C8..$D6CF` instead) |
 
@@ -406,6 +406,65 @@ menu; Intro Disk #1 mounts; MAND65 renders; the Freezer (hold RESTORE) freezes t
 This board has no I²C RTC, so the ROM reports `NO-RTC` and calibrates its clock with the
 CIA2 32-bit timer. With the core's old CIA power-on latch values (`$0001`) that loop never
 ended. `cia6526.vhdl` now powers up with `$FFFF`, as the MOS 6526 does.
+
+## Two SD cards: the J12 Pmod card (bus 1) and the card image (bus 0)
+
+The MEGA65 has one SD controller and two SD buses (`$D680` ← `$C0` / `$C1`, bus in `$D680` bit 7).
+On this board **bus 0 = the card image** on the Rockchip (`sd_emu` + `rk_bridge` + m65io, as
+before) and **bus 1 = a real microSD card in a Sipeed TF-card Pmod on J12** (`k325t_sd_pmod.vhdl`;
+Digilent signal order: pin 1 CS/DAT3 = E21, 2 MOSI/CMD = D23, 3 MISO/DAT0 = D25, 4 SCLK = F23,
+7/8 DAT1/DAT2 = E22/D24 held high, 9 card detect = E25, low = card). The bus that is not selected
+gets no SCLK edge, so a command for one card never reaches the other (until December 2026 the J12
+pins hung in parallel on the emulator's bus and only MISO was switched: a card there heard every
+command for the image, writes included).
+
+- **Which card is used:** HYPPO tries bus 1 first (upstream behaviour). A Pmod card that answers
+  is booted and used by the DOS, the freezer and the tools; no card, or a card that does not come
+  up, means bus 0 = the image. K325T addition: a bus-1 card without a usable MEGA65 system (no
+  FAT32 disk, no `MEGA65.ROM`) makes HYPPO print `K325T: J12 CARD UNUSABLE, TRYING BUS 0` and boot
+  the image instead of retrying for ever.
+- **Choosing the image although a card is in J12:** `m65ctl sd image` (bridge ctrl bit 6: the
+  card's CS held high, SCLK/MOSI idle, MISO reads 1 -> nobody sees a card on bus 1; takes effect
+  at the next reset), back with `m65ctl sd auto`; `M65_SD=image` in `m65d.env` sets it at start.
+  `m65ctl sd` shows the mode, the Pmod's card detect and the bus in use. Programs can switch
+  with `$D680` ← `$C0`/`$C1` as on any MEGA65 (FDISK offers both buses).
+- Rockchip-side features that only exist for the image: m65io's read cache, its SD counters and
+  write guard, SIGUSR1 "image changed". A ROM copied to the Pmod card needs the same RTC patch
+  as the image's two copies (`scripts/rom_rtcpatch.py`).
+- Bridge: STATUS byte 24 = b0 card detect, b1 card hidden; 25..36 = a small logic analyser of
+  bus 1 (SCLK edges, MISO-low edges, last 32 MISO / MOSI bits at the latest MISO-low edge). Bytes
+  20/21 must stay 0 (m65io's frame check). `m65_bootreset.py` skips its boot-time reset when the
+  MEGA65 already runs from the J12 card.
+- Simulation: `sim/run_sd_pmod.sh` (controller + bus switch + `sd_emu` on bus 0 + an SPI SDHC card
+  model on bus 1; controls: a too slow card and the old parallel wiring must fail).
+- State (2026-12-03): the image path and the fallback work on the board; a real card has not
+  yet worked on J12 (one 32 GB UHS card answers CMD0 / CMD8 and ~280 ACMD41 polls with "idle",
+  then falls silent ~120 ms after CMD0, at the same time with paced or CS-toggled polling).
+
+### MEGA65 tools over the network (`mega65_ftp`, `etherload`, `m65`)
+
+The upstream [mega65-tools](https://github.com/MEGA65/mega65-tools) reach this board like a real
+MEGA65; they act on the SD card the MEGA65 is using (the image or the J12 card). Two routes:
+
+1. **Ethernet, as on a real MEGA65** (the MEGA65 MAC is bridged to the LAN by m65io; the PC needs
+   IPv6 on its LAN interface). Once per MEGA65 session: `m65ctl ethremote on` (the MEGA65's DIP
+   switch 2; `M65_ETHREMOTE=on` in `m65d.env` makes it permanent), then **MEGA + SHIFT + £** on the
+   MEGA65 keyboard (from the PC: `m65ctl keys 00 80 00 00 00 00 01 20 00`, then
+   `m65ctl keys 00 00 00 00 00 00 00 00 00`). `ETHLOAD.M65` must be in the card's root.
+   ```
+   etherload --discover                       # -> MEGA65 found at fe80::...%eno1
+   mega65_ftp -e -c "dir" -c "exit"           # also: put FILE, get FILE, mount X.D81, ...
+   ```
+2. **Serial monitor over TCP** (no setting, nothing needed on the card): the module's monitor port.
+   ```
+   mega65_ftp -l tcp#<module>:4510 -c "dir" -c "exit"
+   m65 -l tcp#<module>:4510 ...
+   ```
+   It switches the MEGA65 to C64 mode for its helper program (like over USB serial).
+
+Both list the card's root in about 2.5 s. Without `-c ... exit` they stay interactive.
+Building the tools on Linux: mega65-tools' `make bin/mega65_ftp bin/m65 bin/etherload` needs
+cc65, Ophis, mega65-libc (its submodules) and readline / ncurses / libusb / libpng headers.
 
 ## SD read cache in the bridge (v4) and 40 MHz SPI
 
