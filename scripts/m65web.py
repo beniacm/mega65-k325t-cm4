@@ -138,6 +138,110 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
+# A tenkeyless PC keyboard (ANSI), as (KeyboardEvent.code or None for a gap, width in key units):
+# the second view of the on-screen keyboard shows the MEGA65 legends in the shape of the keyboard
+# the user types on.
+def _run(prefix, chars):
+    return [(prefix + c, 1) for c in chars]
+
+
+PC_LAYOUT = [
+    [("Escape", 1), (None, 1)] + [("F%d" % i, 1) for i in (1, 2, 3, 4)] + [(None, 0.5)]
+    + [("F%d" % i, 1) for i in (5, 6, 7, 8)] + [(None, 0.5)] + [("F%d" % i, 1) for i in (9, 10, 11, 12)]
+    + [(None, 0.25), ("PrintScreen", 1), ("ScrollLock", 1), ("Pause", 1)],
+    [("Backquote", 1)] + _run("Digit", "1234567890") + [("Minus", 1), ("Equal", 1), ("Backspace", 2),
+                                                        (None, 0.25), ("Insert", 1), ("Home", 1), ("PageUp", 1)],
+    [("Tab", 1.5)] + _run("Key", "QWERTYUIOP") + [("BracketLeft", 1), ("BracketRight", 1), ("Backslash", 1.5),
+                                                  (None, 0.25), ("Delete", 1), ("End", 1), ("PageDown", 1)],
+    [("CapsLock", 1.75)] + _run("Key", "ASDFGHJKL") + [("Semicolon", 1), ("Quote", 1), ("Enter", 2.25), (None, 3.25)],
+    [("ShiftLeft", 2.25)] + _run("Key", "ZXCVBNM") + [("Comma", 1), ("Period", 1), ("Slash", 1), ("ShiftRight", 2.75),
+                                                      (None, 1.25), ("ArrowUp", 1), (None, 1)],
+    [("ControlLeft", 1.25), ("MetaLeft", 1.25), ("AltLeft", 1.25), ("Space", 6.25), ("AltRight", 1.25),
+     ("MetaRight", 1.25), ("ContextMenu", 1.25), ("ControlRight", 1.25), (None, 0.25), ("ArrowLeft", 1),
+     ("ArrowDown", 1), ("ArrowRight", 1)],
+]
+PC_NAMES = {"Escape": "Esc", "PageUp": "PgUp", "PageDown": "PgDn", "Backspace": "Bksp", "Delete": "Del",
+            "Insert": "Ins", "Enter": "Enter", "NumpadEnter": "", "Space": "Space", "Home": "Home", "End": "End",
+            "Tab": "Tab", "ScrollLock": "ScrLk", "Pause": "Pause", "PrintScreen": "PrtSc", "CapsLock": "Caps",
+            "ShiftLeft": "Shift", "ShiftRight": "Shift", "ControlLeft": "Ctrl", "ControlRight": "Ctrl",
+            "AltLeft": "Alt", "AltRight": "AltGr", "MetaLeft": "Win", "MetaRight": "Win", "ContextMenu": "Menu",
+            "ArrowUp": "\u2191", "ArrowDown": "\u2193", "ArrowLeft": "\u2190", "ArrowRight": "\u2192",
+            "Backquote": "`", "Minus": "-", "Equal": "=", "BracketLeft": "[", "BracketRight": "]",
+            "Semicolon": ";", "Quote": "'", "Backslash": "\\", "Comma": ",", "Period": ".", "Slash": "/"}
+
+
+def pc_label(code):
+    if code in PC_NAMES:
+        return PC_NAMES[code]
+    if code.startswith("Numpad"):
+        return ""
+    if code.startswith("Key"):
+        return code[3:]
+    if code.startswith("Digit"):
+        return code[5:]
+    return code
+
+
+def build_views():
+    """The two pictures of the on-screen keyboard, as rows of key dictionaries:
+    id = what a click sends ("M65:<name>" or a PC key code), m65 = the MEGA65 key whose front
+    legends (graphics, colours) belong on it, legend / sh = main and shifted legend, pc = the PC
+    key label(s), dead = a PC key without a MEGA65 key."""
+    info = {n: (legend, sh) for row in LAYOUT for n, legend, sh, w in row if n}
+    pcs = {}                                         # MEGA65 key -> PC key labels (MEGA65 view)
+
+    def add(name, code):
+        lab = pc_label(code)
+        if lab and lab not in pcs.setdefault(name, []):
+            pcs[name].append(lab)
+    for code, names in CODES.items():
+        if code == "ArrowUp":
+            add("UP", code)
+        elif code == "ArrowLeft":
+            add("LEFT", code)
+        elif len(names) == 1:
+            add(names[0], code)
+        elif len(names) == 2 and names[0] == "RSHIFT":
+            add(names[1], code)                      # F2 = SHIFT + F1, Insert = SHIFT + INST
+    add("RESTORE", RESTORE_CODE)
+    add("CAPS", "CapsLock")
+    mega = [[{"id": ("M65:" + n) if n else None, "m65": n, "legend": legend, "sh": sh, "w": w,
+              "pc": " ".join(l for l in pcs.get(n, []) if l.upper() != legend.upper()) if n else ""}
+             for n, legend, sh, w in row] for row in LAYOUT]
+    pc = []
+    for row in PC_LAYOUT:
+        out = []
+        for code, w in row:
+            k = {"id": code, "m65": None, "legend": "", "sh": "", "w": w, "pc": ""}
+            if code is not None:
+                names = CODES.get(code)
+                if code == RESTORE_CODE:
+                    k.update(m65="RESTORE", legend="RESTORE")
+                elif code == "ArrowUp":
+                    k.update(m65="UP", legend=info["UP"][0])
+                elif code == "ArrowLeft":
+                    k.update(m65="LEFT", legend=info["LEFT"][0])
+                elif code == "CapsLock":
+                    k.update(m65="CAPS", legend=info["CAPS"][0])
+                elif not names:
+                    k.update(dead=True)
+                elif len(names) == 1:
+                    k.update(m65=names[0], legend=info[names[0]][0], sh=info[names[0]][1])
+                else:                                # SHIFT + key: show what it types
+                    base = names[-1]
+                    k.update(legend=info[base][1] or info[base][0].split()[0], combo=base)
+                lab = pc_label(code)
+                if lab.upper() != k["legend"].upper():
+                    k["pc"] = lab
+            out.append(k)
+        pc.append(out)
+    used = {k["m65"] for row in pc for k in row if k["m65"]}
+    extra = [dict(k) for row in mega for k in row if k["m65"] and k["m65"] not in used]
+    for k in extra:
+        k["w"], k["pc"] = 1.5, ""
+    return {"mega65": mega, "pc": pc, "pc_extra": extra}
+
+
 class M65:
     """Ordered sender of control commands to m65d (one short TCP connection per command)."""
 
@@ -512,6 +616,8 @@ html,body{margin:0;height:100%;background:#000;color:#bbb;font:13px sans-serif;o
 #kbd .k.held{background:#c8a000;color:#000;border-color:#fff}
 #kbd .k.held .pc,#kbd .k.held .sh{color:#000}
 #kbd .k.latch{outline:2px solid #6c6}
+#kbd .k.dead{background:#17171c;color:#555;border-color:#333;cursor:default}
+#kbd .xl{color:#999;font-size:11px;margin:5px 2px 0}
 #kbd .note{color:#999;font-size:11px;margin:2px 2px 0}
 #help{position:fixed;top:36px;left:8px;background:#151515e8;border:1px solid #444;padding:8px 12px;display:none;line-height:1.5}
 .on{outline:2px solid #6c6}
@@ -525,6 +631,7 @@ html,body{margin:0;height:100%;background:#000;color:#bbb;font:13px sans-serif;o
  <button id="bsnd">Sound: off</button>
  <button id="bpix">Pixels: smooth</button>
  <button id="bkbd">Keyboard</button>
+ <button id="bkv">Layout: PC</button>
  <button id="bhelp">Keys</button>
  <span id="st">connecting</span>
 </div>
@@ -544,31 +651,23 @@ const st = document.getElementById('st'), scr = document.getElementById('scr');
 function post(path, body){
   chain = chain.then(() => fetch(path, {method:'POST', body: JSON.stringify(body)}).catch(()=>{}));
 }
-function report(){ post('/keys', {sid: sid, seq: ++seq, down: [...down]}); beat(); if (window.kbdPaint) kbdPaint(); }
+function report(){ post('/keys', {sid: sid, seq: ++seq, down: [...down]}); beat(); if (window.kbdPaint && typeof idEl != 'undefined') kbdPaint(); }
 function beat(){
   if (down.size && !hb) hb = setInterval(() => post('/keys', {sid: sid, seq: ++seq, down: [...down]}), 400);
   if (!down.size && hb) { clearInterval(hb); hb = null; }
 }
-addEventListener('keydown', e => { e.preventDefault(); if (e.repeat || down.has(e.code)) return; down.add(e.code); report(); });
+addEventListener('keydown', e => { e.preventDefault(); if (e.repeat || down.has(e.code)) return; if (e.code == 'CapsLock') { capsToggle(); return; } down.add(e.code); report(); });
 addEventListener('keyup', e => { e.preventDefault(); if (down.delete(e.code)) report(); });
 function allup(){ if (down.size){ down.clear(); latched.clear(); report(); } }
-// ---- on-screen MEGA65 keyboard: shows which PC key is which MEGA65 key (blue, top right), lights the
-// keys that are held, and can be clicked or touched.  Clicked modifiers latch until the next key.
-const KM = __KEYMAP__, kbd = document.getElementById('kbd'), keyEl = {}, latched = new Set();
-const PCNAME = {Escape:'Esc', PageUp:'PgUp', PageDown:'PgDn', Backspace:'Bksp', Delete:'Del', Insert:'Ins', Enter:'Enter',
-  NumpadEnter:'', Space:'Space', Home:'Home', End:'End', Tab:'Tab', ScrollLock:'ScrLk', Pause:'Pause', ShiftLeft:'Shift',
-  ShiftRight:'Shift', ControlLeft:'Ctrl', ControlRight:'', AltLeft:'Alt', AltRight:'AltGr', MetaLeft:'Win', MetaRight:'',
-  ArrowUp:'\u2191', ArrowDown:'\u2193', ArrowLeft:'\u2190', ArrowRight:'\u2192', Backquote:'`', Minus:'-', Equal:'=',
-  BracketLeft:'[', BracketRight:']', Semicolon:';', Quote:"'", Backslash:'\\', Comma:',', Period:'.', Slash:'/'};
-const MODS = new Set(['LSHIFT', 'RSHIFT', 'CTRL', 'MEGA', 'ALT']);
-let capsOn = false;
-function pcLabel(code){
-  if (code in PCNAME) return PCNAME[code];
-  if (code.startsWith('Numpad')) return '';
-  if (code.startsWith('Key')) return code.slice(3);
-  if (code.startsWith('Digit')) return code.slice(5);
-  return code;
-}
+// ---- on-screen keyboard, two pictures of the same key map: in the shape of a PC keyboard (each key
+// shows the MEGA65 key it sends) or in the shape of the MEGA65's keyboard (each key shows, in blue,
+// the PC key for it).  Held keys light up; keys can be clicked or touched; clicked modifiers latch
+// until the next key.  Green: the graphic characters on the key fronts (left with MEGA, right with
+// SHIFT), from the machine's own character set; digit keys: the colours with CTRL / MEGA.
+const KM = __KEYMAP__, kbd = document.getElementById('kbd'), latched = new Set();
+let keyEl = {}, idEl = [], kview = 'pc', capsOn = false, kfont = null;
+const MODIDS = new Set(['M65:LSHIFT', 'M65:RSHIFT', 'M65:CTRL', 'M65:MEGA', 'M65:ALT', 'ShiftLeft', 'ShiftRight',
+  'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight']);
 function namesFor(code){                       // MEGA65 keys a held code stands for (for the highlight)
   if (code.startsWith('M65:')) { const n = code.slice(4); return n == 'SHIFTLOCK' ? ['SHIFTLOCK', 'LSHIFT'] : [n]; }
   if (code == KM.restore) return ['RESTORE'];
@@ -576,51 +675,48 @@ function namesFor(code){                       // MEGA65 keys a held code stands
   if (code == 'ArrowLeft') return ['LEFT'];
   return KM.codes[code] || [];
 }
-function kbdBuild(){
-  const pc = {};                               // MEGA65 key -> PC key labels
-  const add = (n, l) => { if (l) (pc[n] = pc[n] || []).includes(l) || pc[n].push(l); };
-  for (const code in KM.codes) {
-    const names = KM.codes[code];
-    if (code == 'ArrowUp') add('UP', pcLabel(code));
-    else if (code == 'ArrowLeft') add('LEFT', pcLabel(code));
-    else if (names.length == 1) add(names[0], pcLabel(code));
-    else if (names.length == 2 && names[0] == 'RSHIFT') add(names[1], pcLabel(code));   // F2 = SHIFT + F1, Ins
+function capsToggle(){ capsOn = !capsOn; post('/cmd', {cmd: 'capslock', on: capsOn}); kbdPaint(); }
+function kbdKey(k, row){
+  const e = document.createElement('div'); e.style.flex = k.w + ' ' + k.w + ' 0';
+  if (k.id === null) { e.className = 'k gap'; row.appendChild(e); return; }
+  e.className = 'k' + (k.dead ? ' dead' : ''); e.append(k.legend);
+  if (k.pc) { const x = document.createElement('span'); x.className = 'pc'; x.textContent = k.pc; e.appendChild(x); }
+  if (k.sh) { const x = document.createElement('span'); x.className = 'sh'; x.textContent = k.sh; e.appendChild(x); }
+  if (!k.dead) {
+    e.addEventListener('pointerdown', ev => { ev.preventDefault(); kbdPress(k.id, e, ev); });
+    const up = ev => { ev.preventDefault(); kbdRelease(k.id); };
+    e.addEventListener('pointerup', up); e.addEventListener('pointercancel', up); e.addEventListener('pointerleave', up);
   }
-  add('RESTORE', pcLabel(KM.restore));
-  for (const row of KM.layout) {
-    const r = document.createElement('div'); r.className = 'row';
-    for (const [name, legend, shifted, w] of row) {
-      const k = document.createElement('div'); k.style.flex = w + ' ' + w + ' 0';
-      if (name === null) { k.className = 'k gap'; r.appendChild(k); continue; }
-      k.className = 'k'; k.dataset.n = name; k.append(legend);
-      const p = (pc[name] || []).filter(l => l.toUpperCase() != legend.toUpperCase());
-      if (p.length) { const e = document.createElement('span'); e.className = 'pc'; e.textContent = p.join(' '); k.appendChild(e); }
-      if (shifted) { const e = document.createElement('span'); e.className = 'sh'; e.textContent = shifted; k.appendChild(e); }
-      k.addEventListener('pointerdown', ev => { ev.preventDefault(); kbdPress(name, k, ev); });
-      const up = ev => { ev.preventDefault(); kbdRelease(name); };
-      k.addEventListener('pointerup', up); k.addEventListener('pointercancel', up); k.addEventListener('pointerleave', up);
-      (keyEl[name] = keyEl[name] || []).push(k); r.appendChild(k);
-    }
-    kbd.appendChild(r);
+  if (k.m65) (keyEl[k.m65] = keyEl[k.m65] || []).push(e);
+  idEl.push([k, e]); row.appendChild(e);
+}
+function kbdBuild(){
+  kbd.textContent = ''; keyEl = {}; idEl = [];
+  for (const r of KM.views[kview]) { const row = document.createElement('div'); row.className = 'row'; for (const k of r) kbdKey(k, row); kbd.appendChild(row); }
+  if (kview == 'pc' && KM.views.pc_extra.length) {
+    const t = document.createElement('div'); t.className = 'xl'; t.textContent = 'MEGA65 keys without a PC key (click them):'; kbd.appendChild(t);
+    const row = document.createElement('div'); row.className = 'row'; row.style.maxWidth = (KM.views.pc_extra.length * 9) + '%';
+    for (const k of KM.views.pc_extra) kbdKey(k, row); kbd.appendChild(row);
   }
   const n = document.createElement('div'); n.className = 'note';
-  n.textContent = 'Blue: the PC key for this MEGA65 key (none = same key, or only clickable here). Green symbols: the graphic character with MEGA (left) and with SHIFT (right), from the machine\'s own character set. Digit keys: the colour with CTRL (left) and with MEGA (right). Clicked SHIFT / CTRL / MEGA / ALT stay down for the next key.';
+  n.textContent = (kview == 'pc' ? 'Your PC keyboard: each key shows the MEGA65 key it sends (dark = none; blue = the PC key name).'
+    : 'The MEGA65 keyboard: blue = the PC key for each key (none = same key, or only clickable here).')
+    + ' Green: the graphic character with MEGA (left) and with SHIFT (right). Digits: the colour with CTRL (left) and MEGA (right). Clicked SHIFT / CTRL / MEGA / ALT stay down for the next key.';
   kbd.appendChild(n);
+  kbdColours(); kbdGraphics(); kbdPaint();
 }
-function kbdPress(name, el, ev){
-  if (name == 'CAPS') { capsOn = !capsOn; post('/cmd', {cmd: 'capslock', on: capsOn}); kbdPaint(); return; }
-  const code = 'M65:' + name;
-  if (MODS.has(name) || name == 'SHIFTLOCK') {             // latch: toggle
-    if (down.has(code)) { down.delete(code); latched.delete(code); } else { down.add(code); if (name != 'SHIFTLOCK') latched.add(code); }
+function kbdPress(id, el, ev){
+  if (id == 'M65:CAPS' || id == 'CapsLock') { capsToggle(); return; }
+  if (MODIDS.has(id) || id == 'M65:SHIFTLOCK') {             // latch: toggle
+    if (down.has(id)) { down.delete(id); latched.delete(id); } else { down.add(id); if (id != 'M65:SHIFTLOCK') latched.add(id); }
     report(); return;
   }
   try { el.setPointerCapture(ev.pointerId); } catch (e) {}
-  down.add(code); report();
+  down.add(id); report();
 }
-function kbdRelease(name){
-  const code = 'M65:' + name;
-  if (MODS.has(name) || name == 'SHIFTLOCK' || name == 'CAPS' || !down.has(code)) return;
-  down.delete(code);
+function kbdRelease(id){
+  if (MODIDS.has(id) || id == 'M65:SHIFTLOCK' || id == 'M65:CAPS' || id == 'CapsLock' || !down.has(id)) return;
+  down.delete(id);
   for (const m of latched) down.delete(m);                 // a latched modifier lasts for one key
   latched.clear(); report();
 }
@@ -628,12 +724,11 @@ function kbdPaint(){
   const held = new Set();
   for (const c of down) for (const n of namesFor(c)) held.add(n);
   if (capsOn) held.add('CAPS');
-  for (const n in keyEl) for (const e of keyEl[n]) {
-    e.classList.toggle('held', held.has(n));
-    e.classList.toggle('latch', latched.has('M65:' + n) || (n == 'SHIFTLOCK' && down.has('M65:SHIFTLOCK')));
+  for (const [k, e] of idEl) {
+    e.classList.toggle('held', down.has(k.id) || (!!k.m65 && held.has(k.m65)));
+    e.classList.toggle('latch', latched.has(k.id) || (k.id == 'M65:SHIFTLOCK' && down.has('M65:SHIFTLOCK')));
   }
 }
-kbdBuild();
 // ---- the PETSCII graphics on the key fronts: codes from the core's key tables, glyphs from the
 // MEGA65's character ROM (fetched once from the server, which reads them from the machine)
 function screenCode(p){                        // PETSCII -> screen code of the upper-case / graphics set
@@ -652,14 +747,17 @@ function glyphUrl(font, sc){
   g.putImageData(im, 0, 0); return c.toDataURL();
 }
 async function kbdGraphics(){
-  let font;
-  try { const r = await fetch('/chargen'); if (!r.ok) return; font = new Uint8Array(await r.arrayBuffer()); } catch (e) { return; }
-  if (font.length < 1024) return;
+  if (!kfont) {
+    let font;
+    try { const r = await fetch('/chargen'); if (!r.ok) return; font = new Uint8Array(await r.arrayBuffer()); } catch (e) { return; }
+    if (font.length < 1024) return;
+    kfont = font;
+  }
   for (const n in keyEl) {
     const p = KM.petscii[n]; if (!p) continue;
     const add = (code, cls, how) => {
       const sc = screenCode(code); if (sc < 0 || sc == 0x20 || sc == 0x60) return;       // nothing visible for a blank
-      for (const e of keyEl[n]) { const i = document.createElement('img'); i.className = 'pg ' + cls; i.src = glyphUrl(font, sc); i.title = how + ' + ' + n; e.appendChild(i); }
+      for (const e of keyEl[n]) { if (e.querySelector('.' + cls)) continue; const i = document.createElement('img'); i.className = 'pg ' + cls; i.src = glyphUrl(kfont, sc); i.title = how + ' + ' + n; e.appendChild(i); }
     };
     add(p[2], 'pgl', 'MEGA'); if (p[1] != p[2]) add(p[1], 'pgr', 'SHIFT');
   }
@@ -681,8 +779,10 @@ function kbdColours(){
     if (rv) for (const e of keyEl[n]) { const d = document.createElement('span'); d.className = 'rv'; d.textContent = rv; d.title = 'CTRL + ' + n; e.appendChild(d); }
   }
 }
-kbdColours();
-kbdGraphics();
+const bkv = document.getElementById('bkv');
+function kbdView(v){ kview = v == 'mega65' ? 'mega65' : 'pc'; bkv.textContent = 'Layout: ' + (kview == 'pc' ? 'PC' : 'MEGA65'); try { localStorage.setItem('m65kview', kview); } catch (e) {} kbdBuild(); }
+bkv.onclick = () => kbdView(kview == 'pc' ? 'mega65' : 'pc');
+try { kbdView(localStorage.getItem('m65kview') || 'pc'); } catch (e) { kbdView('pc'); }
 const bkbd = document.getElementById('bkbd');
 function kbdShow(on){ kbd.style.display = on ? 'block' : 'none'; bkbd.classList.toggle('on', on); try { localStorage.setItem('m65kbd', on ? '1' : '0'); } catch (e) {} }
 bkbd.onclick = () => kbdShow(kbd.style.display != 'block');
@@ -782,7 +882,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         cap = self.cap
         if path == "/":
-            km = {"codes": CODES, "restore": RESTORE_CODE, "layout": LAYOUT, "petscii": KEY_PETSCII}
+            km = {"codes": CODES, "restore": RESTORE_CODE, "views": build_views(), "petscii": KEY_PETSCII}
             self.reply(200, PAGE.replace("__KEYMAP__", json.dumps(km)), "text/html; charset=utf-8")
         elif path == "/state":
             with cap.cv:

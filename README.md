@@ -234,9 +234,11 @@ plus `ffmpeg` and `arecord`.
   Right Alt or Win = MEGA, Pause = HELP). Cursor up / left go out as the dedicated keys plus the
   matrix, as above. All keys are released when the page loses focus or stops reporting for 1.5 s.
   The browser keeps Ctrl+W / Ctrl+T / Ctrl+N / Alt+Tab.
-- **On-screen keyboard** ("Keyboard" button): the MEGA65's key rows with, in blue, the PC key
-  that stands for each MEGA65 key; held keys light up, and every key can be clicked or touched (so
-  ESC, HELP, F13, NO SCROLL and CAPS LOCK are reachable too). Clicked SHIFT / CTRL / MEGA / ALT stay
+- **On-screen keyboard** ("Keyboard" button), two pictures of the same key map ("Layout" button):
+  in the shape of a tenkeyless PC keyboard, each key showing the MEGA65 key it sends (the default:
+  it is the keyboard one types on), or in the shape of the MEGA65's own keyboard with, in blue, the
+  PC key that stands for each key. Held keys light up, and every key can be clicked or touched (so
+  ESC, F13 and SHIFT LOCK are reachable too; the Caps Lock key latches the MEGA65's CAPS LOCK). Clicked SHIFT / CTRL / MEGA / ALT stay
   down for the next key. The graphic characters printed on the front of the MEGA65's keys are shown
   too (left: with MEGA, right: with SHIFT): the codes come from the core's own key tables
   (`matrix_to_ascii.vhdl`), the glyphs are read from the running machine's character ROM through the
