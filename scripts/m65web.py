@@ -109,10 +109,11 @@ DEDICATED = {"ArrowUp": 0x10, "ArrowLeft": 0x20}
 # CAPS (the latching CAPS LOCK line) and SHIFTLOCK (a latched LEFT SHIFT).  A click on a key reaches
 # the server as the pseudo code "M65:<name>".
 LAYOUT = [
-    [("RUNSTOP", "RUN STOP", "", 1), ("ESC", "ESC", "", 1), ("ALT", "ALT", "", 1), ("CAPS", "CAPS LOCK", "", 1),
-     ("NOSCRL", "NO SCRL", "", 1), (None, "", "", 0.5), ("F1", "F1", "F2", 1), ("F3", "F3", "F4", 1),
-     ("F5", "F5", "F6", 1), ("F7", "F7", "F8", 1), (None, "", "", 0.5), ("F9", "F9", "F10", 1),
-     ("F11", "F11", "F12", 1), ("F13", "F13", "F14", 1), (None, "", "", 2), ("HELP", "HELP", "", 1)],
+    # as on the MEGA65: RUN STOP alone, then ESC ALT CAPS LOCK NO SCROLL, F1-F7, and F9 F11 F13 HELP
+    [("RUNSTOP", "RUN STOP", "", 1), (None, "", "", 1), ("ESC", "ESC", "", 1), ("ALT", "ALT", "", 1),
+     ("CAPS", "CAPS LOCK", "", 1), ("NOSCRL", "NO SCRL", "", 1), (None, "", "", 1), ("F1", "F1", "F2", 1),
+     ("F3", "F3", "F4", 1), ("F5", "F5", "F6", 1), ("F7", "F7", "F8", 1), (None, "", "", 1),
+     ("F9", "F9", "F10", 1), ("F11", "F11", "F12", 1), ("F13", "F13", "F14", 1), ("HELP", "HELP", "", 1)],
     [("LEFTARROW", "\u2190", "", 1), ("1", "1", "!", 1), ("2", "2", "\"", 1), ("3", "3", "#", 1), ("4", "4", "$", 1),
      ("5", "5", "%", 1), ("6", "6", "&", 1), ("7", "7", "'", 1), ("8", "8", "(", 1), ("9", "9", ")", 1),
      ("0", "0", "", 1), ("+", "+", "", 1), ("-", "-", "", 1), ("POUND", "\u00a3", "", 1),
@@ -127,7 +128,7 @@ LAYOUT = [
      ("RETURN", "RETURN", "", 2)],
     [("MEGA", "MEGA", "", 1), ("LSHIFT", "SHIFT", "", 1.5), ("Z", "Z", "", 1), ("X", "X", "", 1), ("C", "C", "", 1),
      ("V", "V", "", 1), ("B", "B", "", 1), ("N", "N", "", 1), ("M", "M", "", 1), (",", ",", "<", 1),
-     (".", ".", ">", 1), ("/", "/", "?", 1), ("RSHIFT", "SHIFT", "", 1.5), (None, "", "", 1), ("UP", "\u25b2", "", 1)],
+     (".", ".", ">", 1), ("/", "/", "?", 1), ("RSHIFT", "SHIFT", "", 1.5), ("UP", "\u25b2", "", 1), (None, "", "", 1)],
     [(None, "", "", 3), ("SPACE", "", "", 9), (None, "", "", 1), ("LEFT", "\u25c0", "", 1), ("DOWN", "\u25bc", "", 1),
      ("RIGHT", "\u25b6", "", 1)],
 ]
