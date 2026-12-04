@@ -219,38 +219,108 @@ Scripted input (control port): `type`, `typecase`, `key`, `keys`, `joy`, `restor
 `keys c0 .. c8 [dd]` holds a raw matrix state (hex columns, ORed with the USB keyboard); the optional
 tenth value holds the dedicated cursor keys (`10` = up, `20` = left).
 
-### The MEGA65 in a browser (`scripts/m65web.py`)
+### The machines in a browser (`scripts/m65web.py`)
 
-For the PC that has the HDMI capture dongle: `scripts/m65web.py --bind <PC LAN address>:8770 --m65
-<module>` serves a page with the live picture, the sound and the keyboard. Python standard library
-plus `ffmpeg` and `arecord`.
-- **Picture:** 720x576 at 50 Hz as an MJPEG stream, shown 4:3. By default the dongle's uncompressed
-  frames (YUYV 4:2:2) are read and compressed on the PC (`--jpegq 3`; about 4.5 MB/s and 18 % of one
-  core here). `--source mjpeg` copies the dongle's own JPEG instead (no CPU load, about 1 MB/s), but
-  that is roughly quality 75 with very coarse colour tables and looks soft on detailed pictures. The
-  page has a "Pixels: smooth / sharp" switch for how the browser scales the picture.
-- **Keyboard:** the page reports the held keys by position (`KeyboardEvent.code`); the server turns
-  them into `keys ...` for m65d, so the layout is the USB keyboard's table above (Page Up = RESTORE,
-  Right Alt or Win = MEGA, Pause = HELP). Cursor up / left go out as the dedicated keys plus the
-  matrix, as above. All keys are released when the page loses focus or stops reporting for 1.5 s.
-  The browser keeps Ctrl+W / Ctrl+T / Ctrl+N / Alt+Tab.
-- **On-screen keyboard** ("Keyboard" button), two pictures of the same key map ("Layout" button):
-  in the shape of a tenkeyless PC keyboard, each key showing the MEGA65 key it sends (the default:
-  it is the keyboard one types on), or in the shape of the MEGA65's own keyboard with, in blue, the
-  PC key that stands for each key. Held keys light up, and every key can be clicked or touched (so
-  ESC, F13 and SHIFT LOCK are reachable too; the Caps Lock key latches the MEGA65's CAPS LOCK). Clicked SHIFT / CTRL / MEGA / ALT stay
-  down for the next key. The graphic characters printed on the front of the MEGA65's keys are shown
-  too (left: with MEGA, right: with SHIFT): the codes come from the core's own key tables
-  (`matrix_to_ascii.vhdl`), the glyphs are read from the running machine's character ROM through the
-  monitor port (`/chargen`), so no font is stored in the script.
-- **Sound:** the dongle's audio (48 kHz stereo) as raw PCM, played through Web Audio with a cushion
-  of about 60 ms; starts with the first click or key press.
-- **One owner of the dongle:** only one program can open the capture device, so other tools take
-  their pictures from the server while it runs: `GET /frame.png` or `/frame.jpg` (a fresh frame; the
-  capture starts on demand and is released 5 s after the last use), `/audio.wav?s=N`, `/stream`.
-  `POST /pause?s=N` releases the devices for N seconds for a test that needs the raw device.
-- **No authentication:** bind it to a LAN address; besides key states only reset and RESTORE reach
-  m65d.
+For the PC that has the HDMI capture dongle:
+`scripts/m65web.py --bind <PC LAN address>:8770 --m65 <module> [--x16-rom FILE]`.
+It serves one page with the live picture, the sound, keyboard and mouse, and program / file
+transfers, for the MEGA65 core and the X16 core. It needs only the Python standard library, plus
+`ffmpeg` and `arecord`. File transfers also need the mega65-tools (`m65`, `mega65_ftp`) and `scp`.
+
+- **The page follows the running core.** The server asks m65d `core`, `inputs` and `caps` every 2 s
+  while a page is open or the capture runs. Title, buttons, help, on-screen keyboard and mouse line
+  change with the core.
+  - "MEGA65" / slot-1 buttons switch the core (each asks first).
+  - "Linux picture" sends `view toggle`; "Key map on HDMI" sends `kbdmap toggle`. Both work only in
+    cores that show the Linux picture.
+  - While the FPGA reloads, m65d answers `core=None`: the page says "core switch in progress".
+- **Picture:**
+  - Each core has its own capture profile, and a core change re-opens the dongle: a short gap, and
+    open `/stream` connections stay up.
+    - MEGA65: 720x576@50 (`--size` / `--fps`).
+    - X16: 640x480@60, the core's native mode, which the dongle offers.
+    - `--profile CORE=WxH@FPS` overrides either.
+  - The page always shows 4:3.
+  - By default the dongle's uncompressed frames (YUYV 4:2:2) are compressed on the PC
+    (`--jpegq 3`). `--source mjpeg` copies the dongle's own JPEG instead: no CPU load, but softer.
+  - "Pixels: smooth / sharp" sets how the browser scales the picture.
+- **Keyboard:** the page reports the held keys by position (`KeyboardEvent.code`). All keys are
+  released when the page loses focus or stops reporting for 1.5 s. The browser keeps
+  Ctrl+W / Ctrl+T / Ctrl+N / Alt+Tab for itself.
+  - MEGA65 (and the other matrix cores): `keys ...` with the USB keyboard's table above
+    (Page Up = RESTORE, Right Alt or Win = MEGA, Pause = HELP, Caps Lock latches CAPS LOCK).
+  - X16: the PC keys themselves, in press order (`pckeys 42,2`; the X16 keyboard is a PC
+    keyboard).
+    - Pause/Break = RUN/STOP, Esc = ESC, Scroll Lock = 40/80.
+    - Bar buttons: RUN/STOP (Shift+click: RUN), 40/80, NMI (greyed out until the bitstream has
+      it) and Reset.
+    - An m65d without `pckeys` gets `keys` with the keys that survive the MEGA65 matrix
+      (modifiers one step ahead of their key). Some X16 keys (F2/F4/..., Caps Lock, AltGr,
+      Page Up, Delete, Menu) are missing then; the status line says so.
+- **On-screen keyboard** ("Keyboard" button). Two pictures per core, switched with the "Layout"
+  button. Held keys light up, and every key can be clicked or touched. Clicked
+  SHIFT / CTRL / MEGA / ALT stay down for the next key.
+  - MEGA65: the shape of a tenkeyless PC keyboard, each key showing the MEGA65 key it sends; or
+    the MEGA65's own keyboard, with the PC key for each key in blue.
+    - The graphic characters on the key fronts (left: with MEGA, right: with SHIFT) come from the
+      core's key tables (`matrix_to_ascii.vhdl`).
+    - Their glyphs are read from the running machine's character ROM through the monitor port
+      (`/chargen`).
+  - X16: the PC keyboard, or the X16's own keyboard shape. Each key shows what the X16 KERNAL
+    makes of it: legend, the graphic with ALT (left) and with SHIFT (right), the colours with
+    CTRL / ALT on the digits, and the BASIC command of F1-F8.
+    - All of this is read **at run time** from the ROM file given with `--x16-rom`: the keymap
+      tables and the PETSCII character set.
+    - The server keeps the ROM in memory and serves only the 1 KB character set (`/x16chargen`).
+    - Without `--x16-rom` the keys show their PC caps.
+    - No ROM data, font or keymap is stored in the script.
+- **Mouse** ("Mouse" button: pointer lock on the picture; afterwards a click on the picture
+  captures it again).
+  - Esc or Ctrl+Alt+M releases the mouse. While the mouse is captured, Esc is not sent to the
+    machine.
+  - Movement is summed and sent at most 50 times a second as m65d `mouse dx dy b`: at most 255
+    counts per axis each, and no movement is lost.
+  - On the MEGA65 the mouse is a 1351 in port 2 (port 1 after joyswap). On the X16 it is the
+    machine's PS/2 mouse (`MOUSE 1` in BASIC shows it).
+  - Speed setting: 0.5x / 1x / 2x.
+  - Touch: with Mouse on, a drag moves, a tap is the left button and a two-finger tap the right.
+  - Buttons are released when the capture ends, the page loses focus, or reports stop for 1.5 s.
+- **Programs and files** ("Files" button, or drop a file on the page).
+  - Uploads go into `--spool` (default `m65web_spool/` next to the script; keep it out of git) and
+    are never executed on the PC. At most `--max-upload` bytes (64 MB); the spool keeps the
+    newest 40 files / 512 MB.
+  - MEGA65, over the module's monitor port:
+    - Run: `m65 -l tcp#<module>:4510 [-4] FILE`, then m65d types RUN. m65's own `-r` lost its RUN
+      on this link.
+    - SD card through `mega65_ftp`: copy, copy and mount (.D81), list, get, delete, mount.
+      `mega65_ftp` switches to C64 mode for its helper and resets the MEGA65 afterwards; the page
+      asks first.
+    - If a program is in memory, `mega65_ftp` refuses to start. That check also protects a
+      running flash utility, so the server never passes `-F`. The page offers "NEW and retry" or
+      "Reset and retry" instead.
+    - While a tool owns the monitor, the page's keys and mouse wait.
+  - X16: the card through m65d's `x16card` commands, with files copied by scp into the module's
+    upload directory: copy, copy and run, list, get, delete. A write restarts a running X16.
+  - Both cores: paste text to be typed (m65d `type`), a PNG screenshot at the live size, a 10 s
+    sound clip.
+- **One owner of the dongle.** Only one program can open the capture device, so other tools take
+  their pictures from the server while it runs:
+  - `GET /frame.png` or `/frame.jpg`: a fresh frame, still 720x576 on every core so older tools
+    keep working; `?size=native` for the live size, `?size=WxH` to scale.
+  - Also `/audio.wav?s=N`, `/stream` and `/state` (JSON: core, live size, job, ...).
+  - The capture starts on demand and is released 5 s after the last use.
+  - `POST /pause?s=N` releases the devices for N seconds, for a test that needs the raw device.
+- **Security: no authentication.** Bind it to a LAN address only, never to a public interface.
+  - Anyone who can reach the port can:
+    - type on, reset and core-switch the machines, and move their mouse;
+    - upload files (size-capped, into the spool), run any program on the MEGA65 or X16;
+    - copy, overwrite and delete files on their SD cards. The MEGA65's system files are refused:
+      `MEGA65.ROM`, `MEGA65.D81`, `*.M65`, `*.COR`, `*.BIT`.
+  - Nothing reaches a shell on the PC:
+    - the tools get argument lists only;
+    - file names are limited to letters, digits and `. _ -` (no paths, no leading `.` or `-`);
+    - card paths are checked part by part;
+    - only a fixed set of m65d commands is sent.
 
 Cursor up/left are sent like a real MEGA65 keyboard sends them: as the dedicated keys (MEGA65
 core `keyup`/`keyleft`, C64 core keyboard keys 73/74) **and** as RIGHT SHIFT + DOWN/RIGHT in the

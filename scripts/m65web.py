@@ -19,12 +19,39 @@ MJPEG stream plus the browser's keyboard, forwarded to m65d's control port on th
 - Screenshots for other tools (so nobody else has to open the capture device while this server
   runs): GET /frame.jpg (the dongle's JPEG frame as it is) or /frame.png (converted).  A request
   starts the capture when needed and skips the first 25 frames after a start (stale frames).
+- Mouse: the Mouse button captures the browser's mouse (pointer lock; afterwards a click on the
+  picture captures it again); Esc or Ctrl+Alt+M releases it.  The page sums the movement and posts
+  it ~50 times a second (only when something changed) as /mouse {sid, seq, dx, dy, b} (dy grows
+  downward, b: 1 left, 2 right, 4 middle); the server sends m65d `mouse dx -dy b` on a connection
+  of its own (the key path never waits for it), at most 50 a second and 255 counts per axis each
+  (the rest follows; an X16 reads one PS/2 packet per frame), summing what arrives meanwhile.
+  Buttons are let go when the capture ends, the page loses focus or stops reporting for 1.5 s.
+  Touch: with the Mouse button on, a drag on the picture moves, a tap clicks left, a two-finger tap
+  right.  /state tells the page the running core (m65d `core`) to name the mouse it drives.
+- The page follows the running core (/state `core`, from m65d): title, buttons, help, on-screen
+  keyboard.  X16 core (m65d core id 5, a PC keyboard): the held keys go to m65d as PC keys in press
+  order (`pckeys`; an m65d without it: `keys` with what survives the MEGA65 matrix, modifiers a step
+  ahead); RUN/STOP (Pause), 40/80 (Scroll Lock), NMI, Reset buttons; the keyboard views "PC" and
+  "X16 keyboard" show what the X16 KERNAL makes of each key, legends and PETSCII graphics read from
+  the X16 ROM file given with --x16-rom (kept in memory, only the 1 KB character set is served).
+- Capture profile per core (--profile CORE=WxH@FPS, default x16=640x480@60, the rest --size/--fps):
+  a core change re-opens the dongle.  /frame.png|jpg[?size=WxH|native]: without size= still 720x576
+  (tools written for the MEGA65 picture), native = the live size.
+- Files (the Files panel): uploads (POST /upload?name=, at most --max-upload) into --spool; jobs
+  (POST /job, GET /job): MEGA65 = mega65-tools' m65 (load + run, C64 mode) and mega65_ftp (SD card:
+  put, mount, dir, get, del) over the module's monitor port; X16 = m65d's x16card commands with scp
+  into the module's upload directory; paste text = m65d `type`.  One job at a time; while a MEGA65
+  tool runs the page's keys and mouse are held back.
+- --no-capture: page and API without the dongle (tests while another viewer owns it).
 - No authentication: bind it to a LAN address only.  Only the fixed commands below reach m65d.
 Python standard library only.
 """
 import argparse
 import http.server
 import json
+import os
+import re
+import shutil
 import signal
 import socket
 import struct
@@ -242,11 +269,271 @@ def build_views():
     return {"mega65": mega, "pc": pc, "pc_extra": extra}
 
 
-class M65:
-    """Ordered sender of control commands to m65d (one short TCP connection per command)."""
+# ------------------------------------------------------------------------------------------------
+# The X16 core (m65d core id 5) has a PC keyboard: m65d sends each PC key as an IBM System/2 key number
+# to the X16's system controller and the X16 KERNAL decodes it with the keymap tables of its ROM.
+# KeyboardEvent.code -> Linux input key code (the identity m65d's `pckeys` takes, = a USB key)
+EVDEV = {"Escape": 1, "Backquote": 41, "Minus": 12, "Equal": 13, "Backspace": 14, "Tab": 15,
+         "BracketLeft": 26, "BracketRight": 27, "Backslash": 43, "CapsLock": 58, "Semicolon": 39, "Quote": 40,
+         "Enter": 28, "ShiftLeft": 42, "Comma": 51, "Period": 52, "Slash": 53, "ShiftRight": 54,
+         "ControlLeft": 29, "MetaLeft": 125, "AltLeft": 56, "Space": 57, "AltRight": 100, "MetaRight": 126,
+         "ContextMenu": 127, "ControlRight": 97, "PrintScreen": 99, "ScrollLock": 70, "Pause": 119,
+         "Insert": 110, "Home": 102, "PageUp": 104, "Delete": 111, "End": 107, "PageDown": 109,
+         "ArrowUp": 103, "ArrowLeft": 105, "ArrowDown": 108, "ArrowRight": 106, "F11": 87, "F12": 88,
+         "NumLock": 69, "NumpadDivide": 98, "NumpadMultiply": 55, "NumpadSubtract": 74, "NumpadAdd": 78,
+         "NumpadEnter": 96, "NumpadDecimal": 83, "IntlBackslash": 86}
+EVDEV.update({"F%d" % (i + 1): 59 + i for i in range(10)})
+EVDEV.update({"Digit" + c: 2 + i for i, c in enumerate("1234567890")})
+EVDEV.update({"Numpad" + c: v for c, v in zip("0123456789", (82, 79, 80, 81, 75, 76, 77, 71, 72, 73))})
+for _row, _first in (("QWERTYUIOP", 16), ("ASDFGHJKL", 30), ("ZXCVBNM", 44)):
+    EVDEV.update({"Key" + c: _first + i for i, c in enumerate(_row)})
+# Linux key code -> IBM key number as m65d sends it (= m65x16.EVDEV_IBM of the installed daemon,
+# af1fbe55; the tests compare): only to name the X16's keys here, the daemon does the sending
+EVDEV_IBM = {1: 110, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8, 9: 9, 10: 10, 11: 11, 12: 12, 13: 13, 14: 15, 15: 16,
+             16: 17, 17: 18, 18: 19, 19: 20, 20: 21, 21: 22, 22: 23, 23: 24, 24: 25, 25: 26, 26: 27, 27: 28, 28: 43,
+             29: 58, 30: 31, 31: 32, 32: 33, 33: 34, 34: 35, 35: 36, 36: 37, 37: 38, 38: 39, 39: 40, 40: 41, 41: 1,
+             42: 44, 43: 29, 44: 46, 45: 47, 46: 48, 47: 49, 48: 50, 49: 51, 50: 52, 51: 53, 52: 54, 53: 55, 54: 57,
+             55: 100, 56: 60, 57: 61, 58: 30, 59: 112, 60: 113, 61: 114, 62: 115, 63: 116, 64: 117, 65: 118,
+             66: 119, 67: 120, 68: 121, 69: 90, 70: 125, 71: 91, 72: 96, 73: 101, 74: 105, 75: 92, 76: 97, 77: 102,
+             78: 106, 79: 93, 80: 98, 81: 103, 82: 99, 83: 104, 86: 45, 87: 122, 88: 123, 96: 108, 97: 64, 98: 95,
+             99: 124, 100: 62, 102: 80, 103: 83, 104: 85, 105: 79, 106: 89, 107: 81, 108: 84, 109: 86, 110: 75,
+             111: 76, 119: 126, 125: 59, 126: 63, 127: 65}
+# An m65d without `pckeys` only has the MEGA65 matrix path (`keys`): it sends a matrix key to the X16 as
+# the lowest Linux key code whose USB mapping is that single matrix key.  The keys that survive that
+# round trip (Linux code -> matrix key; checked against the installed m65input.KEYMAP by the tests);
+# some others by substitution; the rest (F2/4/6/8/10/12, Caps Lock, AltGr, Page Up, Delete, Menu,
+# Right Win, Num Lock) cannot be sent that way.
+X16_FALLBACK = {1: "RUNSTOP", 2: "1", 3: "2", 4: "3", 5: "4", 6: "5", 7: "6", 8: "7", 9: "8", 10: "9", 11: "0",
+                12: "+", 13: "-", 14: "INST", 15: "TAB", 16: "Q", 17: "W", 18: "E", 19: "R", 20: "T", 21: "Y",
+                22: "U", 23: "I", 24: "O", 25: "P", 26: "@", 27: "*", 28: "RETURN", 29: "CTRL", 30: "A", 31: "S",
+                32: "D", 33: "F", 34: "G", 35: "H", 36: "J", 37: "K", 38: "L", 39: ":", 40: ";", 41: "LEFTARROW",
+                42: "LSHIFT", 43: "=", 44: "Z", 45: "X", 46: "C", 47: "V", 48: "B", 49: "N", 50: "M", 51: ",",
+                52: ".", 53: "/", 54: "RSHIFT", 56: "ALT", 57: "SPACE", 59: "F1", 61: "F3", 63: "F5", 65: "F7",
+                67: "F9", 70: "NOSCRL", 87: "F11", 99: "HELP", 102: "HOME", 106: "RIGHT", 107: "UPARROW",
+                108: "DOWN", 109: "POUND", 125: "MEGA"}
+X16_FALLBACK_SUBST = {97: [29], 126: [125], 96: [28], 110: [42, 14],     # Right Ctrl, Right Win, keypad Enter,
+                      119: [29, 46]}                                     # Insert = Shift+DEL, Pause = Ctrl+C (STOP)
+X16_FALLBACK_SUBST.update({c: [v] for c, v in ((82, 11), (79, 2), (80, 3), (81, 4), (75, 5), (76, 6), (77, 7),
+                                                (71, 8), (72, 9), (73, 10), (83, 52), (74, 12), (98, 53))})
+X16_FALLBACK_SUBST.update({78: [42, 13], 55: [42, 9]})                   # keypad as the main keys: + * with Shift
+X16_FALLBACK_DED = {103: 0x10, 105: 0x20}           # cursor up / left: the `keys` 10th value only
+MOD_EVDEV = {29, 97, 42, 54, 56, 100, 125, 126}
 
-    def __init__(self, host):
-        self.host = host
+# what is in the 256 KB ROM (x16-rom inc/banks.inc, cfg/keymap-x16.cfgtpl, cfg/charset-x16.cfgtpl): bank 1 =
+# keymaps (at $C000 16-byte entries: 14-byte name, 0 = end, address of an LZSA2 block of 11 tables of 128
+# bytes chosen by the modifier bits, CAPS bits, dead keys, name), bank 6 = character sets, the first the
+# PETSCII upper-case / graphics set.  The same reading as the HDMI keyboard map (m65kbdmap.py --core x16).
+X16_ROM_SIZE, X16_BANK = 0x40000, 0x4000
+X16_KEYMAP_LEN = 11 * 128 + 16 + 224 + 14
+X16_LAYOUT_NAME = "ABC/X16"                     # the KERNAL's first keymap = its default (keymap/keymap.s)
+# kernal/drivers/x16/ps2kbd.s: modifier keys (IBM number -> legend), keys handled in its code
+X16_MOD_TEXT = {0x2C: "SHIFT", 0x39: "SHIFT", 0x3A: "CTRL", 0x40: "CTRL", 0x3C: "ALT", 0x3E: "ALT GR",
+                0x3B: "WIN", 0x3F: "WIN", 0x7D: "40/80", 0x1E: "CAPS LOCK", 0x5A: "NUM LOCK"}
+X16_PAUSE = 0x7E                                # STOP, with SHIFT RUN (ps2kbd.s is_reg_key)
+X16_CODE_TEXT = {0x03: "STOP", 0x83: "RUN", 0x0D: "RETURN", 0x14: "DEL", 0x94: "INST", 0x13: "HOME", 0x93: "CLR",
+                 0x09: "TAB", 0x1B: "ESC", 0x04: "END", 0x91: "↑", 0x11: "↓", 0x9D: "←",
+                 0x1D: "→", 0x82: "PG UP", 0x02: "PG DN", 0x19: "FWD DEL", 0x06: "MENU", 0x85: "F1",
+                 0x89: "F2", 0x86: "F3", 0x8A: "F4", 0x87: "F5", 0x8B: "F6", 0x88: "F7", 0x8C: "F8", 0x10: "F9",
+                 0x15: "F10", 0x16: "F11", 0x17: "F12", 0x20: "", 0xA0: ""}
+X16_CHAR = {0x5C: "£", 0x5E: "↑", 0x5F: "←", 0xDE: "π", 0xFF: "π"}
+X16_SHIFT_SHOWN = {0x94, 0x93, 0x83}
+# the screen editor's F-key texts (kernal/cbm/editor.s fkeydtb): F1 LIST, F2 SAVE"@:, F3 LOAD ", F4 SCREEN -1
+# (40/80), F5 RUN, F6 MONITOR, F7 DOS"$, F8 DOS"
+X16_FKEY = {0x85: "LIST", 0x89: "SAVE", 0x86: "LOAD", 0x8A: "40/80", 0x87: "RUN", 0x8B: "MON", 0x88: "DIR",
+            0x8C: "DOS"}
+
+
+def lzsa2(src, pos=0):
+    """a raw LZSA2 block (as the KERNAL's memory_decompress, kernal/lzsa.s) from src[pos:] -> bytes"""
+    out, p, nib = bytearray(), [pos], []
+
+    def byte():
+        p[0] += 1
+        return src[p[0] - 1]
+
+    def nibble():
+        if nib:
+            return nib.pop()
+        v = byte()
+        nib.append(v & 15)
+        return v >> 4
+    off = 0
+    while True:
+        tok = byte()
+        lit = tok >> 3 & 3
+        if lit == 3:
+            lit = 3 + nibble()
+            if lit == 18:
+                lit = 18 + byte()
+                if lit == 18 + 239:
+                    lit = byte() | byte() << 8
+        out += src[p[0]:p[0] + lit]
+        p[0] += lit
+        xyz, z = tok >> 5, (tok >> 5 & 1) ^ 1
+        if xyz < 2:
+            off = 0xFFE0 | nibble() << 1 | z
+        elif xyz < 4:
+            off = 0xFE00 | z << 8 | byte()
+        elif xyz < 6:
+            off = ((0xE000 | nibble() << 9 | z << 8) - 512 + byte()) & 0xFFFF
+        elif xyz == 6:
+            off = byte() << 8
+            off |= byte()
+        ml = (tok & 7) + 2
+        if ml == 9:
+            ml += nibble()
+            if ml == 24:
+                b = byte()
+                if b == 232:
+                    return bytes(out)
+                ml = byte() | byte() << 8 if b == 233 else 24 + b
+        s = len(out) - (0x10000 - off)
+        if s < 0:
+            raise ValueError("LZSA2 offset before the start")
+        for i in range(ml):
+            out.append(out[s + i])
+
+
+def load_x16_rom(path, layout=X16_LAYOUT_NAME):
+    """{"charset": 1 KB upper-case / graphics set, "tables": {modifier bits: 128 bytes}} from the X16 ROM
+    file, {} when it cannot be read.  Kept in memory only (the ROM is the user's, never published)."""
+    if not path:
+        return {}
+    try:
+        with open(path, "rb") as f:
+            rom = f.read(X16_ROM_SIZE + 1)
+    except OSError as e:
+        log("x16 rom: %s" % e)
+        return {}
+    if len(rom) != X16_ROM_SIZE:
+        log("x16 rom: %s has %d bytes, not an X16 ROM" % (path, len(rom)))
+        return {}
+    out = {}
+    cs = rom[6 * X16_BANK:6 * X16_BANK + 1024]
+    if any(cs[8:16]) and any(cs[0x40 * 8:0x40 * 8 + 8]) and not any(cs[0x20 * 8:0x20 * 8 + 8]):
+        out["charset"] = cs
+    bank = rom[X16_BANK:2 * X16_BANK]
+    for i in range(32):
+        e = bank[16 * i:16 * i + 16]
+        if not e[0]:
+            break
+        if e[:14].split(b"\0")[0].decode("latin-1") != layout:
+            continue
+        try:
+            data = lzsa2(bank, (e[14] | e[15] << 8) - 0xC000)
+        except (IndexError, ValueError):
+            data = b""
+        if len(data) == X16_KEYMAP_LEN:
+            tabs = {data[128 * k]: data[128 * k:128 * k + 128] for k in range(11) if data[128 * k] != 0xFF}
+            if 0 in tabs and 1 in tabs:
+                out["tables"] = tabs
+    log("x16 rom %s: keymap %s, character set %s" % (path, "found" if "tables" in out else "MISSING",
+                                                     "found" if "charset" in out else "MISSING"))
+    return out
+
+
+def x16_text(p):
+    """PETSCII code as a key legend: a word or a character; None = graphics (drawn from the font)"""
+    if p in X16_CODE_TEXT:
+        return X16_CODE_TEXT[p]
+    if p in X16_CHAR:
+        return X16_CHAR[p]
+    if 0x21 <= p <= 0x5F:
+        return chr(p)
+    return None
+
+
+def x16_key(code, rom):
+    """what the X16 makes of PC key `code` (KeyboardEvent.code): {legend, sh, sub, pet (plain, SHIFT,
+    ALT, CTRL) or None, kind: dead (m65d sends nothing) / none (the KERNAL types nothing) / mod / key}"""
+    c = {"kind": "dead", "legend": "", "sh": "", "sub": "", "pet": None}
+    ibm = EVDEV_IBM.get(EVDEV.get(code))
+    if ibm is None:
+        return c
+    if ibm in X16_MOD_TEXT:
+        c.update(kind="mod", legend=X16_MOD_TEXT[ibm], sub="C=" if ibm == 0x3C else "")
+        return c
+    if ibm == X16_PAUSE:
+        c.update(kind="key", legend="STOP", sh="RUN", pet=[0x03, 0x83, 0, 0])
+        return c
+    tabs = rom.get("tables")                    # what each key types comes from the ROM file only
+    pet = [tabs[t][ibm] if t in tabs else 0 for t in (0, 1, 2, 4)] if tabs else None
+    if pet is not None and not any(pet):
+        c["kind"] = "none"
+        return c
+    c["kind"], c["pet"] = "key", pet
+    if pet is None or not pet[0]:                   # no ROM: the PC cap
+        c["legend"] = pc_label(code)
+        return c
+    c["legend"] = x16_text(pet[0]) or ""
+    if code == "Space":
+        c["legend"] = ""
+    if pet[0] in X16_FKEY:
+        c["sub"] = X16_FKEY[pet[0]]
+    elif pet[1] != pet[0] and (pet[1] in X16_SHIFT_SHOWN or 0x21 <= pet[1] <= 0x5F or pet[1] in X16_CHAR):
+        c["sh"] = x16_text(pet[1]) or ""
+    return c
+
+
+# The X16 keyboard view: the shape of the machine's own keyboard (a compact 6-row board, 16 units wide), as
+# (PC key code or a pseudo id, own legend or None = what the KERNAL gives, width).  Pseudo ids: "X16:NMI"
+# (RESTORE: no key code; the NMI action when the bitstream has it), "X16:FN" (the keyboard's own Fn layer:
+# no code).  The machine's logo key is the PC's Win key (a KERNAL modifier), drawn with a neutral glyph.
+X16_KBD = [
+    [("Escape", "ESC", 0.94)] + [("F%d" % i, None, 0.94) for i in range(1, 13)]
+    + [("X16:NMI", "RESTORE", 0.94), ("ScrollLock", "40/80 DISPLAY", 0.94), ("Pause", "RUN STOP", 0.94),
+       ("Delete", "DEL", 0.94)],
+    [("Backquote", None, 1)] + [("Digit" + c, None, 1) for c in "1234567890"]
+    + [("Minus", None, 1), ("Equal", None, 1), ("Backspace", "BACKSPACE", 2), ("Home", "CLR HOME", 1)],
+    [("Tab", "TAB", 1.5)] + [("Key" + c, None, 1) for c in "QWERTYUIOP"]
+    + [("BracketLeft", None, 1), ("BracketRight", None, 1), ("Backslash", None, 1.5), ("PageUp", "PAGE UP", 1)],
+    [("CapsLock", "SHIFT LOCK", 1.75)] + [("Key" + c, None, 1) for c in "ASDFGHJKL"]
+    + [("Semicolon", None, 1), ("Quote", None, 1), ("Enter", "RETURN", 2.25), ("PageDown", "PAGE DN", 1)],
+    [("ShiftLeft", "SHIFT", 2.25)] + [("Key" + c, None, 1) for c in "ZXCVBNM"]
+    + [("Comma", None, 1), ("Period", None, 1), ("Slash", None, 1), ("ShiftRight", "SHIFT", 1.75),
+       ("ArrowUp", "▲", 1), ("End", "END", 1)],
+    [("ControlLeft", "CTRL", 1), ("MetaLeft", "◆", 1), ("X16:FN", "FN", 1), ("AltLeft", "ALT", 1),
+     ("Space", "", 5), ("AltRight", "ALT", 1), ("ContextMenu", "MENU", 1), ("ControlRight", "CTRL", 1),
+     ("Insert", "INST", 1), ("ArrowLeft", "◀", 1), ("ArrowDown", "▼", 1), ("ArrowRight", "▶", 1)],
+]
+
+
+def build_x16_views(rom):
+    """the two pictures of the on-screen keyboard on the X16 core: "pc" (the PC keyboard, each key with
+    what the X16 makes of it) and "x16" (the machine's keyboard shape, each key with the PC key for it)"""
+    def key(code, w, own=None):
+        if code is None:
+            return {"id": None, "w": w, "legend": "", "sh": "", "pc": ""}
+        if code.startswith("X16:"):
+            return {"id": code, "w": w, "legend": own or "", "sh": "", "pc": "", "dead": code == "X16:FN",
+                    "special": code}
+        c = x16_key(code, rom)
+        k = {"id": code, "w": w, "legend": own if own is not None else c["legend"], "sh": c["sh"],
+             "sub": c["sub"], "pet": c["pet"], "pc": ""}
+        if c["kind"] == "dead":
+            k["dead"] = True
+        elif c["kind"] == "none":
+            k["none"] = True
+        if own is not None and k["sh"] and k["sh"].upper() in own.upper():
+            k["sh"] = ""                            # CLR in "CLR HOME", RUN in "RUN STOP"
+        lab = pc_label(code)
+        if lab and lab.upper().replace(" ", "") != k["legend"].upper().replace(" ", ""):
+            k["pc"] = lab
+        if k["pc"] and k["sh"] and w <= 1 and len(k["pc"]) + len(k["sh"]) > 5:
+            k["title"], k["pc"] = "PC key: " + k["pc"], ""      # no room for both on a narrow key
+        return k
+    pc = [[key(code, w) for code, w in row] for row in PC_LAYOUT]
+    x16 = [[key(code, w, own) for code, own, w in row] for row in X16_KBD]
+    return {"pc": pc, "x16": x16, "rom": bool(rom.get("tables")), "font": bool(rom.get("charset"))}
+
+
+class M65:
+    """Ordered sender of control commands to m65d (one short TCP connection per command).  An item is
+    a line, or a function called in this thread with request(line, quiet=False) -> reply (it decides
+    there, in order with the other items, what to send: the X16 key path)."""
+
+    def __init__(self, host, port=4511):
+        self.host, self.port = host, port
         self.q = []
         self.cv = threading.Condition()
         self.last_err = ""
@@ -257,28 +544,644 @@ class M65:
             self.q.append(line)
             self.cv.notify()
 
+    def request(self, line, quiet=False):
+        try:
+            with socket.create_connection((self.host, self.port), timeout=3) as s:
+                s.sendall((line + "\n").encode())
+                s.settimeout(3)
+                r = s.recv(4096).decode("latin-1").strip()
+            if not r.startswith("ok"):
+                if not quiet:
+                    self.last_err = "%s -> %s" % (line, r)
+                    log("m65d:", self.last_err)
+            else:
+                self.last_err = ""
+            return r
+        except OSError as e:
+            self.last_err = "m65d unreachable: %s" % e
+            log(self.last_err)
+            return ""
+
     def run(self):
         while True:
             with self.cv:
                 while not self.q:
                     self.cv.wait()
                 line = self.q.pop(0)
+            if callable(line):
+                try:
+                    line(self.request)
+                except Exception as e:          # a job must not stop the sender
+                    log("m65d job:", repr(e))
+                continue
             if line.startswith("sleep "):
                 time.sleep(float(line.split()[1]))
                 continue
+            self.request(line)
+
+
+def ask(host, port, line, timeout=3.0):
+    """one control command to m65d on a short connection -> its reply line ("" when unreachable)"""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as s:
+            s.sendall((line + "\n").encode())
+            buf = b""
+            while b"\n" not in buf and len(buf) < 65536:
+                d = s.recv(4096)
+                if not d:
+                    break
+                buf += d
+        return buf.decode("latin-1").strip()
+    except OSError:
+        return ""
+
+
+class Mouse:
+    """The page's relative mouse -> m65d `mouse dx dy b` (there dy > 0 = up; the page's dy grows
+    downward, so the sign is turned here).  A thread of its own with its own connection: the key
+    path (M65) never waits for the mouse.  Movement that arrives while a command is out is summed;
+    each command carries at most STEP counts per axis and goes out at most every INTERVAL s (the
+    X16 reads one PS/2 packet per frame from a 5-packet queue), the rest follows.  Button changes
+    are queued, so a click shorter than a command's round trip is still seen."""
+    STEP = 255
+    INTERVAL = 0.02
+    TIMEOUT = 1.5           # buttons held without a report for this long are let go
+
+    def __init__(self, host, port=4511):
+        self.host, self.port = host, port
+        self.cv = threading.Condition()
+        self.dx = self.dy = 0           # not yet sent (page convention: dy down)
+        self.bq = []                    # button states not yet sent, oldest first
+        self.b = 0                      # latest button state from the page
+        self.sent_b = 0                 # what m65d has
+        self.owner = None
+        self.seq = -1
+        self.stamp = 0.0
+        self.sock = None
+        self.cmds = 0                   # commands sent (tests, /state)
+        self.busy = None                # a host tool owns the MEGA65: reports are dropped meanwhile
+        self.last_err = ""
+        threading.Thread(target=self.run, daemon=True).start()
+        threading.Thread(target=self.watchdog, daemon=True).start()
+
+    def set_buttons(self, b):
+        if b != (self.bq[-1] if self.bq else self.sent_b):
+            self.bq = (self.bq + [b])[-16:]
+        self.b = b
+
+    def update(self, sid, seq, dx, dy, b):
+        with self.cv:
+            if sid == self.owner and seq <= self.seq:
+                return                  # late or repeated report
+            if sid != self.owner and not (dx or dy or b):
+                return                  # another page's idle report must not release buttons
+            self.owner, self.seq, self.stamp = sid, seq, time.time()
+            if self.busy:
+                return
+            self.dx += dx
+            self.dy += dy
+            self.set_buttons(b)
+            self.cv.notify()
+
+    def release(self):
+        with self.cv:
+            self.set_buttons(0)
+            self.cv.notify()
+
+    def watchdog(self):
+        while True:
+            time.sleep(0.25)
+            with self.cv:
+                if self.b and time.time() - self.stamp > self.TIMEOUT:
+                    log("mouse: no report for %.1f s, buttons released" % self.TIMEOUT)
+                    self.set_buttons(0)
+                    self.cv.notify()
+
+    def command(self, line):
+        """send one line on the kept connection (reconnects once); True when m65d said ok"""
+        for attempt in (0, 1):
             try:
-                with socket.create_connection((self.host, 4511), timeout=3) as s:
-                    s.sendall((line + "\n").encode())
-                    s.settimeout(3)
-                    r = s.recv(4096).decode("latin-1").strip()
-                if not r.startswith("ok"):
-                    self.last_err = "%s -> %s" % (line, r)
-                    log("m65d:", self.last_err)
-                else:
+                if self.sock is None:
+                    self.sock = socket.create_connection((self.host, self.port), timeout=3)
+                self.sock.sendall((line + "\n").encode())
+                buf = b""
+                while b"\n" not in buf:
+                    d = self.sock.recv(4096)
+                    if not d:
+                        raise OSError("connection closed")
+                    buf += d
+                r = buf.decode("latin-1").strip()
+                if r.startswith("ok"):
                     self.last_err = ""
+                    return True
+                self.last_err = "%s -> %s" % (line, r)
+                log("m65d:", self.last_err)
+                return False
             except OSError as e:
-                self.last_err = "m65d unreachable: %s" % e
-                log(self.last_err)
+                self.close()
+                self.last_err = "m65d unreachable (mouse): %s" % e
+        log(self.last_err)
+        return False
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def run(self):
+        last = 0.0
+        while True:
+            with self.cv:
+                if not self.cv.wait_for(lambda: self.dx or self.dy or self.bq, timeout=10.0):
+                    self.close()        # idle: do not keep a connection open at m65d
+                    continue
+            pause = last + self.INTERVAL - time.time()
+            if pause > 0:
+                time.sleep(pause)       # movement keeps summing meanwhile
+            with self.cv:
+                sx = max(-self.STEP, min(self.STEP, self.dx))
+                sy = max(-self.STEP, min(self.STEP, self.dy))
+                self.dx -= sx
+                self.dy -= sy
+                b = self.bq[0] if self.bq else self.sent_b
+            ok = self.command("mouse %d %d %d" % (sx, -sy, b))
+            last = time.time()
+            with self.cv:
+                self.cmds += 1
+                if ok:
+                    if self.bq and self.bq[0] == b:
+                        self.bq.pop(0)
+                    self.sent_b = b
+            if not ok:                  # a button change is tried again, the movement is dropped
+                time.sleep(1.0)         # m65d away: no busy retries
+
+
+class CoreInfo:
+    """Which core runs (m65d `core`), whether the joystick ports are swapped (`inputs`) and what this
+    m65d offers (`caps`; an older one answers "err unknown command": caps stay empty).  Asked every
+    2 s while a page polls /state or the capture runs (the capture profile follows the core); at once
+    after a core switch from the page (poke)."""
+
+    def __init__(self, host, port=4511, active=lambda: False):
+        self.host, self.port = host, port
+        self.core, self.ports, self.slot1, self.asked = "", "", "", 0.0
+        self.switching = False          # m65d answers core=None while the FPGA is being reconfigured
+        self.caps, self.caps_at = {}, 0.0
+        self.active = active
+        self.listeners = []             # f(core) on a change
+        self.ev = threading.Event()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def poke(self):
+        self.asked = time.time()
+        self.ev.set()
+
+    @staticmethod
+    def parse_caps(r):
+        if not r.startswith("ok"):
+            return {}
+        out = {}
+        for w in r[2:].split():
+            if "=" in w:
+                k, v = w.split("=", 1)
+                out[k] = [x for x in v.split(",") if x]
+        return out
+
+    def query(self):
+        import re
+        r = ask(self.host, self.port, "core")
+        m = re.search(r"core=(\S+)", r)
+        core = m.group(1) if m else ""
+        if core in ("None", "") and r.startswith("ok"):
+            self.switching = True       # no core answering yet: keep the last one, re-open nothing
+            return
+        self.switching = False
+        m = re.search(r"slot1=(\S+)", r)
+        self.slot1 = m.group(1) if m else ""
+        ports = ""
+        if core in ("mega65", "c64", "amiga", "vixen32"):
+            m = re.search(r"ports=(\w+)", ask(self.host, self.port, "inputs"))
+            ports = m.group(1) if m else ""
+        self.ports = ports
+        if time.time() - self.caps_at > 30 or core != self.core:
+            self.caps, self.caps_at = self.parse_caps(ask(self.host, self.port, "caps")), time.time()
+        if core and core != self.core:
+            log("core: %s" % core)
+            self.core = core
+            for f in self.listeners:
+                try:
+                    f(core)
+                except Exception as e:
+                    log("core listener:", repr(e))
+
+    def run(self):
+        while True:
+            self.ev.wait(2.0)
+            self.ev.clear()
+            if time.time() - self.asked > 5.0 and not self.active():
+                continue
+            self.query()
+
+
+SAFE_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
+
+
+def safe_name(n):
+    """a file name the page may use: letters, digits, . _ -, 1-64 characters, no leading . or -"""
+    return isinstance(n, str) and bool(SAFE_NAME.match(n)) and ".." not in n
+
+
+def safe_path(p):
+    """a card path: safe names separated by '/', optionally starting with '/' ("" or "/" = the root)"""
+    if not isinstance(p, str) or len(p) > 255:
+        return False
+    parts = [x for x in p.split("/") if x]
+    return all(safe_name(x) for x in parts) and "//" not in p.strip("/")
+
+
+class Jobs:
+    """File and program transfers, one at a time, in a thread; the page polls GET /job.
+    MEGA65: the host tools over the module's monitor port (m65: load + run a PRG, MEGA65 or C64 mode;
+    mega65_ftp: the SD card).  While one of them owns the MEGA65 the page's keys, mouse and the
+    character set reads are held back.  X16: m65d's x16card commands, files copied with scp into
+    the module's upload directory (ext/x16/web_daemon_interface.md).  Uploads live in the spool
+    directory (never executed here); names are checked by safe_name / safe_path."""
+    TOOL_TIMEOUT = 300
+
+    def __init__(self, a, keys, mouse, chargen, coreinfo, m65):
+        self.host, self.ctl_port, self.mon_port = a.m65, a.ctl_port, a.mon_port
+        self.spool = os.path.abspath(a.spool)
+        self.out = os.path.join(self.spool, "out")
+        os.makedirs(self.out, mode=0o700, exist_ok=True)
+        self.m65_tool, self.ftp_tool, self.scp = a.m65_tool, a.ftp_tool, a.scp
+        self.ssh_user, self.max_upload = a.ssh_user, a.max_upload
+        self.RESET_WAIT = a.reset_wait
+        self.keys, self.mouse, self.chargen, self.coreinfo, self.m65 = keys, mouse, chargen, coreinfo, m65
+        self.lock = threading.Lock()
+        self.job = {"op": "", "state": "idle", "msg": "", "result": None, "t0": 0.0, "t1": 0.0}
+
+    def tools(self):
+        return {"m65": bool(self.m65_tool and os.access(self.m65_tool, os.X_OK)),
+                "ftp": bool(self.ftp_tool and os.access(self.ftp_tool, os.X_OK))}
+
+    def state(self):
+        with self.lock:
+            j = dict(self.job)
+        if j["state"] == "running":
+            j["secs"] = round(time.time() - j["t0"], 1)
+        return j
+
+    # ---- the spool
+    def store(self, name, rfile, length):
+        """an upload into the spool -> (ok, message)"""
+        if not safe_name(name):
+            return False, "bad file name (letters, digits, . _ -, up to 64)"
+        if length <= 0 or length > self.max_upload:
+            return False, "file too large (at most %d bytes)" % self.max_upload
+        part = os.path.join(self.spool, name + ".part")
+        left = length
+        with open(part, "wb") as f:
+            while left > 0:
+                d = rfile.read(min(left, 1 << 16))
+                if not d:
+                    break
+                f.write(d)
+                left -= len(d)
+        if left:
+            os.unlink(part)
+            return False, "upload incomplete"
+        os.replace(part, os.path.join(self.spool, name))
+        self.trim()
+        return True, "%d bytes" % length
+
+    def trim(self, keep=40, total=512 << 20):
+        """the spool holds at most `keep` files and `total` bytes: the oldest go"""
+        fs = []
+        for d in (self.spool, self.out):
+            for n in os.listdir(d):
+                p = os.path.join(d, n)
+                if os.path.isfile(p):
+                    st = os.stat(p)
+                    fs.append((st.st_mtime, st.st_size, p))
+        fs.sort(reverse=True)
+        size = 0
+        for i, (_, sz, p) in enumerate(fs):
+            size += sz
+            if i >= keep or size > total:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+    # ---- jobs
+    # the MEGA65 card's system files (ROM, system disk, HYPPO utilities, cores): never overwritten or deleted here
+    PROTECTED = re.compile(r"(?i)^(MEGA65\.(ROM|D81)|.*\.(M65|COR|BIT))$")
+    OPS = {"m65_run": "mega65", "sd_put": "mega65", "sd_ls": "mega65", "sd_get": "mega65", "sd_del": "mega65",
+           "sd_mount": "mega65", "x16_put": "x16card", "x16_ls": "x16card", "x16_get": "x16card",
+           "x16_rm": "x16card", "type": ""}
+
+    def start(self, body):
+        op = body.get("op")
+        if op not in self.OPS:
+            return False, "unknown operation"
+        for k in ("name",):
+            if k in body and not safe_name(body[k]):
+                return False, "bad file name"
+        if "path" in body and not safe_path(body["path"]):
+            return False, "bad path"
+        if body.get("clear") not in (None, "new", "reset"):
+            return False, "bad clear option"
+        if op in ("m65_run", "sd_put", "x16_put") and not os.path.isfile(os.path.join(self.spool, body.get("name", ""))):
+            return False, "no such upload"
+        if op in ("sd_put", "sd_del") and self.PROTECTED.match(body.get("name", "")):
+            return False, "a MEGA65 system file: not from the browser (use the machine's own tools)"
+        need = self.OPS[op]
+        if need == "mega65":
+            t = self.tools()
+            if not t["ftp" if op.startswith("sd_") else "m65"]:
+                return False, "not available: the MEGA65 host tool is not installed on this server"
+            if self.coreinfo.core and self.coreinfo.core != "mega65":
+                return False, "the MEGA65 core is not running (now: %s)" % self.coreinfo.core
+        if need == "x16card":
+            have = self.coreinfo.caps.get("x16card", [])
+            want = {"x16_put": "put", "x16_ls": "ls", "x16_get": "get", "x16_rm": "rm"}[op]
+            if want not in have:
+                return False, "not available on this daemon (m65d has no x16card %s)" % want
+        with self.lock:
+            if self.job["state"] == "running":
+                return False, "busy: %s is running" % self.job["op"]
+            self.job = {"op": op, "state": "running", "msg": "", "result": None, "t0": time.time(), "t1": 0.0}
+        threading.Thread(target=self.run, args=(op, body), daemon=True).start()
+        return True, "started"
+
+    def finish(self, ok, msg, result=None):
+        with self.lock:
+            self.job.update(state="done" if ok else "error", msg=msg, result=result, t1=time.time())
+        log("job %s: %s %s" % (self.job["op"], "ok" if ok else "ERROR", msg))
+
+    def progress(self, msg):
+        with self.lock:
+            self.job["msg"] = msg
+
+    def run(self, op, body):
+        try:
+            getattr(self, "op_" + op)(body)
+        except Exception as e:                  # report, never kill the server
+            self.finish(False, "internal error: %r" % e)
+        finally:
+            self.keys.busy = self.mouse.busy = self.chargen.busy = None
+
+    def tool(self, argv):
+        """a MEGA65 host tool: the page's keys / mouse wait meanwhile -> (ok, output)"""
+        self.keys.release()
+        self.mouse.release()
+        self.keys.busy = self.mouse.busy = self.chargen.busy = argv[0]
+        log("tool:", " ".join(argv))
+        try:
+            r = subprocess.run(argv, capture_output=True, timeout=self.TOOL_TIMEOUT, stdin=subprocess.DEVNULL,
+                               cwd=self.spool)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return False, str(e)
+        finally:
+            self.keys.busy = self.mouse.busy = self.chargen.busy = None     # the monitor is free again
+        out = (r.stdout + r.stderr).decode("latin-1", "replace")
+        return r.returncode == 0, out
+
+    def dev(self):
+        return "tcp#%s:%d" % (self.host, self.mon_port)
+
+    RESET_WAIT = 8.0                    # m65d reset -> the MEGA65 at READY again (HYPPO + BASIC)
+    REFUSED = "refusing to start helper"
+
+    def ftp(self, *cmds):
+        argv = [self.ftp_tool, "-l", self.dev()]
+        for c in cmds + ("exit",):
+            argv += ["-c", c]
+        return self.tool(argv)
+
+    @staticmethod
+    def last_lines(out, n=3):
+        return " | ".join(l.strip() for l in out.strip().splitlines()[-n:])
+
+    @staticmethod
+    def tool_error(out):
+        """the first ERRO / CRIT line of a mega65-tools log (their lines: TIMESTAMP LEVEL text)"""
+        m = re.search(r"(?m)^\S*\s*(ERRO|CRIT)\s+(.*)$", out)
+        return m.group(2).strip() if m else ""
+
+    def monitor(self, line):
+        """one line to the MEGA65 serial monitor (m65io's TCP pipe); errors ignored"""
+        try:
+            with socket.create_connection((self.host, self.mon_port), timeout=3) as s:
+                s.sendall((line + "\r").encode())
+                time.sleep(0.2)
+        except OSError:
+            pass
+
+    def ftp_job(self, body, *cmds):
+        """mega65_ftp with the page's choice for a program in memory: body["clear"] = "new" (type NEW at
+        the READY prompt first) or "reset" (m65d reset, wait for READY).  mega65_ftp's -F (overwrite
+        the program in memory) is never used: the same check protects a running flash utility
+        (mega65_ftp.c load_helper).  -> (ok, out), or None after finishing the job with "refused"."""
+        clear = body.get("clear")
+        if clear == "new":
+            self.progress("typing NEW (the program in memory is cleared)")
+            self.keys.release()
+            self.ctl("type NEW\\n")
+            time.sleep(1.0)
+        elif clear == "reset":
+            self.progress("resetting the MEGA65, waiting %.0f s for READY" % self.RESET_WAIT)
+            self.keys.release()
+            self.ctl("reset")
+            time.sleep(self.RESET_WAIT)
+        ok, out = self.ftp(*cmds)
+        if self.REFUSED in out:
+            self.monitor("t0")          # mega65_ftp left the CPU in trace mode (t1) when it refused
+            retry = {k: v for k, v in body.items() if k != "clear"}
+            if clear:
+                self.finish(False, "still refused after %s: a program is in the MEGA65's memory again "
+                                   "(an AUTOBOOT on the mounted disk, or it was not at READY). Stop it, "
+                                   "type NEW, then try again." % ("NEW" if clear == "new" else "the reset"),
+                            {"retry": None})
+            else:
+                self.finish(False, "mega65_ftp refused: a program is in the MEGA65's memory. Listing or "
+                                   "copying needs that memory: the program is lost.", {"retry": retry})
+            return None
+        return ok, out
+
+    def op_m65_run(self, body):
+        name, c64 = body["name"], body.get("mode") == "c64"
+        argv = [self.m65_tool, "-l", self.dev()] + (["-4"] if c64 else []) + [name]
+        self.progress("loading %s%s" % (name, " in C64 mode" if c64 else ""))
+        ok, out = self.tool(argv)
+        err = self.tool_error(out)
+        if not ok or err or not re.search(r"(?m)\bloaded\s*$", out):
+            return self.finish(False, "m65: " + (err or self.last_lines(out)))
+        # m65's own -r puts RUN into the keyboard buffer as its very last act and exits: over the
+        # module's monitor port that RUN was lost (board 2026-12-04: "REM M65 INJECTING", READY, the
+        # program in memory but not started).  m65d types RUN instead, once BASIC took m65's REM line.
+        time.sleep(0.8)
+        r = self.ctl("type RUN\\n")
+        self.finish(r.startswith("ok"), ("%s loaded%s, RUN typed" % (name, " in C64 mode" if c64 else ""))
+                    if r.startswith("ok") else "%s loaded, typing RUN failed: %s" % (name, r or "m65d unreachable"))
+
+    def ftp_result(self, ok, out, good):
+        err = self.tool_error(out)
+        bad = re.search(r"(?im)^.*\b(error|failed|not found|could not)\b.*$", out)
+        return ok and not err and not bad and good, "mega65_ftp: " + (err or (bad.group(0).strip() if bad else
+                                                                            self.last_lines(out)))
+
+    def op_sd_put(self, body):
+        name = body["name"]
+        cmds = ["put %s %s" % (name, name)] + (["mount %s" % name] if body.get("mount") else [])
+        self.progress("copying %s to the SD card (the MEGA65 resets afterwards)" % name)
+        r = self.ftp_job(body, *cmds)
+        if r is None:
+            return
+        ok, msg = self.ftp_result(r[0], r[1], True)
+        self.finish(ok, ("%s copied%s" % (name, " and mounted" if body.get("mount") else "")) if ok else msg)
+
+    DIRLINE = re.compile(r"^\s*(<DIR>|\d+)\s*\|\s*([\d-]+ [\d:]+)\s*\|\s*(\S[^|]*?)\s*\|\s*(.*?)\s*$")
+
+    def op_sd_ls(self, body):
+        self.progress("reading the SD card's directory (the MEGA65 resets afterwards)")
+        r = self.ftp_job(body, "dir")
+        if r is None:
+            return
+        ents = []
+        for line in r[1].splitlines():
+            m = self.DIRLINE.match(line)
+            if m:
+                ents.append({"name": m.group(3), "long": m.group(4), "dir": m.group(1) == "<DIR>",
+                             "size": 0 if m.group(1) == "<DIR>" else int(m.group(1)), "date": m.group(2)})
+        ok, msg = self.ftp_result(r[0], r[1], bool(ents))
+        self.finish(ok, "%d entries" % len(ents) if ok else msg, {"dir": "/", "entries": ents})
+
+    def op_sd_get(self, body):
+        name = body["name"]
+        dst = os.path.join(self.out, name)
+        self.progress("reading %s from the SD card" % name)
+        r = self.ftp_job(body, "get %s %s" % (name, dst))
+        if r is None:
+            return
+        ok, msg = self.ftp_result(r[0], r[1], os.path.isfile(dst))
+        self.finish(ok, ("%s ready" % name) if ok else msg, {"download": name})
+
+    def op_sd_del(self, body):
+        r = self.ftp_job(body, "del %s" % body["name"])
+        if r is None:
+            return
+        ok, msg = self.ftp_result(r[0], r[1], "successfully deleted" in r[1])
+        self.finish(ok, ("%s deleted" % body["name"]) if ok else msg)
+
+    def op_sd_mount(self, body):
+        r = self.ftp_job(body, "mount %s" % body["name"])
+        if r is None:
+            return
+        ok, msg = self.ftp_result(r[0], r[1], True)
+        self.finish(ok, ("%s mounted" % body["name"]) if ok else msg)
+
+    # ---- X16 card through m65d
+    def ctl(self, line, timeout=120.0):
+        return ask(self.host, self.ctl_port, line, timeout=timeout)
+
+    def target(self):
+        return "%s@%s" % (self.ssh_user, self.host)
+
+    def copy(self, src, dst):
+        argv = [self.scp, "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", src, dst]
+        try:
+            r = subprocess.run(argv, capture_output=True, timeout=self.TOOL_TIMEOUT, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return False, str(e)
+        return r.returncode == 0, (r.stdout + r.stderr).decode("latin-1", "replace").strip()
+
+    def upload_dir(self):
+        d = self.coreinfo.caps.get("x16upload", ["/run/m65/upload"])
+        return d[0] if d else "/run/m65/upload"
+
+    def op_x16_put(self, body):
+        name = body["name"]
+        d = body.get("path", "")
+        self.progress("copying %s to the module" % name)
+        ok, out = self.copy(os.path.join(self.spool, name), "%s:%s/%s" % (self.target(), self.upload_dir(), name))
+        if not ok:
+            return self.finish(False, "scp: " + out[-200:])
+        self.progress("writing %s to the X16 card (a running X16 restarts)" % name)
+        r = self.ctl("x16card put %s%s" % (name, (" " + d) if d.strip("/") else ""))
+        if not r.startswith("ok"):
+            return self.finish(False, r or "m65d unreachable")
+        if not body.get("run"):
+            return self.finish(True, r[3:])
+        if "1" in self.coreinfo.caps.get("x16prg", []):
+            r2 = self.ctl("x16prg %s run" % name)
+            return self.finish(r2.startswith("ok"), "%s; %s" % (r[3:], r2))
+        if self.coreinfo.core != "x16":
+            return self.finish(True, r[3:] + "; not started: the X16 core is not running")
+        self.progress("waiting for READY, then LOAD and RUN")
+        time.sleep(2.5)
+        self.keys.release()
+        r2 = self.ctl('type LOAD"%s",8,1\\n' % name)
+        r3 = self.ctl("type RUN\\n")
+        ok = r2.startswith("ok") and r3.startswith("ok")
+        self.finish(ok, r[3:] + ("; LOAD and RUN typed" if ok else "; typing failed: %s %s" % (r2, r3)))
+
+    def op_x16_ls(self, body):
+        d = body.get("path", "") or "/"
+        r = self.ctl("x16card ls %s" % d)
+        if not r.startswith("ok"):
+            return self.finish(False, r or "m65d unreachable")
+        try:
+            res = json.loads(r[3:])
+        except ValueError:
+            return self.finish(False, "unexpected reply: %s" % r[:200])
+        self.finish(True, "%d entries" % len(res.get("entries", [])), res)
+
+    def op_x16_get(self, body):
+        path = body.get("path") or body.get("name")
+        r = self.ctl("x16card get %s" % path)
+        p = r.split()
+        if not r.startswith("ok") or len(p) < 2:
+            return self.finish(False, r or "m65d unreachable")
+        remote, name = p[1], os.path.basename(p[1])
+        if not safe_name(name):
+            return self.finish(False, "unexpected file name from m65d: %r" % name)
+        ok, out = self.copy("%s:%s" % (self.target(), remote), os.path.join(self.out, name))
+        if ok and len(p) >= 4:
+            import hashlib
+            with open(os.path.join(self.out, name), "rb") as f:
+                ok = hashlib.md5(f.read()).hexdigest() == p[3]
+            if not ok:
+                os.unlink(os.path.join(self.out, name))
+                out = "md5 mismatch"
+        self.finish(ok, ("%s ready" % name) if ok else "scp: " + out[-200:], {"download": name})
+
+    def op_x16_rm(self, body):
+        path = body.get("path") or body.get("name")
+        r = self.ctl("x16card rm %s" % path)
+        self.finish(r.startswith("ok"), r[3:] if r.startswith("ok") else (r or "m65d unreachable"))
+
+    def op_type(self, body):
+        text = body.get("text", "")
+        if not isinstance(text, str):
+            return self.finish(False, "no text")
+        text = "".join(ch for ch in text.replace("\r\n", "\n").replace("\r", "\n")
+                       if ch == "\n" or 32 <= ord(ch) < 127)[:4000]
+        if not text:
+            return self.finish(False, "nothing to type (printable ASCII and line ends only)")
+        self.keys.release()
+        n = 0
+        for i in range(0, len(text), 80):
+            chunk = text[i:i + 80].replace("\\", "").replace("\n", "\\n")
+            r = self.ctl("type " + chunk)
+            if not r.startswith("ok"):
+                return self.finish(False, "after %d characters: %s" % (n, r or "m65d unreachable"))
+            n += len(text[i:i + 80])
+            self.progress("%d of %d characters queued" % (n, len(text)))
+        self.finish(True, "%d characters typed" % n)
 
 
 class Chargen:
@@ -288,11 +1191,12 @@ class Chargen:
     def __init__(self, host):
         self.host = host
         self.data = None
+        self.busy = None                # a host tool owns the monitor: no reads meanwhile
         self.lock = threading.Lock()
 
     def read256(self, addr):
         import re
-        with socket.create_connection((self.host, 4510), timeout=3) as s:
+        with socket.create_connection((self.host, getattr(self, "port", 4510)), timeout=3) as s:
             s.sendall(("M%x\r" % addr).encode())
             s.settimeout(0.3)
             out, t0, rows = b"", time.time(), {}
@@ -313,6 +1217,8 @@ class Chargen:
     def get(self):
         with self.lock:
             if self.data is None:
+                if self.busy:
+                    return None
                 try:
                     d = b"".join(self.read256(0x2D000 + 256 * i) for i in range(8))
                 except (OSError, ValueError) as e:
@@ -327,12 +1233,21 @@ class Chargen:
 
 
 class Keys:
-    def __init__(self, m65):
+    """The page's held keys.  MEGA65 and the other cores: the MEGA65 matrix (`keys`, `restore`).  The X16
+    core: the PC keys themselves in press order (`pckeys`; with an m65d that lacks it, `keys` with the
+    keys that survive the matrix round trip, modifiers one step ahead of their key)."""
+
+    def __init__(self, m65, core=lambda: ""):
         self.m65 = m65
+        self.core = core                # -> name of the running core ("x16", "mega65", ...)
         self.lock = threading.Lock()
         self.cols = [0] * 9
         self.ded = 0
         self.restore = 0
+        self.pc = []            # X16: PC keys held (Linux key codes, press order) as last queued
+        self.pc_ok = None       # m65d has `pckeys` (None: not known yet)
+        self.fb_prev = []       # X16 without pckeys: the codes last sent through `keys`
+        self.busy = None        # a tool owns the MEGA65 (file jobs): keys are not sent meanwhile
         self.owner = None       # page session that holds keys
         self.seq = -1
         self.stamp = 0.0
@@ -346,7 +1261,86 @@ class Keys:
             self.restore = restore
             self.m65.send("restore %d" % restore)
 
+    # ---- the X16 path
+    def set_pc(self, codes):
+        if codes != self.pc:
+            self.pc = list(codes)
+            self.m65.send(lambda request, c=list(codes): self.pc_job(request, c))
+
+    def pc_job(self, request, codes):
+        """in the sender thread, in order: `pckeys`, or the fallback when m65d does not know it"""
+        if self.pc_ok is not False:
+            r = request("pckeys " + ",".join(str(c) for c in codes) if codes else "pckeys", quiet=True)
+            if r.startswith("ok"):
+                if not self.pc_ok:
+                    log("keys: X16 through pckeys")
+                self.pc_ok = True
+                return
+            if not r:
+                return                  # m65d unreachable (request logged it)
+            if "unknown command" not in r:
+                if codes:                               # an empty set after a core change: nothing to say
+                    self.m65.last_err = "pckeys -> " + r      # e.g. the core changed meanwhile
+                return
+            log("keys: m65d has no pckeys (%s): X16 keys through the MEGA65 matrix" % r)
+            self.pc_ok = False
+        for line in self.fallback_lines(codes):
+            request(line)
+
+    @staticmethod
+    def fallback_codes(codes):
+        out = []
+        for c in codes:
+            for x in X16_FALLBACK_SUBST.get(c, [c]):
+                if (x in X16_FALLBACK or x in X16_FALLBACK_DED) and x not in out:
+                    out.append(x)
+        return out
+
+    @staticmethod
+    def fallback_matrix(codes):
+        cols, ded = [0] * 9, 0
+        for c in codes:
+            if c in X16_FALLBACK_DED:
+                ded |= X16_FALLBACK_DED[c]
+            else:
+                col, row = KEYPOS[X16_FALLBACK[c]]
+                cols[col] |= 1 << row
+        return "keys " + " ".join("%02x" % v for v in cols) + " %02x" % ded
+
+    def fallback_lines(self, codes):
+        """`keys` lines for the PC keys `codes`; m65d sends the keys that went down in one `keys` sorted
+        by key number, so modifiers that go down with a key (or come up with one) get a step of their own"""
+        target, prev = self.fallback_codes(codes), self.fb_prev
+        added = [c for c in target if c not in prev]
+        removed = [c for c in prev if c not in target]
+        step = [c for c in prev if not (c in removed and c not in MOD_EVDEV)] + [c for c in added if c in MOD_EVDEV]
+        lines = []
+        if set(step) != set(prev) and set(step) != set(target):
+            lines.append(self.fallback_matrix(step))
+        if set(target) != set(prev) or not lines:
+            lines.append(self.fallback_matrix(target))
+        self.fb_prev = target
+        return lines
+
     def update(self, sid, seq, down):
+        if self.core() == "x16":
+            codes = []
+            for code in down:
+                ev = EVDEV.get(code)
+                if ev is not None and ev not in codes:
+                    codes.append(ev)
+            with self.lock:
+                if sid == self.owner and seq <= self.seq:
+                    return
+                if sid != self.owner and not down:
+                    return
+                self.owner, self.seq, self.stamp = sid, seq, time.time()
+                if self.busy:
+                    return
+                if any(self.cols) or self.ded or self.restore:
+                    self.apply([0] * 9, 0)          # the core changed under held MEGA65 keys
+                self.set_pc(codes)
+            return
         cols = [0] * 9
         restore = 0
         ded = 0
@@ -376,24 +1370,39 @@ class Keys:
             if sid != self.owner and not down:
                 return                      # another page's "nothing held" must not release keys
             self.owner, self.seq, self.stamp = sid, seq, time.time()
+            if self.busy:
+                return
+            if self.pc:
+                self.set_pc([])
             self.apply(cols, restore, ded)
 
     def release(self):
         with self.lock:
             self.apply([0] * 9, 0)
+            if self.pc:
+                self.set_pc([])
 
     def watchdog(self):
         while True:
             time.sleep(0.5)
             with self.lock:
-                if (any(self.cols) or self.ded or self.restore) and time.time() - self.stamp > 1.5:
+                if (any(self.cols) or self.ded or self.restore or self.pc) and time.time() - self.stamp > 1.5:
                     log("keys: no report for 1.5 s, releasing")
                     self.apply([0] * 9, 0)
+                    if self.pc:
+                        self.set_pc([])
 
 
 class Capture:
-    def __init__(self, dev, size, fps, source="yuyv", jpegq=3):
+    """The dongle, opened at the running core's capture profile (size, rate): profiles = {core name:
+    (WxH, fps)}, the rest at the default.  A core change re-opens it (a short gap; /stream clients keep
+    their connection and get the new size).  dev "testsrc" = ffmpeg's test picture (tests)."""
+
+    def __init__(self, dev, size, fps, source="yuyv", jpegq=3, profiles=None):
         self.dev, self.size, self.fps = dev, size, fps
+        self.default = (size, fps)
+        self.profiles = profiles or {}
+        self.live = ("", 0)             # (size, fps) of the running capture
         self.source, self.jpegq = source, jpegq
         self.cv = threading.Condition()
         self.frame = None
@@ -404,10 +1413,11 @@ class Capture:
         self.last_leave = 0.0
         self.err = ""
         self.start_seq = 0
+        self.disabled = False           # --no-capture: never open the dongle
         threading.Thread(target=self.manage, daemon=True).start()
 
     def wanted(self):
-        return (time.time() >= self.pause_until
+        return (not self.disabled and time.time() >= self.pause_until
                 and (self.viewers > 0 or time.time() - self.last_leave < 5.0))
 
     def fresh(self, timeout=8.0):
@@ -415,7 +1425,7 @@ class Capture:
         capture if it is not running and keeps it open for 5 s more, so a series of requests
         does not reopen the device each time."""
         with self.cv:
-            if time.time() < self.pause_until:
+            if time.time() < self.pause_until or self.disabled:
                 return None
             self.last_leave = time.time()
             asked = self.seq
@@ -424,11 +1434,24 @@ class Capture:
             self.last_leave = time.time()
             return self.frame if ok else None
 
+    def set_core(self, core):
+        size, fps = self.profiles.get(core, self.default)
+        with self.cv:
+            if (size, fps) == (self.size, self.fps):
+                return
+            self.size, self.fps = size, fps
+            running = self.proc is not None
+        log("capture profile for %s: %s@%s%s" % (core or "?", size, fps, ", re-opening" if running else ""))
+        if running:
+            self.stop()             # manage() opens it again with the new profile
+
     def manage(self):
         while True:
             time.sleep(0.2)
             with self.cv:
                 want, running = self.wanted(), self.proc is not None
+                if getattr(self, "stopping", False):
+                    continue
             if want and not running:
                 self.start()
             elif running and not want:
@@ -436,7 +1459,11 @@ class Capture:
 
     def start(self):
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "v4l2"]
-        if self.source == "mjpeg":
+        if self.dev == "testsrc":
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-re", "-f", "lavfi", "-i",
+                   "testsrc=size=%s:rate=%s" % (self.size, self.fps), "-c:v", "mjpeg", "-q:v", "5",
+                   "-f", "mjpeg", "-"]
+        elif self.source == "mjpeg":
             cmd += ["-input_format", "mjpeg", "-video_size", self.size, "-framerate", str(self.fps),
                     "-i", self.dev, "-c:v", "copy", "-f", "mjpeg", "-"]
         else:
@@ -452,19 +1479,24 @@ class Capture:
         with self.cv:
             self.proc = p
             self.start_seq = self.seq
-        log("capture started (pid %d)" % p.pid)
+            self.live = (self.size, self.fps)
+        log("capture started %s@%s (pid %d)" % (self.size, self.fps, p.pid))
         threading.Thread(target=self.reader, args=(p,), daemon=True).start()
 
     def stop(self):
         with self.cv:
             p, self.proc = self.proc, None
+            self.stopping = p is not None   # manage() waits: the device is free only once p has exited
         if p:
             p.terminate()
             try:
                 p.wait(3)
             except subprocess.TimeoutExpired:
                 p.kill()
+                p.wait(3)
             log("capture stopped")
+        with self.cv:
+            self.stopping = False
 
     def reader(self, p):
         buf = b""
@@ -483,6 +1515,8 @@ class Capture:
                     buf = buf[a:]
                     break
                 with self.cv:
+                    if self.proc is not p:
+                        break               # stopped (a profile change): no late frames of the old size
                     self.frame = buf[a:b + 2]
                     self.seq += 1
                     self.cv.notify_all()
@@ -514,7 +1548,7 @@ class Audio:
         threading.Thread(target=self.manage, daemon=True).start()
 
     def wanted(self):
-        return (time.time() >= self.cap.pause_until
+        return (not self.cap.disabled and time.time() >= self.cap.pause_until
                 and (self.listeners > 0 or time.time() - self.last_leave < 2.0))
 
     def manage(self):
@@ -590,10 +1624,14 @@ PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>MEGA65</title
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 html,body{margin:0;height:100%;background:#000;color:#bbb;font:13px sans-serif;overflow:hidden}
-#bar{height:30px;display:flex;gap:8px;align-items:center;padding:0 8px;background:#151515}
+body{display:flex;flex-direction:column}
+#bar{min-height:30px;display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center;padding:2px 8px;background:#151515;box-sizing:border-box}
 #bar button{background:#2a2a2a;color:#ddd;border:1px solid #444;border-radius:3px;padding:2px 8px}
+#bar button:disabled{color:#666}
+.grp{display:contents}
+body:not([data-core=x16]) .x16only,body[data-core=x16] .m65only{display:none}
 #st{margin-left:auto;white-space:nowrap}
-#wrap{height:calc(100% - 30px);display:flex;justify-content:center;align-items:center}
+#wrap{flex:1;min-height:0;display:flex;justify-content:center;align-items:center}
 #scr{height:100%;aspect-ratio:4/3;max-width:100%;object-fit:fill;image-rendering:auto;background:#111}
 #scr.sharp{image-rendering:pixelated}
 #kbd{position:fixed;left:50%;transform:translateX(-50%);bottom:6px;width:min(98vw,900px);display:none;
@@ -613,37 +1651,91 @@ html,body{margin:0;height:100%;background:#000;color:#bbb;font:13px sans-serif;o
 #kbd .k .swl{left:3px}
 #kbd .k .swr{right:3px}
 #kbd .k .rv{position:absolute;top:1px;right:3px;font-size:9px;color:#9f9}
+#kbd .k .rvb{font-size:8px;line-height:1;text-align:right}
 #kbd .k.held{background:#c8a000;color:#000;border-color:#fff}
 #kbd .k.held .pc,#kbd .k.held .sh{color:#000}
 #kbd .k.latch{outline:2px solid #6c6}
 #kbd .k.dead{background:#17171c;color:#555;border-color:#333;cursor:default}
+#kbd .k.none{color:#888}
+#kbd .k .sub{position:absolute;top:1px;left:3px;color:#fc6;font-size:9px}
+#files{position:fixed;top:40px;right:8px;width:min(560px,96vw);max-height:calc(100% - 60px);overflow:auto;display:none;
+ background:#151518f4;border:1px solid #555;border-radius:6px;padding:8px 10px;box-sizing:border-box;z-index:5}
+#files .fh{display:flex;align-items:center;gap:8px;font-weight:bold;margin-bottom:6px}
+#files .fh button{margin-left:auto}
+#files button{background:#2a2a2a;color:#ddd;border:1px solid #444;border-radius:3px;padding:2px 8px;margin:2px}
+#fdrop{border:2px dashed #555;border-radius:6px;padding:10px;text-align:center;color:#999;margin:4px 0}
+#fdrop.over,body.dragging #fdrop{border-color:#6c6;color:#cfc}
+#fjob{min-height:1.4em;margin:4px 0;color:#cc8}
+#fjob.err{color:#f88}
+#flist{width:100%;border-collapse:collapse;font-size:12px}
+#flist td{padding:1px 4px;border-bottom:1px solid #2a2a2a;white-space:nowrap}
+#flist td.n{width:100%;white-space:normal}
+#flist a{color:#9cf;cursor:pointer}
+#ftext{width:100%;height:60px;box-sizing:border-box;background:#0e0e10;color:#ddd;border:1px solid #444}
+#files a.dl{color:#9cf;margin-right:12px}
+#files .na{color:#888;font-style:italic}
 #kbd .xl{color:#999;font-size:11px;margin:5px 2px 0}
 #kbd .note{color:#999;font-size:11px;margin:2px 2px 0}
 #help{position:fixed;top:36px;left:8px;background:#151515e8;border:1px solid #444;padding:8px 12px;display:none;line-height:1.5}
+#mst{color:#8b8;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+#mhint{position:fixed;top:36px;left:50%;transform:translateX(-50%);background:#151515e8;border:1px solid #6c6;
+ padding:4px 10px;display:none;pointer-events:none;white-space:nowrap}
 .on{outline:2px solid #6c6}
 </style></head><body>
 <div id="bar">
  <button id="bfs">Full screen</button>
+ <span class="grp m65only">
  <button id="bres">RESTORE</button>
  <button id="bfrz">Freezer</button>
  <button id="brst">Reset</button>
  <button id="butl">Utilities</button>
+ </span><span class="grp x16only">
+ <button id="xstop" title="RUN/STOP (the PC's Pause / Break key); Shift + click: RUN">RUN/STOP</button>
+ <button id="x4080" title="40/80 DISPLAY (the PC's Scroll Lock key): 80x60 &lt;-&gt; 40x30 text">40/80</button>
+ <button id="xnmi" title="NMI (RESTORE on the X16's keyboard)">NMI</button>
+ <button id="xrst" title="Reset the X16">Reset</button>
+ </span>
  <button id="bsnd">Sound: off</button>
  <button id="bpix">Pixels: smooth</button>
  <button id="bkbd">Keyboard</button>
  <button id="bkv">Layout: PC</button>
  <button id="bhelp">Keys</button>
+ <button id="bmouse" title="Capture the mouse for the machine (Esc or Ctrl+Alt+M releases it)">Mouse</button>
+ <button id="bmsp" title="Mouse speed">Speed 1x</button>
+ <button id="bfiles" title="Programs and files: load and run, SD card, paste text, screenshot">Files</button>
+ <button id="bcm" title="Switch the FPGA to the MEGA65 core">MEGA65</button>
+ <button id="bcs" title="Switch the FPGA to the core in slot 1">Slot 1</button>
+ <button id="bview" title="HDMI picture and keyboard: Linux &lt;-&gt; the core (m65d view toggle)">Linux picture</button>
+ <button id="bkmap" title="The keyboard map on the machine's HDMI output (m65d kbdmap toggle)">Key map on HDMI</button>
+ <span id="mst"></span>
  <span id="st">connecting</span>
 </div>
 <div id="wrap"><img id="scr" alt=""></div>
+<div id="mhint">Mouse captured: Esc or Ctrl+Alt+M releases it (that Esc is not sent to the machine)</div>
 <div id="kbd"></div>
-<div id="help">Keys are positional, as on the USB keyboard at the machine:<br>
+<div id="files"><div class="fh">Programs and files <span id="fcore"></span><button id="fclose">Close</button></div>
+<div id="fdrop">Drop a file here (or anywhere on the page) or <input type="file" id="finput"></div>
+<div id="fsel"></div><div id="fjob"></div>
+<div id="fcard"></div>
+<table id="flist"></table>
+<div style="margin-top:8px">Text to type on the machine (printable ASCII, line ends = RETURN):</div>
+<textarea id="ftext" spellcheck="false"></textarea><button id="ftype">Type it</button>
+<div style="margin-top:8px"><a class="dl" id="fshot" download>Screenshot (PNG, live size)</a><a class="dl" id="fclip" download>Sound clip (10 s WAV)</a></div>
+</div>
+<div id="help"><div class="x16only">X16 core: the PC keyboard is the X16's keyboard (keys as the X16 KERNAL maps them):<br>
+Pause/Break = RUN/STOP (Shift: RUN) &nbsp; Esc = ESC &nbsp; Scroll Lock = 40/80 DISPLAY &nbsp; Alt = the C= key (left graphic) &nbsp; Shift = right graphic<br>
+Ctrl + 1-8 / Alt + 1-8 = colours, Ctrl + 9 / 0 = RVS ON / OFF &nbsp; F1 LIST, F2 SAVE, F3 LOAD, F4 40/80, F5 RUN, F6 MONITOR, F7 DIR, F8 DOS<br>
+Ctrl + Alt + Del = reset (the daemon's) &nbsp; RUN/STOP, 40/80, NMI and Reset are also buttons in the bar.<br></div>
+<div class="m65only">Keys are positional, as on the USB keyboard at the machine:<br>
 Esc = RUN/STOP &nbsp; Page Up = RESTORE (hold 1 s: freezer) &nbsp; Page Down = &pound;<br>
 Backspace/Del = INST/DEL &nbsp; Insert = INST &nbsp; Home = CLR/HOME &nbsp; End = &uarr;<br>
 Ctrl = CTRL &nbsp; Alt = ALT &nbsp; Right Alt or Win = MEGA &nbsp; Tab = TAB &nbsp; Scroll Lock = NO SCROLL &nbsp; Pause = HELP<br>
-` - = [ ] ; ' \ &nbsp;&rarr;&nbsp; &larr; + - @ * : ; = &nbsp;&nbsp; F2/4/6/8/10/12 = SHIFT + F1/3/5/7/9/11<br>
+` - = [ ] ; ' \ &nbsp;&rarr;&nbsp; &larr; + - @ * : ; = &nbsp;&nbsp; F2/4/6/8/10/12 = SHIFT + F1/3/5/7/9/11<br></div>
 The browser keeps a few combinations for itself (Ctrl+W, Ctrl+T, Ctrl+N, Alt+Tab).<br>
-Click the picture first so the page has the keyboard.</div>
+Click the picture first so the page has the keyboard.<br>
+Mouse button: your mouse moves the machine's mouse (after that a click on the picture captures it again).<br>
+Esc or Ctrl+Alt+M lets it go; while it is captured Esc is not sent as RUN/STOP.  Touch screens (Mouse on):<br>
+drag on the picture = move, tap = left button, two-finger tap = right button.</div>
 <script>
 const sid = Math.random().toString(36).slice(2);
 let seq = 0, down = new Set(), chain = Promise.resolve(), hb = null;
@@ -656,7 +1748,13 @@ function beat(){
   if (down.size && !hb) hb = setInterval(() => post('/keys', {sid: sid, seq: ++seq, down: [...down]}), 400);
   if (!down.size && hb) { clearInterval(hb); hb = null; }
 }
-addEventListener('keydown', e => { e.preventDefault(); if (e.repeat || down.has(e.code)) return; if (e.code == 'CapsLock') { capsToggle(); return; } down.add(e.code); report(); });
+// typing into the page's own fields (Files: the text to type) stays in the page
+const ownField = e => e.target && (e.target.tagName == 'TEXTAREA' || e.target.tagName == 'INPUT');
+addEventListener('keydown', e => { if (ownField(e)) e.stopImmediatePropagation(); }, true);
+addEventListener('keyup', e => { if (ownField(e)) e.stopImmediatePropagation(); }, true);
+let pageCore = '';                              // the running core, from /state
+const isX16 = () => pageCore == 'x16';
+addEventListener('keydown', e => { e.preventDefault(); if (e.repeat || down.has(e.code)) return; if (e.code == 'CapsLock' && !isX16()) { capsToggle(); return; } down.add(e.code); report(); });
 addEventListener('keyup', e => { e.preventDefault(); if (down.delete(e.code)) report(); });
 function allup(){ if (down.size){ down.clear(); latched.clear(); report(); } }
 // ---- on-screen keyboard, two pictures of the same key map: in the shape of a PC keyboard (each key
@@ -665,7 +1763,7 @@ function allup(){ if (down.size){ down.clear(); latched.clear(); report(); } }
 // until the next key.  Green: the graphic characters on the key fronts (left with MEGA, right with
 // SHIFT), from the machine's own character set; digit keys: the colours with CTRL / MEGA.
 const KM = __KEYMAP__, kbd = document.getElementById('kbd'), latched = new Set();
-let keyEl = {}, idEl = [], kview = 'pc', capsOn = false, kfont = null;
+let keyEl = {}, idEl = [], kview = 'pc', capsOn = false, kfont = null, xfont = null, kfam = 'm65';
 const MODIDS = new Set(['M65:LSHIFT', 'M65:RSHIFT', 'M65:CTRL', 'M65:MEGA', 'M65:ALT', 'ShiftLeft', 'ShiftRight',
   'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight']);
 function namesFor(code){                       // MEGA65 keys a held code stands for (for the highlight)
@@ -679,10 +1777,16 @@ function capsToggle(){ capsOn = !capsOn; post('/cmd', {cmd: 'capslock', on: caps
 function kbdKey(k, row){
   const e = document.createElement('div'); e.style.flex = k.w + ' ' + k.w + ' 0';
   if (k.id === null) { e.className = 'k gap'; row.appendChild(e); return; }
-  e.className = 'k' + (k.dead ? ' dead' : ''); e.append(k.legend);
+  e.className = 'k' + (k.dead ? ' dead' : '') + (k.none ? ' none' : ''); e.append(k.legend);
+  if (k.title) e.title = k.title;
   if (k.pc) { const x = document.createElement('span'); x.className = 'pc'; x.textContent = k.pc; e.appendChild(x); }
   if (k.sh) { const x = document.createElement('span'); x.className = 'sh'; x.textContent = k.sh; e.appendChild(x); }
-  if (!k.dead) {
+  else if (k.sub) { const x = document.createElement('span'); x.className = 'sub'; x.textContent = k.sub; e.appendChild(x); }
+  if (k.special == 'X16:NMI') {
+    e.title = 'RESTORE: the NMI (when the bitstream has it)';
+    e.addEventListener('pointerdown', ev => { ev.preventDefault(); x16nmi(); });
+  } else if (k.special) e.title = 'FN: the keyboard\'s own layer, no key code';
+  else if (!k.dead) {
     e.addEventListener('pointerdown', ev => { ev.preventDefault(); kbdPress(k.id, e, ev); });
     const up = ev => { ev.preventDefault(); kbdRelease(k.id); };
     e.addEventListener('pointerup', up); e.addEventListener('pointercancel', up); e.addEventListener('pointerleave', up);
@@ -690,8 +1794,11 @@ function kbdKey(k, row){
   if (k.m65) (keyEl[k.m65] = keyEl[k.m65] || []).push(e);
   idEl.push([k, e]); row.appendChild(e);
 }
+const VIEWS = {m65: ['pc', 'mega65'], x16: ['pc', 'x16']};
+const VIEWNAME = {pc: 'PC', mega65: 'MEGA65', x16: 'X16 keyboard'};
 function kbdBuild(){
   kbd.textContent = ''; keyEl = {}; idEl = [];
+  if (kfam == 'x16') { x16Build(); return; }
   for (const r of KM.views[kview]) { const row = document.createElement('div'); row.className = 'row'; for (const k of r) kbdKey(k, row); kbd.appendChild(row); }
   if (kview == 'pc' && KM.views.pc_extra.length) {
     const t = document.createElement('div'); t.className = 'xl'; t.textContent = 'MEGA65 keys without a PC key (click them):'; kbd.appendChild(t);
@@ -705,8 +1812,17 @@ function kbdBuild(){
   kbd.appendChild(n);
   kbdColours(); kbdGraphics(); kbdPaint();
 }
+function x16Build(){
+  for (const r of KM.x16[kview]) { const row = document.createElement('div'); row.className = 'row'; for (const k of r) kbdKey(k, row); kbd.appendChild(row); }
+  const n = document.createElement('div'); n.className = 'note';
+  n.textContent = (kview == 'pc' ? 'Your PC keyboard: each key shows what the X16 makes of it' : 'The X16 keyboard: blue = the PC key for each key')
+    + (KM.x16.rom ? ' (the KERNAL\'s default keymap)' : ' (no X16 ROM on the server: US caps, no graphics)')
+    + '. Green: the graphic with ALT = C= (left) and with SHIFT (right). Digits: the colour with CTRL (left) and ALT (right). Yellow: the F-key\'s BASIC command. Clicked SHIFT / CTRL / ALT stay down for the next key.';
+  kbd.appendChild(n);
+  kbdColours(); kbdGraphics(); kbdPaint();
+}
 function kbdPress(id, el, ev){
-  if (id == 'M65:CAPS' || id == 'CapsLock') { capsToggle(); return; }
+  if (id == 'M65:CAPS' || (id == 'CapsLock' && !isX16())) { capsToggle(); return; }
   if (MODIDS.has(id) || id == 'M65:SHIFTLOCK') {             // latch: toggle
     if (down.has(id)) { down.delete(id); latched.delete(id); } else { down.add(id); if (id != 'M65:SHIFTLOCK') latched.add(id); }
     report(); return;
@@ -715,7 +1831,7 @@ function kbdPress(id, el, ev){
   down.add(id); report();
 }
 function kbdRelease(id){
-  if (MODIDS.has(id) || id == 'M65:SHIFTLOCK' || id == 'M65:CAPS' || id == 'CapsLock' || !down.has(id)) return;
+  if (MODIDS.has(id) || id == 'M65:SHIFTLOCK' || id == 'M65:CAPS' || (id == 'CapsLock' && !isX16()) || !down.has(id)) return;
   down.delete(id);
   for (const m of latched) down.delete(m);                 // a latched modifier lasts for one key
   latched.clear(); report();
@@ -747,6 +1863,21 @@ function glyphUrl(font, sc){
   g.putImageData(im, 0, 0); return c.toDataURL();
 }
 async function kbdGraphics(){
+  if (kfam == 'x16') {
+    if (!xfont) {
+      try { const r = await fetch('/x16chargen'); if (!r.ok) return; xfont = new Uint8Array(await r.arrayBuffer()); } catch (e) { return; }
+      if (xfont.length < 1024) { xfont = null; return; }
+    }
+    for (const [k, e] of idEl) {
+      if (!k.pet || e.querySelector('.pg')) continue;
+      const add = (code, cls, how) => {
+        const sc = screenCode(code); if (sc < 0 || sc == 0x20 || sc == 0x60) return;
+        const i = document.createElement('img'); i.className = 'pg ' + cls; i.src = glyphUrl(xfont, sc); i.title = how; e.appendChild(i);
+      };
+      add(k.pet[2], 'pgl', 'ALT'); if (k.pet[1] != k.pet[2]) add(k.pet[1], 'pgr', 'SHIFT');
+    }
+    return;
+  }
   if (!kfont) {
     let font;
     try { const r = await fetch('/chargen'); if (!r.ok) return; font = new Uint8Array(await r.arrayBuffer()); } catch (e) { return; }
@@ -768,6 +1899,19 @@ const COLCODE = {0x90:0, 0x05:1, 0x1c:2, 0x9f:3, 0x9c:4, 0x1e:5, 0x1f:6, 0x9e:7,
 const COLRGB = ['#000', '#fff', '#f00', '#0ff', '#f0f', '#0f0', '#00f', '#ff0', '#f60', '#a40', '#f77', '#555', '#888', '#9f9', '#99f', '#bbb'];
 const COLNAME = ['black', 'white', 'red', 'cyan', 'purple', 'green', 'blue', 'yellow', 'orange', 'brown', 'light red', 'dark grey', 'medium grey', 'light green', 'light blue', 'light grey'];
 function kbdColours(){
+  if (kfam == 'x16') {
+    for (const [k, e] of idEl) {
+      if (!k.pet || !/^Digit/.test(k.id)) continue;
+      const sw = (code, cls, how) => {
+        const c = COLCODE[code]; if (c === undefined) return;
+        const d = document.createElement('span'); d.className = 'sw ' + cls; d.style.background = COLRGB[c]; d.title = how + ': ' + COLNAME[c]; e.appendChild(d);
+      };
+      sw(k.pet[3], 'swl', 'CTRL'); sw(k.pet[2], 'swr', 'ALT');
+      const rv = k.pet[3] == 0x12 ? 'RVS ON' : k.pet[3] == 0x92 ? 'RVS OFF' : '';
+      if (rv) { const d = document.createElement('span'); d.className = 'rv rvb'; d.append('RVS', document.createElement('br'), rv.slice(4)); d.title = 'CTRL: ' + rv; e.appendChild(d); }
+    }
+    return;
+  }
   for (const n in keyEl) {
     const p = KM.petscii[n]; if (!p || !/^[0-9]$/.test(n)) continue;      // only the digit keys carry these legends
     const sw = (code, cls, how) => {
@@ -780,9 +1924,20 @@ function kbdColours(){
   }
 }
 const bkv = document.getElementById('bkv');
-function kbdView(v){ kview = v == 'mega65' ? 'mega65' : 'pc'; bkv.textContent = 'Layout: ' + (kview == 'pc' ? 'PC' : 'MEGA65'); try { localStorage.setItem('m65kview', kview); } catch (e) {} kbdBuild(); }
-bkv.onclick = () => kbdView(kview == 'pc' ? 'mega65' : 'pc');
-try { kbdView(localStorage.getItem('m65kview') || 'pc'); } catch (e) { kbdView('pc'); }
+// one remembered view per keyboard family (m65: PC / MEGA65; x16: PC / X16 keyboard)
+const KVKEY = {m65: 'm65kview', x16: 'x16kview'};
+function kbdView(v){
+  const vs = VIEWS[kfam]; kview = vs.includes(v) ? v : 'pc'; bkv.textContent = 'Layout: ' + VIEWNAME[kview];
+  try { localStorage.setItem(KVKEY[kfam], kview); } catch (e) {} kbdBuild();
+}
+bkv.onclick = () => { const vs = VIEWS[kfam]; kbdView(vs[(vs.indexOf(kview) + 1) % vs.length]); };
+function kbdFamily(f){
+  if (f == kfam && idEl.length) return;
+  kfam = f; let v = 'pc';
+  try { v = localStorage.getItem(KVKEY[kfam]) || 'pc'; } catch (e) {}
+  kbdView(v);
+}
+kbdFamily('m65');
 const bkbd = document.getElementById('bkbd');
 function kbdShow(on){ kbd.style.display = on ? 'block' : 'none'; bkbd.classList.toggle('on', on); try { localStorage.setItem('m65kbd', on ? '1' : '0'); } catch (e) {} }
 bkbd.onclick = () => kbdShow(kbd.style.display != 'block');
@@ -839,6 +1994,281 @@ function sndStart(){                                         // needs a click or
 bsnd.onclick = () => { sndOn = !sndOn; if (sndOn) sndStart(); else if (actx) nextT = 0; sndLabel(); };
 addEventListener('keydown', sndStart); addEventListener('mousedown', e => { if (e.target != bsnd) sndStart(); });
 sndLabel();
+// ---- mouse: the Mouse button arms it and captures the pointer (pointer lock on the picture); while
+// armed, a click on the picture captures it again.  Movement is summed here (fractions kept) and
+// posted at most 50 times a second, one request at a time, as /mouse {dx, dy (down = +), b}; button
+// changes are queued so a click shorter than a round trip still arrives.  Buttons go up when the
+// capture ends, the page loses focus or is hidden (the server lets them go after 1.5 s without a
+// report: held buttons are repeated every 0.4 s).  Touch (armed): drag = move, tap = left button,
+// two-finger tap = right button.
+const bmouse = document.getElementById('bmouse'), bmsp = document.getElementById('bmsp'),
+  mst = document.getElementById('mst'), mhint = document.getElementById('mhint'), MSPEEDS = [0.5, 1, 2];
+let mArmed = false, mLocked = false, mAx = 0, mAy = 0, mB = 0, mTapB = 0, mBq = [], mSentB = 0, mSeq = 0,
+  mBusy = false, mLast = 0, mSpeed = 1, mCore = '', mPorts = '', mEscUntil = 0, mPosts = 0;
+// counts per browser pixel: a 1351 as the module's USB path (2 PC counts per 1351 count; the daemon
+// also limits a 1351 to ~1100 counts/s), PS/2 (X16) and the Amiga counters 1:1; times the speed
+function mBase(){ return (mCore == 'mega65' || mCore == 'c64') ? 0.5 : 1; }
+function mAdd(dx, dy){ const f = mSpeed * mBase(); mAx += dx * f; mAy += dy * f; }
+function mSetB(){
+  const b = mB | mTapB, last = mBq.length ? mBq[mBq.length - 1] : mSentB;
+  if (b != last) mBq.push(b);
+  mTick();
+}
+function mBtn(bit, on){ mB = on ? (mB | bit) : (mB & ~bit); mSetB(); }
+function mTap(bit){ mTapB = bit; mSetB(); setTimeout(() => { mTapB = 0; mSetB(); }, 100); }
+function mTick(){
+  if (mBusy) return;
+  const ix = Math.trunc(mAx), iy = Math.trunc(mAy), now = performance.now();
+  const b = mBq.length ? mBq[0] : mSentB;
+  if (!ix && !iy && b == mSentB && !(b && now - mLast > 400)) return;
+  mAx -= ix; mAy -= iy; if (mBq.length) mBq.shift(); mSentB = b; mLast = now; mBusy = true; mPosts++;
+  fetch('/mouse', {method:'POST', body: JSON.stringify({sid: sid, seq: ++mSeq, dx: ix, dy: iy, b: b})})
+    .catch(()=>{}).finally(() => { mBusy = false; if (mBq.length) mTick(); });
+}
+setInterval(mTick, 20);
+function mUp(){ mB = mTapB = 0; mSetB(); }
+function mInfo(){
+  const sw = mPorts == 'swapped';
+  if (mCore == 'mega65' || mCore == 'c64') return 'Mouse: 1351 in joystick port ' + (sw ? 1 : 2);
+  if (mCore == 'x16') return 'Mouse: the X16 mouse (BASIC: MOUSE 1 shows it)';
+  if (mCore == 'amiga' || mCore == 'vixen32') return 'Mouse: Amiga mouse in port ' + (sw ? 2 : 1);
+  return '';
+}
+function mPaint(){
+  bmouse.classList.toggle('on', mArmed);
+  bmouse.textContent = mLocked ? 'Mouse: captured' : mArmed ? 'Mouse: on' : 'Mouse';
+  mst.textContent = mInfo();
+  mhint.style.display = mLocked ? 'block' : 'none';
+}
+function mCapture(){
+  if (!scr.requestPointerLock) return;
+  try { const p = scr.requestPointerLock(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+}
+function mLockChanged(locked){
+  mLocked = locked;
+  if (!locked) { mEscUntil = performance.now() + 300; mUp(); }   // the Esc that ended it may still come
+  mPaint();
+}
+document.addEventListener('pointerlockchange', () => mLockChanged(document.pointerLockElement === scr));
+document.addEventListener('mousemove', e => { if (mLocked) mAdd(e.movementX, e.movementY); });
+const MBIT = {0: 1, 2: 2, 1: 4};                 // browser button -> m65d bit (left, right, middle)
+document.addEventListener('mousedown', e => { if (!mLocked) return; e.preventDefault(); if (MBIT[e.button]) mBtn(MBIT[e.button], true); });
+document.addEventListener('mouseup', e => { if (!mLocked) return; e.preventDefault(); if (MBIT[e.button]) mBtn(MBIT[e.button], false); });
+document.addEventListener('contextmenu', e => { if (mLocked || (mArmed && e.target == scr)) e.preventDefault(); });
+document.addEventListener('auxclick', e => { if (mLocked) e.preventDefault(); });
+scr.addEventListener('click', () => { if (mArmed && !mLocked) mCapture(); });
+bmouse.onclick = () => {
+  if (mArmed) { mArmed = false; if (mLocked) document.exitPointerLock(); mUp(); }
+  else { mArmed = true; mCapture(); }
+  mPaint();
+};
+// release keys: Esc (the browser's own) and Ctrl+Alt+M / Menu; neither reaches the machine then
+addEventListener('keydown', e => {
+  const esc = e.code == 'Escape' && (mLocked || performance.now() < mEscUntil);
+  const rel = mLocked && (e.code == 'ContextMenu' || (e.code == 'KeyM' && e.ctrlKey && e.altKey));
+  if (!esc && !rel) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  if (rel) document.exitPointerLock();
+}, true);
+addEventListener('blur', mUp);
+document.addEventListener('visibilitychange', () => { if (document.hidden) mUp(); });
+function mSpeedSet(v){
+  mSpeed = MSPEEDS.includes(v) ? v : 1; bmsp.textContent = 'Speed ' + mSpeed + 'x';
+  try { localStorage.setItem('m65mspeed', String(mSpeed)); } catch (e) {}
+}
+bmsp.onclick = () => mSpeedSet(MSPEEDS[(MSPEEDS.indexOf(mSpeed) + 1) % MSPEEDS.length]);
+try { mSpeedSet(parseFloat(localStorage.getItem('m65mspeed')) || 1); } catch (e) { mSpeedSet(1); }
+let tPts = new Map(), tMax = 0, tT0 = 0, tMoved = 0;
+scr.addEventListener('touchstart', e => {
+  if (!mArmed) return; e.preventDefault();
+  if (!tPts.size) { tMax = 0; tT0 = performance.now(); tMoved = 0; }
+  for (const t of e.changedTouches) tPts.set(t.identifier, [t.clientX, t.clientY]);
+  tMax = Math.max(tMax, tPts.size);
+}, {passive: false});
+scr.addEventListener('touchmove', e => {
+  if (!mArmed) return; e.preventDefault();
+  for (const t of e.changedTouches) {
+    const p = tPts.get(t.identifier); if (!p) continue;
+    const dx = t.clientX - p[0], dy = t.clientY - p[1];
+    tPts.set(t.identifier, [t.clientX, t.clientY]); tMoved += Math.abs(dx) + Math.abs(dy);
+    if (tPts.size == 1 && tMax == 1) mAdd(dx, dy);           // one finger only: a 2-finger tap does not move
+  }
+}, {passive: false});
+function tEnd(e){
+  if (!mArmed) return; e.preventDefault();
+  for (const t of e.changedTouches) tPts.delete(t.identifier);
+  if (tPts.size) return;
+  if (e.type == 'touchend' && tMoved < 10 && performance.now() - tT0 < 300) mTap(tMax >= 2 ? 2 : 1);
+}
+scr.addEventListener('touchend', tEnd, {passive: false});
+scr.addEventListener('touchcancel', tEnd, {passive: false});
+window.m65mouse = {add: mAdd, btn: mBtn, tap: mTap, tick: mTick, lock: mLockChanged,       // test hook
+  core: (c, p) => { mCore = c; mPorts = p || ''; mPaint(); },
+  state: () => ({armed: mArmed, locked: mLocked, ax: mAx, ay: mAy, b: mB | mTapB, bq: mBq.slice(), sentB: mSentB,
+                 seq: mSeq, posts: mPosts, speed: mSpeed, base: mBase(), info: mst.textContent, down: [...down]})};
+mPaint();
+// ---- the page follows the running core (/state): title, buttons, help, on-screen keyboard, mouse line
+const CORENAME = {mega65: 'MEGA65', c64: 'C64', amiga: 'Amiga', vixen32: 'VIXEN-32', x16: 'X16'};
+const CORE_ID = {mega65: '1', c64: '2', amiga: '3', vixen32: '4', x16: '5'};
+let S = {}, note = '', noteUntil = 0;
+function say(t, secs){ note = t; noteUntil = Date.now() + 1000 * (secs || 6); st.textContent = t; }
+function hasCap(k, v){ return !!(S.caps && S.caps[k] && S.caps[k].includes(v)); }
+function applyCore(){
+  const c = S.core || '';
+  if (c != pageCore) {
+    if (down.size) allup();                    // keys held for the old core go up
+    pageCore = c; document.body.dataset.core = c;
+    document.title = CORENAME[c] || 'MEGA65';
+    kbdFamily(c == 'x16' ? 'x16' : 'm65');
+    filesCore();
+  }
+  const s1 = S.slot1 || '';
+  bcs.textContent = CORENAME[s1] || 'Slot 1';
+  bcm.classList.toggle('on', c == 'mega65'); bcs.classList.toggle('on', !!c && c != 'mega65');
+  // the Linux picture / HDMI key map exist in cores with linux_fb (m65d caps; an older m65d: MEGA65 only)
+  const lp = S.caps && S.caps.linux_picture ? S.caps.linux_picture.includes(CORE_ID[c]) : c == 'mega65';
+  bview.disabled = bkmap.disabled = !lp;
+  bview.title = lp ? 'HDMI picture and keyboard: Linux <-> the core (m65d view toggle)' : 'not in this core';
+  xnmi.disabled = !hasCap('x16nmi', '1');
+  xnmi.title = xnmi.disabled ? 'NMI: not in this bitstream / daemon yet' : 'NMI (RESTORE on the X16 keyboard)';
+}
+const bcm = document.getElementById('bcm'), bcs = document.getElementById('bcs'),
+  bview = document.getElementById('bview'), bkmap = document.getElementById('bkmap'), xnmi = document.getElementById('xnmi');
+async function cmdReply(body){
+  try { const r = await fetch('/cmd', {method: 'POST', body: JSON.stringify(body)}); const j = await r.json(); say(j.reply || (r.ok ? 'ok' : 'refused')); }
+  catch (e) { say('server not reachable'); }
+}
+bcm.onclick = () => { if (pageCore != 'mega65' && confirm('Switch the FPGA to the MEGA65 core? The running machine stops.')) { say('switching to the MEGA65 core ...', 30); cmdReply({cmd: 'core', to: 'mega65'}); } };
+bcs.onclick = () => { if (confirm('Switch the FPGA to the ' + bcs.textContent + ' core (slot 1)? The running machine stops.')) { say('switching ...', 30); cmdReply({cmd: 'core', to: 'slot1'}); } };
+bview.onclick = () => cmdReply({cmd: 'view'});
+bkmap.onclick = () => cmdReply({cmd: 'kbdmap'});
+function tapKey(codes, ms){                    // press codes in order, release after ms
+  for (const c of codes) { down.add(c); report(); }
+  setTimeout(() => { for (const c of [...codes].reverse()) down.delete(c); report(); }, ms || 120);
+}
+function x16nmi(){ cmdReply({cmd: 'x16_nmi'}); }
+document.getElementById('xstop').onclick = e => tapKey(e.shiftKey ? ['ShiftLeft', 'Pause'] : ['Pause']);
+document.getElementById('x4080').onclick = () => tapKey(['ScrollLock']);
+xnmi.onclick = x16nmi;
+document.getElementById('xrst').onclick = () => { if (confirm('Reset the X16?')) post('/cmd', {cmd: 'reset'}); };
+// ---- programs and files (Files): upload into the server's spool, then a job: MEGA65 = m65 / mega65_ftp over
+// the monitor port, X16 = m65d's x16card; the job's progress and result come from GET /job
+const files = document.getElementById('files'), fsel = document.getElementById('fsel'), fjob = document.getElementById('fjob'),
+  fcard = document.getElementById('fcard'), flist = document.getElementById('flist'), fdrop = document.getElementById('fdrop');
+let fUp = '', fDir = '/', jobWait = null;
+const MAXUP = KM.maxUpload;
+function filesShow(on){ files.style.display = on ? 'block' : 'none'; document.getElementById('bfiles').classList.toggle('on', on); if (on) filesCore(); }
+document.getElementById('bfiles').onclick = () => filesShow(files.style.display != 'block');
+document.getElementById('fclose').onclick = () => filesShow(false);
+function el(tag, text, cls){ const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
+function btn(text, f){ const b = el('button', text); b.onclick = f; return b; }
+function x16card(op){ return hasCap('x16card', op); }
+function m65tools(t){ return !!(S.tools && S.tools[t]); }
+function filesCore(){
+  document.getElementById('fcore').textContent = CORENAME[pageCore] ? '(' + CORENAME[pageCore] + ')' : '';
+  fcard.textContent = ''; flist.textContent = '';
+  if (isX16()) {
+    if (x16card('ls')) fcard.append(btn('List the X16 card', () => job({op: 'x16_ls', path: fDir})), el('span', ' ' + fDir));
+    else fcard.append(el('span', 'X16 card: not available on this daemon (m65d has no x16card yet)', 'na'));
+  } else if (pageCore == 'mega65') {
+    if (m65tools('ftp')) fcard.append(btn('List the SD card', () => sdJob({op: 'sd_ls'})), el('span', ' (mega65_ftp: the MEGA65 resets afterwards)', 'na'));
+    else fcard.append(el('span', 'SD card: mega65_ftp is not installed on this server', 'na'));
+  } else fcard.append(el('span', 'Files: MEGA65 and X16 cores only', 'na'));
+  fselPaint();
+  document.getElementById('fshot').href = '/frame.png?size=native&download=1';
+  document.getElementById('fclip').href = '/audio.wav?s=10';
+}
+function safeName(n){ n = n.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^[.-]+/, ''); return n.slice(0, 64) || 'FILE'; }
+async function upload(f){
+  filesShow(true);
+  if (f.size > MAXUP) { fjobSay('error', f.name + ': too large (at most ' + MAXUP + ' bytes)'); return; }
+  const name = safeName(isX16() ? f.name.toUpperCase() : f.name);
+  fjobSay('running', 'uploading ' + name + ' (' + f.size + ' bytes) ...');
+  try {
+    const r = await fetch('/upload?name=' + encodeURIComponent(name), {method: 'POST', body: f});
+    const j = await r.json();
+    if (!r.ok) { fjobSay('error', j.error || 'upload refused'); return; }
+    fUp = name; fjobSay('done', name + ' is on the server: choose what to do with it'); fselPaint();
+  } catch (e) { fjobSay('error', 'upload failed'); }
+}
+document.getElementById('finput').onchange = e => { if (e.target.files[0]) upload(e.target.files[0]); e.target.value = ''; };
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('dragging'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('dragging'); });
+addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('dragging'); if (e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]); });
+function fselPaint(){
+  fsel.textContent = ''; if (!fUp) return;
+  const ext = (fUp.split('.').pop() || '').toLowerCase();
+  fsel.append(el('b', fUp + ': '));
+  if (isX16()) {
+    if (!x16card('put')) { fsel.append(el('span', 'X16 card: not available on this daemon', 'na')); return; }
+    if (ext == 'prg') fsel.append(btn('Copy to the card and run', () => job({op: 'x16_put', name: fUp, run: true, path: fDir})));
+    fsel.append(btn('Copy to the card', () => job({op: 'x16_put', name: fUp, path: fDir})), el('span', ' (a running X16 restarts)', 'na'));
+  } else if (pageCore == 'mega65') {
+    if (ext == 'prg') {
+      if (m65tools('m65')) fsel.append(btn('Run', () => job({op: 'm65_run', name: fUp})), btn('Run in C64 mode', () => job({op: 'm65_run', name: fUp, mode: 'c64'})));
+      else fsel.append(el('span', 'm65 is not installed on this server ', 'na'));
+    }
+    if (m65tools('ftp')) {
+      fsel.append(btn('Copy to the SD card', () => sdJob({op: 'sd_put', name: fUp})));
+      if (ext == 'd81') fsel.append(btn('Copy and mount', () => sdJob({op: 'sd_put', name: fUp, mount: true})));
+    }
+  } else fsel.append(el('span', 'switch to the MEGA65 or X16 core first', 'na'));
+}
+function fjobSay(state, msg){ fjob.textContent = msg; fjob.className = state == 'error' ? 'err' : ''; }
+// mega65_ftp takes the MEGA65 over (C64 mode for its helper, a reset at the end): asked once per page
+let ftpOk = false;
+const FTPWARN = 'The SD card is reached through mega65_ftp: it switches the MEGA65 to C64 mode for its helper ' +
+  'program and resets the machine at the end. A program in the MEGA65\'s memory is lost. Go on?';
+function sdJob(body){ if (!ftpOk && !confirm(FTPWARN)) return; ftpOk = true; job(body); }
+function retryOffer(retry){                    // mega65_ftp refused: a program is in memory
+  const d = el('div');
+  d.append(el('span', 'Clear the memory and retry: '),
+    btn('NEW and retry', () => { if (confirm('Type NEW at the READY prompt (the program in memory is lost) and retry?')) job(Object.assign({}, retry, {clear: 'new'})); }),
+    btn('Reset and retry', () => { if (confirm('Reset the MEGA65 (a running program ends), wait for READY and retry? Not while the MEGA65 flash utility runs!')) job(Object.assign({}, retry, {clear: 'reset'})); }));
+  fjob.append(d);
+}
+async function job(body){
+  try {
+    const r = await fetch('/job', {method: 'POST', body: JSON.stringify(body)}); const j = await r.json();
+    if (!j.ok) { fjobSay('error', j.msg); return; }
+  } catch (e) { fjobSay('error', 'server not reachable'); return; }
+  fjobSay('running', body.op + ' ...');
+  clearInterval(jobWait);
+  jobWait = setInterval(async () => {
+    let j; try { j = await (await fetch('/job')).json(); } catch (e) { return; }
+    if (j.state == 'running') { fjobSay('running', (j.msg || j.op) + ' (' + (j.secs || 0) + ' s)'); return; }
+    clearInterval(jobWait); fjobSay(j.state, j.msg);
+    const res = j.result || {};
+    if (res.retry) retryOffer(res.retry);
+    if (res.entries) listPaint(j.op, res);
+    if (res.download && j.state == 'done') { const a = el('a'); a.href = '/download?name=' + encodeURIComponent(res.download); a.download = res.download; document.body.appendChild(a); a.click(); a.remove(); }
+    if (j.state == 'done' && (j.op == 'x16_rm' || j.op == 'x16_put') && x16card('ls')) setTimeout(() => job({op: 'x16_ls', path: fDir}), 300);
+  }, 500);
+}
+function listPaint(op, res){
+  flist.textContent = '';
+  const x16 = op == 'x16_ls';
+  if (x16) { fDir = res.dir || '/'; filesCoreDir(); }
+  if (x16 && fDir != '/') {
+    const tr = el('tr'), td = el('td', '', 'n'), a = el('a', '.. (up)'); a.onclick = () => job({op: 'x16_ls', path: fDir.replace(/\/[^/]+\/?$/, '') || '/'});
+    td.append(a); tr.append(td); flist.append(tr);
+  }
+  for (const e of res.entries) {
+    const tr = el('tr'), td = el('td', '', 'n'), full = x16 ? (fDir.replace(/\/$/, '') + '/' + e.name) : e.name;
+    if (e.dir && x16) { const a = el('a', e.name + '/'); a.onclick = () => job({op: 'x16_ls', path: full}); td.append(a); }
+    else td.append(el('span', e.name + (e.dir ? '/' : '') + (e.long && e.long != e.name ? '  (' + e.long + ')' : '')));
+    tr.append(td, el('td', e.dir ? '' : String(e.size)));
+    const acts = el('td');
+    if (!e.dir) {
+      acts.append(btn('Get', () => x16 ? job({op: 'x16_get', path: full}) : sdJob({op: 'sd_get', name: e.name})));
+      acts.append(btn('Delete', () => { if (confirm('Delete ' + full + ' from the card?')) (x16 ? job : sdJob)(x16 ? {op: 'x16_rm', path: full} : {op: 'sd_del', name: e.name}); }));
+      if (!x16 && /\.d81$/i.test(e.name)) acts.append(btn('Mount', () => sdJob({op: 'sd_mount', name: e.name})));
+    }
+    tr.append(acts); flist.append(tr);
+  }
+}
+function filesCoreDir(){ const sp = fcard.querySelector('span'); if (sp && isX16()) sp.textContent = ' ' + fDir; }
+document.getElementById('ftype').onclick = () => { const t = document.getElementById('ftext').value; if (t) job({op: 'type', text: t}); };
 let lastseq = -1, stalled = 0;
 function startStream(){ scr.src = '/stream?' + Date.now(); }
 startStream();
@@ -848,7 +2278,13 @@ setInterval(async () => {
     let t = s.paused > 0 ? 'picture paused for a test (' + Math.ceil(s.paused) + ' s)' :
             s.running ? 'live' : 'no picture' + (s.err ? ': ' + s.err : '');
     if (s.m65err) t += ' | ' + s.m65err;
-    st.textContent = t;
+    if (s.size) t += ' ' + s.size + '@' + s.fps;
+    if (s.busy) t += ' | busy: ' + s.busy.split('/').pop() + ' owns the MEGA65 (keys wait)';
+    if (s.core == 'x16' && s.keypath && s.keypath != 'pckeys') t += ' | X16 keys: ' + s.keypath;
+    if (s.switching) t = 'core switch in progress (the FPGA is loading) | ' + t;
+    S = s; applyCore();
+    if (Date.now() > noteUntil) st.textContent = t;
+    if (s.core !== undefined && (s.core != mCore || (s.ports || '') != mPorts)) { mCore = s.core; mPorts = s.ports || ''; mPaint(); }
     if (s.seq == lastseq && s.paused <= 0) { if (++stalled >= 3) { stalled = 0; startStream(); } } else stalled = 0;
     lastseq = s.seq;
   } catch (e) { st.textContent = 'server not reachable'; }
@@ -864,6 +2300,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     chargen = None
     keys = None
     m65 = None
+    mouse = None
+    coreinfo = None
+    jobs = None
+    x16rom = {}
+    x16views = None
 
     def log_message(self, *a):
         pass
@@ -882,15 +2323,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         cap = self.cap
         if path == "/":
-            km = {"codes": CODES, "restore": RESTORE_CODE, "views": build_views(), "petscii": KEY_PETSCII}
+            km = {"codes": CODES, "restore": RESTORE_CODE, "views": build_views(), "petscii": KEY_PETSCII,
+                  "x16": self.x16views, "maxUpload": self.jobs.max_upload}
             self.reply(200, PAGE.replace("__KEYMAP__", json.dumps(km)), "text/html; charset=utf-8")
         elif path == "/state":
             with cap.cv:
                 st = {"running": cap.proc is not None, "seq": cap.seq, "viewers": cap.viewers,
                       "audio": self.au.proc is not None, "listeners": self.au.listeners,
                       "paused": max(0.0, cap.pause_until - time.time()), "err": cap.err,
-                      "m65err": self.m65.last_err}
+                      "m65err": self.m65.last_err or self.mouse.last_err}
+            if cap.disabled:
+                st["err"] = "capture off (--no-capture)"
+            ci = self.coreinfo
+            ci.asked = time.time()
+            st.update(core=ci.core, switching=ci.switching, ports=ci.ports, slot1=ci.slot1, mouse_cmds=self.mouse.cmds,
+                      size=cap.live[0] if cap.proc is not None else "", fps=cap.live[1] if cap.proc is not None else 0,
+                      profile="%s@%s" % (cap.size, cap.fps), caps=ci.caps, tools=self.jobs.tools(),
+                      job=self.jobs.state(), busy=self.keys.busy or "",
+                      keypath=("pckeys" if self.keys.pc_ok else "keys (fallback: some X16 keys missing)"
+                               if self.keys.pc_ok is False else "") if ci.core == "x16" else "keys")
             self.reply(200, json.dumps(st))
+        elif path == "/x16chargen":
+            cs = self.x16rom.get("charset")
+            if cs is None:
+                self.reply(503, "{}")
+            else:
+                self.reply(200, cs, "application/octet-stream")
+        elif path == "/job":
+            self.reply(200, json.dumps(self.jobs.state()))
+        elif path == "/download":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            name = q.get("name", [""])[0]
+            fp = os.path.join(self.jobs.out, name)
+            if not safe_name(name) or not os.path.isfile(fp):
+                self.reply(404, "{}")
+                return
+            with open(fp, "rb") as f:
+                d = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(d)))
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(d)
         elif path == "/chargen":
             d = self.chargen.get()
             if d is None:
@@ -909,23 +2385,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             self.reply(404, "{}")
 
+    FRAME_DEFAULT = "720x576"           # what /frame.* gave before the per-core capture profiles
+
     def frame(self, png):
+        """GET /frame.png|jpg[?size=WxH|native][&download=1]: a fresh frame; without size= 720x576 as
+        before (tools written for the MEGA65 picture keep working on every core), native = the live
+        capture size, WxH = scaled to that (16..1920 x 16..1200)"""
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        want = q.get("size", [self.FRAME_DEFAULT])[0]
+        if want != "native" and not re.match(r"^\d{2,4}x\d{2,4}$", want):
+            self.reply(400, json.dumps({"error": "size=WxH or size=native"}))
+            return
+        if want != "native":
+            w, h = (int(v) for v in want.split("x"))
+            if not (16 <= w <= 1920 and 16 <= h <= 1200):
+                self.reply(400, json.dumps({"error": "size out of range"}))
+                return
         f = self.cap.fresh()
         if f is None:
             paused = max(0.0, self.cap.pause_until - time.time())
             self.reply(503, json.dumps({"error": "paused" if paused else "no picture", "paused": paused,
                                         "err": self.cap.err}))
             return
-        if png:
-            r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "mjpeg", "-i", "pipe:0",
-                                "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "pipe:1"],
-                               input=f, capture_output=True)
+        live = self.cap.live[0]
+        scale = want != "native" and want != live
+        if png or scale:
+            argv = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "mjpeg", "-i", "pipe:0", "-frames:v", "1"]
+            if scale:
+                argv += ["-vf", "scale=%s:%s:flags=lanczos" % tuple(want.split("x"))]
+            argv += ["-f", "image2pipe"] + (["-vcodec", "png"] if png else ["-vcodec", "mjpeg", "-q:v", "2"])
+            r = subprocess.run(argv + ["pipe:1"], input=f, capture_output=True)
             if r.returncode or not r.stdout:
                 self.reply(500, json.dumps({"error": r.stderr.decode("latin-1")[-200:]}))
                 return
-            self.reply(200, r.stdout, "image/png")
-        else:
-            self.reply(200, f, "image/jpeg")
+            f = r.stdout
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png" if png else "image/jpeg")
+        self.send_header("Content-Length", str(len(f)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Capture-Size", live)
+        if q.get("download"):
+            self.send_header("Content-Disposition", 'attachment; filename="%s-%s.%s"' % (
+                self.coreinfo.core or "screen", time.strftime("%Y%m%d-%H%M%S"), "png" if png else "jpg"))
+        self.end_headers()
+        self.wfile.write(f)
 
     def audio(self, seconds):
         au = self.au
@@ -998,6 +2501,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         u = urllib.parse.urlsplit(self.path)
         n = int(self.headers.get("Content-Length") or 0)
+        if u.path == "/upload":                 # raw file body: /upload?name=NAME
+            name = urllib.parse.parse_qs(u.query).get("name", [""])[0]
+            if n > self.jobs.max_upload or not safe_name(name):
+                self.close_connection = True    # the body is not read
+                self.reply(413 if n > self.jobs.max_upload else 400, json.dumps(
+                    {"error": "file too large (at most %d bytes)" % self.jobs.max_upload
+                     if n > self.jobs.max_upload else "bad file name (letters, digits, . _ -, up to 64)"}))
+                return
+            ok, msg = self.jobs.store(name, self.rfile, n)
+            log("upload %s from %s: %s" % (name, self.client_address[0], msg))
+            self.reply(200 if ok else 400, json.dumps({"name": name, "msg": msg} if ok else {"error": msg}))
+            return
         raw = self.rfile.read(n) if 0 < n <= 65536 else b""
         try:
             body = json.loads(raw) if raw else {}
@@ -1007,8 +2522,46 @@ class Handler(http.server.BaseHTTPRequestHandler):
             down = [c for c in body.get("down", []) if isinstance(c, str)][:24]
             self.keys.update(str(body.get("sid")), int(body.get("seq", 0)), down)
             self.reply(200, "{}")
+        elif u.path == "/mouse":
+            try:
+                lim = lambda v: max(-4096, min(4096, int(v)))
+                self.mouse.update(str(body.get("sid")), int(body.get("seq", 0)), lim(body.get("dx", 0)),
+                                  lim(body.get("dy", 0)), int(body.get("b", 0)) & 7)
+            except (TypeError, ValueError):
+                self.reply(400, "{}")
+                return
+            self.reply(200, "{}")
+        elif u.path == "/job":
+            ok, msg = self.jobs.start(body if isinstance(body, dict) else {})
+            if ok:
+                log("job", body.get("op"), "from", self.client_address[0])
+            self.reply(200 if ok else 409, json.dumps({"ok": ok, "msg": msg}))
         elif u.path == "/cmd":
             c = body.get("cmd")
+            if self.keys.busy and c != "capslock":
+                self.reply(409, json.dumps({"reply": "busy: %s owns the MEGA65" % os.path.basename(self.keys.busy)}))
+                return
+            sync = {"core": None, "view": "view toggle", "kbdmap": "kbdmap toggle"}
+            if c in sync:
+                line = sync[c]
+                if c == "core":
+                    to = body.get("to")
+                    if to not in ("mega65", "slot1"):
+                        self.reply(400, "{}")
+                        return
+                    self.keys.release()
+                    self.mouse.release()
+                    line = "core " + to
+                r = ask(self.m65.host, self.m65.port, line, timeout=30.0)
+                self.coreinfo.poke()
+                log("cmd", line, "from", self.client_address[0], "->", r)
+                self.reply(200, json.dumps({"reply": r or "m65d unreachable"}))
+                return
+            if c == "x16_nmi":
+                if "1" not in self.coreinfo.caps.get("x16nmi", []):
+                    self.reply(409, json.dumps({"reply": "NMI: not in this bitstream / daemon"}))
+                    return
+                c = "restore_tap"
             if c == "reset":
                 self.keys.release()
                 self.m65.send("reset")
@@ -1054,13 +2607,47 @@ def main():
     ap.add_argument("--source", choices=("yuyv", "mjpeg"), default="yuyv",
                     help="yuyv: uncompressed frames, JPEG made here (sharper); mjpeg: the dongle's own JPEG")
     ap.add_argument("--jpegq", type=int, default=3, help="JPEG quantiser for --source yuyv (2 best .. 31)")
+    ap.add_argument("--ctl-port", type=int, default=4511, help="m65d's control port (tests: a fake m65d)")
+    ap.add_argument("--no-capture", action="store_true",
+                    help="never open the dongle (picture and sound absent; page, keys, mouse work)")
+    ap.add_argument("--profile", action="append", default=[], metavar="CORE=WxH@FPS",
+                    help="capture profile per core (default x16=640x480@60; other cores --size / --fps)")
+    ap.add_argument("--mon-port", type=int, default=4510, help="the module's MEGA65 monitor port (m65io)")
+    ap.add_argument("--x16-rom", default="", help="X16 ROM file on this PC: keymap legends and PETSCII "
+                    "graphics of the X16 keyboard views (read at the start, never served whole)")
+    here = os.path.dirname(os.path.abspath(__file__))
+    tool = lambda n: shutil.which(n) or next((p for p in (os.path.join(here, "..", "ext", "mega65-tools", "bin", n),
+                                                         os.path.join(here, "..", "mega65-tools", "bin", n))
+                                              if os.access(p, os.X_OK)), "")
+    ap.add_argument("--m65-tool", default=tool("m65"), help="mega65-tools' m65 (load + run a PRG)")
+    ap.add_argument("--ftp-tool", default=tool("mega65_ftp"), help="mega65-tools' mega65_ftp (SD card)")
+    ap.add_argument("--scp", default="scp", help="scp for the X16 card files")
+    ap.add_argument("--ssh-user", default="root")
+    ap.add_argument("--spool", default=os.path.join(here, "m65web_spool"), help="uploads / downloads")
+    ap.add_argument("--max-upload", type=int, default=64 << 20)
+    ap.add_argument("--reset-wait", type=float, default=8.0,
+                    help="seconds from an m65d reset to the MEGA65's READY (Files: reset and retry)")
     a = ap.parse_args()
     host, port = a.bind.rsplit(":", 1)
-    Handler.m65 = M65(a.m65)
-    Handler.keys = Keys(Handler.m65)
+    profiles = {"x16": ("640x480", 60)}
+    for p in a.profile:
+        m = re.match(r"^(\w+)=(\d+x\d+)@(\d+)$", p)
+        if not m:
+            ap.error("--profile CORE=WxH@FPS")
+        profiles[m.group(1)] = (m.group(2), int(m.group(3)))
+    Handler.m65 = M65(a.m65, a.ctl_port)
+    Handler.cap = Capture(a.video, a.size, a.fps, a.source, a.jpegq, profiles)
+    Handler.cap.disabled = a.no_capture
+    Handler.coreinfo = CoreInfo(a.m65, a.ctl_port, active=lambda: Handler.cap.proc is not None or Handler.cap.wanted())
+    Handler.coreinfo.listeners.append(Handler.cap.set_core)
+    Handler.keys = Keys(Handler.m65, core=lambda: Handler.coreinfo.core)
+    Handler.mouse = Mouse(a.m65, a.ctl_port)
     Handler.chargen = Chargen(a.m65)
-    Handler.cap = Capture(a.video, a.size, a.fps, a.source, a.jpegq)
+    Handler.chargen.port = a.mon_port
     Handler.au = Audio(a.audio, Handler.cap)
+    Handler.jobs = Jobs(a, Handler.keys, Handler.mouse, Handler.chargen, Handler.coreinfo, Handler.m65)
+    Handler.x16rom = load_x16_rom(a.x16_rom)
+    Handler.x16views = build_x16_views(Handler.x16rom)
     srv = Server((host, int(port)), Handler)
     log("m65web on http://%s:%s/" % (host, port))
     signal.signal(signal.SIGTERM, lambda *x: sys.exit(0))      # run the clean-up below
@@ -1068,6 +2655,8 @@ def main():
         srv.serve_forever()
     finally:
         Handler.keys.release()
+        if Handler.mouse.b or Handler.mouse.sent_b:      # no buttons left held at m65d
+            ask(a.m65, a.ctl_port, "mouse 0 0 0", timeout=1.0)
         Handler.cap.pause_until = time.time() + 1e9
         Handler.cap.stop()
         Handler.au.stop()

@@ -36,3 +36,5 @@ sim/*.out
 # Icarus Verilog outputs
 *.vvp
 /sim/*work[0-9][0-9]/
+# uploads of the browser viewer (scripts/m65web.py --spool)
+m65web_spool/
