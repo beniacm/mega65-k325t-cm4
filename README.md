@@ -237,7 +237,10 @@ plus `ffmpeg` and `arecord`.
 - **On-screen keyboard** ("Keyboard" button): the MEGA65's key rows with, in blue, the PC key
   that stands for each MEGA65 key; held keys light up, and every key can be clicked or touched (so
   ESC, HELP, F13, NO SCROLL and CAPS LOCK are reachable too). Clicked SHIFT / CTRL / MEGA / ALT stay
-  down for the next key.
+  down for the next key. The graphic characters printed on the front of the MEGA65's keys are shown
+  too (left: with MEGA, right: with SHIFT): the codes come from the core's own key tables
+  (`matrix_to_ascii.vhdl`), the glyphs are read from the running machine's character ROM through the
+  monitor port (`/chargen`), so no font is stored in the script.
 - **Sound:** the dongle's audio (48 kHz stereo) as raw PCM, played through Web Audio with a cushion
   of about 60 ms; starts with the first click or key press.
 - **One owner of the dongle:** only one program can open the capture device, so other tools take

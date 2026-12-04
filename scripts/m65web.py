@@ -73,6 +73,25 @@ for _d in "0123456789":
     CODES["Digit" + _d] = [_d]
     CODES["Numpad" + _d] = [_d]
 RESTORE_CODE = "PageUp"
+
+# PETSCII code of each matrix key: (plain, with SHIFT, with MEGA), taken from the MEGA65 core's own
+# tables (matrix_to_ascii.vhdl: matrix_petscii_normal / _shifted / _mega).  The on-screen keyboard
+# uses them to show the graphic characters printed on the front of the MEGA65's keys; the glyphs
+# themselves are read from the running machine's character ROM (/chargen), not stored here.
+KEY_PETSCII = {
+    "INST": (0x14, 0x94, 0x94), "RETURN": (0x0D, 0x8D, 0x8D), "RIGHT": (0x1D, 0x9D, 0x9D), "F7": (0x88, 0x8C, 0x8C), "F1": (0x85, 0x89, 0x89), "F3": (0x86, 0x8A, 0x8A),
+    "F5": (0x87, 0x8B, 0x8B), "DOWN": (0x11, 0x91, 0x91), "3": (0x33, 0x23, 0x96), "W": (0x57, 0xD7, 0xB3), "A": (0x41, 0xC1, 0xB0), "4": (0x34, 0x24, 0x97),
+    "Z": (0x5A, 0xDA, 0xAD), "S": (0x53, 0xD3, 0xAE), "E": (0x45, 0xC5, 0xB1), "LSHIFT": (0xFF, 0xFF, 0xFF), "5": (0x35, 0x25, 0x98), "R": (0x52, 0xD2, 0xB2),
+    "D": (0x44, 0xC4, 0xAC), "6": (0x36, 0x26, 0x99), "C": (0x43, 0xC3, 0xBC), "F": (0x46, 0xC6, 0xBB), "T": (0x54, 0xD4, 0xA3), "X": (0x58, 0xD8, 0xBD),
+    "7": (0x37, 0x27, 0x9A), "Y": (0x59, 0xD9, 0xB7), "G": (0x47, 0xC7, 0xA5), "8": (0x38, 0x28, 0x9B), "B": (0x42, 0xC2, 0xBF), "H": (0x48, 0xC8, 0xB4),
+    "U": (0x55, 0xD5, 0xB8), "V": (0x56, 0xD6, 0xBE), "9": (0x39, 0x29, 0x29), "I": (0x49, 0xC9, 0xA2), "J": (0x4A, 0xCA, 0xB5), "0": (0x30, 0x30, 0x30),
+    "M": (0x4D, 0xCD, 0xA7), "K": (0x4B, 0xCB, 0xA1), "O": (0x4F, 0xCF, 0xB9), "N": (0x4E, 0xCE, 0xAA), "+": (0x2B, 0xDB, 0xA6), "P": (0x50, 0xD0, 0xAF),
+    "L": (0x4C, 0xCC, 0xB6), "-": (0x2D, 0xDD, 0xDC), ".": (0x2E, 0x3E, 0x7C), ":": (0x3A, 0x5B, 0x7B), "@": (0x40, 0xBA, 0xA4), ",": (0x2C, 0x3C, 0x7E),
+    "POUND": (0x5C, 0xA9, 0xA8), "*": (0x2A, 0xC0, 0xDF), ";": (0x3B, 0x5D, 0x7D), "HOME": (0x13, 0x93, 0x93), "RSHIFT": (0xFF, 0xFF, 0xFF), "=": (0x3D, 0x3D, 0x5F),
+    "UPARROW": (0x5E, 0xDE, 0xDE), "/": (0x2F, 0x3F, 0x5C), "1": (0x31, 0x21, 0x81), "LEFTARROW": (0x5F, 0x5F, 0x60), "CTRL": (0xFF, 0xFF, 0xFF), "2": (0x32, 0x22, 0x95),
+    "SPACE": (0x20, 0xA0, 0xA0), "MEGA": (0xFF, 0xFF, 0xFF), "Q": (0x51, 0xD1, 0xAB), "RUNSTOP": (0x03, 0x83, 0x03), "NOSCRL": (0xFF, 0xFF, 0xFF), "TAB": (0x09, 0x1A, 0x18),
+    "ALT": (0xFF, 0xFF, 0xFF), "HELP": (0x84, 0x84, 0x84), "F9": (0x10, 0x15, 0x15), "F11": (0x16, 0x17, 0x17), "F13": (0x19, 0x1A, 0x1A), "ESC": (0x1B, 0x1B, 0x1B),
+}
 # The MEGA65 keyboard has dedicated cursor up / left keys; the core wants those lines as well as
 # RIGHT SHIFT + DOWN / RIGHT in the matrix (m65d: 10th value of `keys`, 10 = up, 20 = left).
 DEDICATED = {"ArrowUp": 0x10, "ArrowLeft": 0x20}
@@ -147,6 +166,51 @@ class M65:
             except OSError as e:
                 self.last_err = "m65d unreachable: %s" % e
                 log(self.last_err)
+
+
+class Chargen:
+    """The upper-case / graphics character set (2 KB at $2D000 in the MEGA65's ROM), read once
+    through the serial monitor port of the module (m65io, TCP 4510) and kept."""
+
+    def __init__(self, host):
+        self.host = host
+        self.data = None
+        self.lock = threading.Lock()
+
+    def read256(self, addr):
+        import re
+        with socket.create_connection((self.host, 4510), timeout=3) as s:
+            s.sendall(("M%x\r" % addr).encode())
+            s.settimeout(0.3)
+            out, t0, rows = b"", time.time(), {}
+            while time.time() - t0 < 2.0 and len(rows) < 16:
+                try:
+                    d = s.recv(65536)
+                    if d:
+                        out += d
+                except socket.timeout:
+                    pass
+                rows = {int(a, 16): bytes.fromhex(b)
+                        for a, b in re.findall(r":([0-9A-F]{8}):([0-9A-F]{32})", out.decode("latin-1"))}
+        want = [addr + 16 * i for i in range(16)]
+        if any(a not in rows for a in want):
+            raise OSError("monitor read of $%x incomplete" % addr)
+        return b"".join(rows[a] for a in want)
+
+    def get(self):
+        with self.lock:
+            if self.data is None:
+                try:
+                    d = b"".join(self.read256(0x2D000 + 256 * i) for i in range(8))
+                except (OSError, ValueError) as e:
+                    log("chargen:", e)
+                    return None
+                if d[8:16] == bytes(8) or len(d) != 2048:      # screen code 1 ("A") must not be empty
+                    log("chargen: no character set at $2D000")
+                    return None
+                self.data = d
+                log("chargen read from the MEGA65 (2048 bytes)")
+            return self.data
 
 
 class Keys:
@@ -428,6 +492,10 @@ html,body{margin:0;height:100%;background:#000;color:#bbb;font:13px sans-serif;o
 #kbd .gap{visibility:hidden}
 #kbd .k .pc{position:absolute;top:1px;right:3px;color:#6cf;font-size:10px}
 #kbd .k .sh{position:absolute;top:1px;left:3px;color:#aaa;font-size:10px}
+#kbd .k .pg{position:absolute;bottom:3px;width:12px;height:12px;image-rendering:pixelated}
+#kbd .k .pgl{left:3px}
+#kbd .k .pgr{right:3px}
+#kbd .k.held .pg{filter:brightness(0)}
 #kbd .k.held{background:#c8a000;color:#000;border-color:#fff}
 #kbd .k.held .pc,#kbd .k.held .sh{color:#000}
 #kbd .k.latch{outline:2px solid #6c6}
@@ -523,7 +591,7 @@ function kbdBuild(){
     kbd.appendChild(r);
   }
   const n = document.createElement('div'); n.className = 'note';
-  n.textContent = 'Blue: the PC key for this MEGA65 key (none = same key, or only clickable here). Clicked SHIFT / CTRL / MEGA / ALT stay down for the next key.';
+  n.textContent = 'Blue: the PC key for this MEGA65 key (none = same key, or only clickable here). Green symbols: the graphic character with MEGA (left) and with SHIFT (right), from the machine\'s own character set. Clicked SHIFT / CTRL / MEGA / ALT stay down for the next key.';
   kbd.appendChild(n);
 }
 function kbdPress(name, el, ev){
@@ -553,6 +621,37 @@ function kbdPaint(){
   }
 }
 kbdBuild();
+// ---- the PETSCII graphics on the key fronts: codes from the core's key tables, glyphs from the
+// MEGA65's character ROM (fetched once from the server, which reads them from the machine)
+function screenCode(p){                        // PETSCII -> screen code of the upper-case / graphics set
+  if (p == 0xff) return -1;                    // the tables' "no character" (modifier keys)
+  if (p >= 0xc0 && p <= 0xdf) return p - 0x80;
+  if (p >= 0xa0 && p <= 0xbf) return p - 0x40;
+  if (p >= 0x60 && p <= 0x7f) return p - 0x20;
+  return -1;                                   // letters, digits, punctuation, control and colour codes: no symbol
+}
+function glyphUrl(font, sc){
+  const c = document.createElement('canvas'); c.width = 8; c.height = 8;
+  const g = c.getContext('2d'), im = g.createImageData(8, 8);
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) if (font[sc * 8 + y] & (0x80 >> x)) {
+    const o = (y * 8 + x) * 4; im.data[o] = 0x90; im.data[o + 1] = 0xf0; im.data[o + 2] = 0x90; im.data[o + 3] = 255;
+  }
+  g.putImageData(im, 0, 0); return c.toDataURL();
+}
+async function kbdGraphics(){
+  let font;
+  try { const r = await fetch('/chargen'); if (!r.ok) return; font = new Uint8Array(await r.arrayBuffer()); } catch (e) { return; }
+  if (font.length < 1024) return;
+  for (const n in keyEl) {
+    const p = KM.petscii[n]; if (!p) continue;
+    const add = (code, cls, how) => {
+      const sc = screenCode(code); if (sc < 0 || sc == 0x20 || sc == 0x60) return;       // nothing visible for a blank
+      for (const e of keyEl[n]) { const i = document.createElement('img'); i.className = 'pg ' + cls; i.src = glyphUrl(font, sc); i.title = how + ' + ' + n; e.appendChild(i); }
+    };
+    add(p[2], 'pgl', 'MEGA'); if (p[1] != p[2]) add(p[1], 'pgr', 'SHIFT');
+  }
+}
+kbdGraphics();
 const bkbd = document.getElementById('bkbd');
 function kbdShow(on){ kbd.style.display = on ? 'block' : 'none'; bkbd.classList.toggle('on', on); try { localStorage.setItem('m65kbd', on ? '1' : '0'); } catch (e) {} }
 bkbd.onclick = () => kbdShow(kbd.style.display != 'block');
@@ -631,6 +730,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     cap = None
     au = None
+    chargen = None
     keys = None
     m65 = None
 
@@ -651,7 +751,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         cap = self.cap
         if path == "/":
-            km = {"codes": CODES, "restore": RESTORE_CODE, "layout": LAYOUT}
+            km = {"codes": CODES, "restore": RESTORE_CODE, "layout": LAYOUT, "petscii": KEY_PETSCII}
             self.reply(200, PAGE.replace("__KEYMAP__", json.dumps(km)), "text/html; charset=utf-8")
         elif path == "/state":
             with cap.cv:
@@ -660,6 +760,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                       "paused": max(0.0, cap.pause_until - time.time()), "err": cap.err,
                       "m65err": self.m65.last_err}
             self.reply(200, json.dumps(st))
+        elif path == "/chargen":
+            d = self.chargen.get()
+            if d is None:
+                self.reply(503, "{}")
+            else:
+                self.reply(200, d, "application/octet-stream")
         elif path == "/stream":
             self.stream()
         elif path in ("/frame.jpg", "/frame.png"):
@@ -821,6 +927,7 @@ def main():
     host, port = a.bind.rsplit(":", 1)
     Handler.m65 = M65(a.m65)
     Handler.keys = Keys(Handler.m65)
+    Handler.chargen = Chargen(a.m65)
     Handler.cap = Capture(a.video, a.size, a.fps, a.source, a.jpegq)
     Handler.au = Audio(a.audio, Handler.cap)
     srv = Server((host, int(port)), Handler)
