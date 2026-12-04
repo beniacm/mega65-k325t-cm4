@@ -452,8 +452,16 @@ clusters) plus the type-41 system partition (2 GiB, 1022 slots), 112,984 writes 
 4. Serve the card again.
 
 Files written one after another land contiguously on the fresh FAT (`filefrag`), as the D81 mounts
-need. BASIC 65 file names have at most 16 characters: longer names are mounted by their 8.3 alias
-(`DIR ,U12` lists those). Subdirectories are entered with `CHDIR "GAMES",U12`.
+need. Subdirectories are entered with `CHDIR "GAMES",U12`.
+
+**Settings sector after FDISK.** FDISK writes a default configuration sector (card LBA 1): new random
+MAC address, default video / audio settings and **long file names off** (byte `$0F` bit 7 clear; HYPPO
+then finds 8.3 names only: the intro disks' menu answers "MOUNT not found!" for
+`monkey_island_music_demo.d81`, and BASIC mounts longer names only by their 8.3 alias from
+`DIR ,U12`). Either set the options with the MEGA65's configure tool, or carry the image's sector
+over while Linux is the only reader of the image: `dd if=card.img of=<card> bs=512 skip=1 seek=1
+count=1 conv=notrunc,fsync`, then `kill -USR1 <m65io pid>` (drops the bridge's read cache) and reset
+the MEGA65. Checked on 4 Dec 2026: afterwards `MOUNT "2D-GAME-OF-LIFE.D81"` works by its long name.
 
 ## Two SD cards: the J12 Pmod card (bus 1) and the card image (bus 0)
 
