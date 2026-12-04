@@ -440,6 +440,7 @@ html,body{margin:0;height:100%;background:#000;color:#bbb;font:13px sans-serif;o
  <button id="bres">RESTORE</button>
  <button id="bfrz">Freezer</button>
  <button id="brst">Reset</button>
+ <button id="butl">Utilities</button>
  <button id="bsnd">Sound: off</button>
  <button id="bpix">Pixels: smooth</button>
  <button id="bkbd">Keyboard</button>
@@ -561,6 +562,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) allup
 document.getElementById('bfs').onclick = () => document.documentElement.requestFullscreen();
 document.getElementById('bres').onclick = () => post('/cmd', {cmd:'restore_tap'});
 document.getElementById('bfrz').onclick = () => post('/cmd', {cmd:'freezer'});
+document.getElementById('butl').onclick = () => { if (confirm('Reset the MEGA65 into its utility menu (configure, FDISK, keyboard test)?')) post('/cmd', {cmd:'utilmenu'}); };
 document.getElementById('brst').onclick = () => { if (confirm('Reset the MEGA65?')) post('/cmd', {cmd:'reset'}); };
 const bpix = document.getElementById('bpix');
 function pixSet(on){ scr.classList.toggle('sharp', on); bpix.textContent = 'Pixels: ' + (on ? 'sharp' : 'smooth'); try { localStorage.setItem('m65sharp', on ? '1' : '0'); } catch (e) {} }
@@ -779,6 +781,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif c == "freezer":
                 for line in ("restore 1", "sleep 1.2", "restore 0"):
                     self.m65.send(line)
+            elif c == "utilmenu":               # the boot utility menu (m65d holds ALT and resets)
+                self.keys.release()
+                self.m65.send("utilmenu")
             elif c == "capslock":
                 self.m65.send("capslock %d" % (1 if body.get("on") else 0))
             else:
