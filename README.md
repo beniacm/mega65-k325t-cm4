@@ -504,9 +504,12 @@ MEGA65; they act on the SD card the MEGA65 is using (the image or the J12 card).
 
 1. **Ethernet, as on a real MEGA65** (the MEGA65 MAC is bridged to the LAN by m65io; the PC needs
    IPv6 on its LAN interface). Once per MEGA65 session: `m65ctl ethremote on` (the MEGA65's DIP
-   switch 2; `M65_ETHREMOTE=on` in `m65d.env` makes it permanent), then **MEGA + SHIFT + £** on the
-   MEGA65 keyboard (from the PC: `m65ctl keys 00 80 00 00 00 00 01 20 00`, then
-   `m65ctl keys 00 00 00 00 00 00 00 00 00`). `ETHLOAD.M65` must be in the card's root.
+   switch 2; `M65_ETHREMOTE=on` in `m65d.env` makes it permanent), then **SHIFT + £** on the
+   MEGA65 keyboard (USB keyboard: Shift + Page Down; from the PC:
+   `m65ctl keys 00 80 00 00 00 00 01 00 00`, then `m65ctl keys 00 00 00 00 00 00 00 00 00`), again
+   after every reset. Without the MEGA key: with it held the core uses another key table and nothing
+   happens. `ETHLOAD.M65` must be in the card's root. The M65Connect GUI uses this same route
+   (it finds the MEGA65 by itself, Settings > Connections > LAN Port).
    ```
    etherload --discover                       # -> MEGA65 found at fe80::...%eno1
    mega65_ftp -e -c "dir" -c "exit"           # also: put FILE, get FILE, mount X.D81, ...

@@ -43,7 +43,7 @@ Control: TCP port 4511, one text command per line, reply "ok ..."/"err ...":
                                in m65d.env sets it at start.  The reply shows the mode, the Pmod's card
                                detect and the bus the MEGA65 uses ($D680 bit 7)
     ethremote [on|off]         the MEGA65's DIP switch 2 (Ethernet remote control: etherload,
-                               mega65_ftp -e; then MEGA+SHIFT+POUND on the MEGA65); default off,
+                               mega65_ftp -e; then SHIFT+POUND on the MEGA65); default off,
                                M65_ETHREMOTE=on in m65d.env turns it on at start
     rtc                        set the MEGA65's clock now (also on core start and hourly)
     poweroff                   shut the Rockchip down safely (USB keyboard: Ctrl+Alt+End)
