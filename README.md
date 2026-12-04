@@ -224,8 +224,11 @@ tenth value holds the dedicated cursor keys (`10` = up, `20` = left).
 For the PC that has the HDMI capture dongle: `scripts/m65web.py --bind <PC LAN address>:8770 --m65
 <module>` serves a page with the live picture, the sound and the keyboard. Python standard library
 plus `ffmpeg` and `arecord`.
-- **Picture:** the dongle's own MJPEG frames (720x576 at 50 Hz), copied without re-encoding, as an
-  MJPEG stream; shown 4:3.
+- **Picture:** 720x576 at 50 Hz as an MJPEG stream, shown 4:3. By default the dongle's uncompressed
+  frames (YUYV 4:2:2) are read and compressed on the PC (`--jpegq 3`; about 4.5 MB/s and 18 % of one
+  core here). `--source mjpeg` copies the dongle's own JPEG instead (no CPU load, about 1 MB/s), but
+  that is roughly quality 75 with very coarse colour tables and looks soft on detailed pictures. The
+  page has a "Pixels: smooth / sharp" switch for how the browser scales the picture.
 - **Keyboard:** the page reports the held keys by position (`KeyboardEvent.code`); the server turns
   them into `keys ...` for m65d, so the layout is the USB keyboard's table above (Page Up = RESTORE,
   Right Alt or Win = MEGA, Pause = HELP). Cursor up / left go out as the dedicated keys plus the

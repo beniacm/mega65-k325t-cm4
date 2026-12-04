@@ -4,7 +4,10 @@ MJPEG stream plus the browser's keyboard, forwarded to m65d's control port on th
 
   m65web.py --bind ADDR:PORT --m65 MODULE_HOST [--video /dev/video0] [--size 720x576] [--fps 50]
 
-- Picture: ffmpeg copies the dongle's own MJPEG frames (no re-encoding).  The capture device is
+- Picture: by default the dongle's uncompressed frames (YUYV 4:2:2) are read and encoded here as
+  high-quality JPEG (--jpegq, 2 = best .. 31); the dongle's own MJPEG (--source mjpeg, copied
+  without re-encoding, no CPU load) is about quality 75 with coarse colour and looks soft and
+  washed out on detailed pictures.  The capture device is
   opened only while a browser is connected (other tools need it at other times) and is released
   5 s after the last viewer left.  POST /pause?s=N releases it for N seconds (board tests).
 - Keys: the page posts the set of held keys (KeyboardEvent.code, i.e. positional like the USB
@@ -171,8 +174,9 @@ class Keys:
 
 
 class Capture:
-    def __init__(self, dev, size, fps):
+    def __init__(self, dev, size, fps, source="yuyv", jpegq=3):
         self.dev, self.size, self.fps = dev, size, fps
+        self.source, self.jpegq = source, jpegq
         self.cv = threading.Condition()
         self.frame = None
         self.seq = 0
@@ -213,9 +217,14 @@ class Capture:
                 self.stop()
 
     def start(self):
-        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-               "-f", "v4l2", "-input_format", "mjpeg", "-video_size", self.size,
-               "-framerate", str(self.fps), "-i", self.dev, "-c:v", "copy", "-f", "mjpeg", "-"]
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "v4l2"]
+        if self.source == "mjpeg":
+            cmd += ["-input_format", "mjpeg", "-video_size", self.size, "-framerate", str(self.fps),
+                    "-i", self.dev, "-c:v", "copy", "-f", "mjpeg", "-"]
+        else:
+            cmd += ["-input_format", "yuyv422", "-video_size", self.size, "-framerate", str(self.fps),
+                    "-i", self.dev, "-c:v", "mjpeg", "-q:v", str(self.jpegq), "-pix_fmt", "yuvj422p",
+                    "-threads", "2", "-f", "mjpeg", "-"]
         try:
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except OSError as e:
@@ -368,6 +377,7 @@ html,body{margin:0;height:100%;background:#000;color:#bbb;font:13px sans-serif;o
 #st{margin-left:auto;white-space:nowrap}
 #wrap{height:calc(100% - 30px);display:flex;justify-content:center;align-items:center}
 #scr{height:100%;aspect-ratio:4/3;max-width:100%;object-fit:fill;image-rendering:auto;background:#111}
+#scr.sharp{image-rendering:pixelated}
 #help{position:fixed;top:36px;left:8px;background:#151515e8;border:1px solid #444;padding:8px 12px;display:none;line-height:1.5}
 .on{outline:2px solid #6c6}
 </style></head><body>
@@ -377,6 +387,7 @@ html,body{margin:0;height:100%;background:#000;color:#bbb;font:13px sans-serif;o
  <button id="bfrz">Freezer</button>
  <button id="brst">Reset</button>
  <button id="bsnd">Sound: off</button>
+ <button id="bpix">Pixels: smooth</button>
  <button id="bhelp">Keys</button>
  <span id="st">connecting</span>
 </div>
@@ -409,6 +420,10 @@ document.getElementById('bfs').onclick = () => document.documentElement.requestF
 document.getElementById('bres').onclick = () => post('/cmd', {cmd:'restore_tap'});
 document.getElementById('bfrz').onclick = () => post('/cmd', {cmd:'freezer'});
 document.getElementById('brst').onclick = () => { if (confirm('Reset the MEGA65?')) post('/cmd', {cmd:'reset'}); };
+const bpix = document.getElementById('bpix');
+function pixSet(on){ scr.classList.toggle('sharp', on); bpix.textContent = 'Pixels: ' + (on ? 'sharp' : 'smooth'); try { localStorage.setItem('m65sharp', on ? '1' : '0'); } catch (e) {} }
+bpix.onclick = () => pixSet(!scr.classList.contains('sharp'));
+try { pixSet(localStorage.getItem('m65sharp') == '1'); } catch (e) {}
 document.getElementById('bhelp').onclick = () => { const h = document.getElementById('help'); h.style.display = h.style.display == 'block' ? 'none' : 'block'; };
 for (const b of document.querySelectorAll('button')) b.addEventListener('mouseup', () => b.blur());
 // ---- sound: raw 48 kHz stereo PCM from /audio, scheduled through Web Audio
@@ -649,11 +664,14 @@ def main():
     ap.add_argument("--size", default="720x576")
     ap.add_argument("--fps", type=int, default=50)
     ap.add_argument("--audio", default="hw:2,0", help="ALSA capture device of the dongle")
+    ap.add_argument("--source", choices=("yuyv", "mjpeg"), default="yuyv",
+                    help="yuyv: uncompressed frames, JPEG made here (sharper); mjpeg: the dongle's own JPEG")
+    ap.add_argument("--jpegq", type=int, default=3, help="JPEG quantiser for --source yuyv (2 best .. 31)")
     a = ap.parse_args()
     host, port = a.bind.rsplit(":", 1)
     Handler.m65 = M65(a.m65)
     Handler.keys = Keys(Handler.m65)
-    Handler.cap = Capture(a.video, a.size, a.fps)
+    Handler.cap = Capture(a.video, a.size, a.fps, a.source, a.jpegq)
     Handler.au = Audio(a.audio, Handler.cap)
     srv = Server((host, int(port)), Handler)
     log("m65web on http://%s:%s/" % (host, port))
