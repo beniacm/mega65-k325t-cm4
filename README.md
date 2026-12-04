@@ -216,6 +216,29 @@ keyboard → ` 42`; pad fire → `$DC00=$6F`, D-pad up → `$7E`, released → `
 
 Scripted input (control port): `type`, `typecase`, `key`, `keys`, `joy`, `restore`, `capslock`,
 `mouse`, `pots`; `keylog` shows the last 20 USB key events and the resulting matrix.
+`keys c0 .. c8 [dd]` holds a raw matrix state (hex columns, ORed with the USB keyboard); the optional
+tenth value holds the dedicated cursor keys (`10` = up, `20` = left).
+
+### The MEGA65 in a browser (`scripts/m65web.py`)
+
+For the PC that has the HDMI capture dongle: `scripts/m65web.py --bind <PC LAN address>:8770 --m65
+<module>` serves a page with the live picture, the sound and the keyboard. Python standard library
+plus `ffmpeg` and `arecord`.
+- **Picture:** the dongle's own MJPEG frames (720x576 at 50 Hz), copied without re-encoding, as an
+  MJPEG stream; shown 4:3.
+- **Keyboard:** the page reports the held keys by position (`KeyboardEvent.code`); the server turns
+  them into `keys ...` for m65d, so the layout is the USB keyboard's table above (Page Up = RESTORE,
+  Right Alt or Win = MEGA, Pause = HELP). Cursor up / left go out as the dedicated keys plus the
+  matrix, as above. All keys are released when the page loses focus or stops reporting for 1.5 s.
+  The browser keeps Ctrl+W / Ctrl+T / Ctrl+N / Alt+Tab.
+- **Sound:** the dongle's audio (48 kHz stereo) as raw PCM, played through Web Audio with a cushion
+  of about 60 ms; starts with the first click or key press.
+- **One owner of the dongle:** only one program can open the capture device, so other tools take
+  their pictures from the server while it runs: `GET /frame.png` or `/frame.jpg` (a fresh frame; the
+  capture starts on demand and is released 5 s after the last use), `/audio.wav?s=N`, `/stream`.
+  `POST /pause?s=N` releases the devices for N seconds for a test that needs the raw device.
+- **No authentication:** bind it to a LAN address; besides key states only reset and RESTORE reach
+  m65d.
 
 Cursor up/left are sent like a real MEGA65 keyboard sends them: as the dedicated keys (MEGA65
 core `keyup`/`keyleft`, C64 core keyboard keys 73/74) **and** as RIGHT SHIFT + DOWN/RIGHT in the

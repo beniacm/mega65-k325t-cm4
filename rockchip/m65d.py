@@ -199,6 +199,7 @@ class Daemon:
                      (CTRL_ETHREMOTE if os.environ.get("M65_ETHREMOTE", "off").strip().lower() in ("on", "1", "yes") else 0))
         self.ja = self.jb = 0
         self.cols = [0] * 9
+        self.keys_ctrl = 0              # dedicated cursor up / left held by `keys` (10th value)
         self.input_dirty = True
         self.pots_override = None
         self.keyq = []          # list of (duration s, cols)
@@ -235,7 +236,7 @@ class Daemon:
         if self.input_dirty:
             pcols = self.inp.matrix()
             pj1, pj2 = self.inp.joysticks()
-            ctrl = self.ctrl | self.inp.ctrl_bits()
+            ctrl = self.ctrl | self.keys_ctrl | self.inp.ctrl_bits()
             cols = [a | b for a, b in zip(self.cols, pcols)]
             if self.lx is not None:
                 # the Amiga menu owns the keyboard while it is open; the open key never reaches
@@ -705,7 +706,7 @@ class Daemon:
             return 1.0
         try:
             cols = [a | b for a, b in zip(self.cols, self.inp.matrix())]
-            ctrl = self.ctrl | self.inp.ctrl_bits()
+            ctrl = self.ctrl | self.keys_ctrl | self.inp.ctrl_bits()
             self.lx.keys(cols, ctrl, time.monotonic())
             wait = self.lx.poll(time.monotonic())
             mode = self.lx.keyboard_mode()          # the menu's Keyboard radio -> m65input's map
@@ -866,6 +867,8 @@ class Daemon:
             return "ok pots %s" % " ".join("%02x" % p for p in self.inp.pots())
         if cmd == "keys":
             self.cols = [int(v, 16) for v in a[:9]] + [0] * (9 - len(a[:9]))
+            # optional 10th value: the dedicated cursor keys, 10 = up, 20 = left (INPUT ctrl b4 / b5)
+            self.keys_ctrl = (int(a[9], 16) & 0x30) if len(a) > 9 else 0
             self.input_dirty = True
             return "ok"
         if cmd == "key":
