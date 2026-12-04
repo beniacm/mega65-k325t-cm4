@@ -371,7 +371,8 @@ system libpng (linuxbrew's pkg-config shadows it) and `VIVADODIR` (default
 Card capacity = file size: reads past the end get an SD "out of range" error token, so FDISK
 and HYPPO see the real size.
 
-**Factory-style card, as used on the board (4 GiB):**
+**Factory-style card, as used on the board (4 GiB)** (the K325T HYPPO of December 2026 has no
+utility menu: see "A real SD card in the module's slot" below for running FDISK as a program):
 1. `truncate -s 4G card.img` on the Rockchip, then boot: HYPPO finds no partitions and shows the
    utility menu. Press `2` (SDCARD FDISK+FORMAT), select card `0`, then
    `m65ctl.py typecase 'DELETE EVERYTHING\n'`. FDISK writes MBR + FAT32 (2 GiB at `$800`) + MEGA65
@@ -406,6 +407,53 @@ menu; Intro Disk #1 mounts; MAND65 renders; the Freezer (hold RESTORE) freezes t
 This board has no I²C RTC, so the ROM reports `NO-RTC` and calibrates its clock with the
 CIA2 32-bit timer. With the core's old CIA power-on latch values (`$0001`) that loop never
 ended. `cia6526.vhdl` now powers up with `$FFFF`, as the MOS 6526 does.
+
+## A real SD card in the module's slot as the MEGA65's card (2026-12-04)
+
+`M65_CARD=/dev/disk/by-path/platform-fe2b0000.mmc` in `/root/m65/m65d.env` (Radxa CM3: the module's
+SD slot) makes m65io serve that whole card, sector for sector, on bus 0 instead of `card.img`
+(same path as the image: `sd_emu` + `rk_bridge` + read cache + write guard).
+- **Selection at start only:** m65io waits up to `M65_CARD_WAIT` s (default 20) for the device and
+  opens it exclusively (`O_EXCL`). Absent, mounted or unopenable means `card.img` is served instead,
+  with a log line (`card ... absent after 20.0 s: serving the image ... instead`), so the machine still
+  comes up after a reboot without the card. No switching while running: comment the line out and
+  `sh /root/m65/m65d_restart.sh` (no core reset by itself). `m65ctl status` shows `img=`,
+  `img_sectors=`, `img_ro=`, `io_err=`, `wr_err=`.
+- **Exclusive:** while m65io holds the card, `mount` of a partition fails (EBUSY). While a partition
+  is mounted, m65io falls back to the image.
+- **Read-only** (`blockdev --setro`): writes are refused and never acknowledged (the core reports a
+  write error), counted in `wr_err`. `blockdev --setrw` takes effect without a restart.
+- **I/O errors** (card pulled): reads get the SD error answer (`0x13`, `rd_err`/`io_err`), writes are
+  refused, the read-ahead pauses 1 s, the daemon keeps running. Serving the card again needs a
+  restart (or a reboot).
+- **Durability:** writes are buffered and `fdatasync`ed 0.1 s after the last write of a burst (the
+  card reports a write-through cache). A power cut loses at most the writes of that last 0.1 s.
+- **Speed:** the read cache works as with the image: Hyperballad streams 3,700 sectors/s (1.89 MB/s,
+  100 % hits). A cold JTAG load reaches READY 2.5 s after the load.
+
+**Formatting with the MEGA65's FDISK on this target.** The K325T HYPPO has no utility menu (it needs
+the pre-loaded OpenROM KERNAL), so FDISK runs as a program:
+1. Boot from the image to BASIC.
+2. Switch m65io to the card (the MEGA65 keeps running).
+3. Load FDISK: `m65 -l tcp#<module>:4510 -4 mega65-core/src/mega65-fdisk/m65fdisk.prg`.
+4. With the CPU stopped (monitor `t1`), set `$FFD3689` bit 7 (the SD buffer); `t0`.
+5. `RUN`, select card `0`, `m65ctl typecase 'DELETE EVERYTHING\n'`.
+
+Without step 4 the CPU's window at `$FFD6E00` shows the F011 buffer. FDISK then writes 113,000 sectors
+of whatever the SD buffer held last, i.e. the card's old content: it reports success and nothing
+changes (seen twice on 4 Dec). Result on a 29.1 GiB card: FAT32 at sector 2048 (27.1 GiB, 4 KiB
+clusters) plus the type-41 system partition (2 GiB, 1022 slots), 112,984 writes in 139 s.
+
+**Filling from Linux.** Never while m65io serves the card:
+1. Serve the image (comment `M65_CARD` out, restart) and check that `fuser /dev/mmcblk1` is empty.
+2. `blockdev --rereadpt`, then `mount -t vfat -o shortname=winnt ... /dev/mmcblk1p1`. Upper- or
+   lower-case 8.3 names get no long-name entry.
+3. Copy, `sync`, `umount`, `blockdev --flushbufs`.
+4. Serve the card again.
+
+Files written one after another land contiguously on the fresh FAT (`filefrag`), as the D81 mounts
+need. BASIC 65 file names have at most 16 characters: longer names are mounted by their 8.3 alias
+(`DIR ,U12` lists those). Subdirectories are entered with `CHDIR "GAMES",U12`.
 
 ## Two SD cards: the J12 Pmod card (bus 1) and the card image (bus 0)
 

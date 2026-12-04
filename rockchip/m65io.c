@@ -44,6 +44,17 @@
  * probation (PROBATION_S after such an event) read requests are confirmed by a second frame too.
  * Every write that is not served is logged (rate limited) and counted (wr_refused + reasons).
  *
+ * Card device (2026-12-04).  M65_CARD=<block device> (environment, e.g. from m65d.env) serves a
+ * whole SD card sector for sector instead of the image: m65io waits up to M65_CARD_WAIT seconds
+ * (default 20) for the device at start and opens it exclusively (O_EXCL: refused while a partition
+ * is mounted, and no mount succeeds while m65io holds it); capacity from BLKGETSIZE64.  Absent,
+ * busy or unopenable -> the image (-i) is served, logged and shown in the stats (img=).  No
+ * switching while running.  A read-only device (blockdev --setro) is served read-only: writes are
+ * refused (never acked, counted in wr_err; the kernel fails them with EPERM, img_ro=1 in the stats).  I/O errors (card pulled): reads are answered with the
+ * bridge's SD error (0x13, rd_err + io_err), writes are refused, the read-ahead pauses 1 s; the
+ * daemon keeps running and serves the same device again only after a restart.  Writes are
+ * buffered and made durable by fdatasync once no further sector was written for SYNC_IDLE_S.
+ *
  * Build:  gcc -O2 -Wall -o m65io m65io.c
  * Run:    m65io [-d /dev/spidev3.0] [-s hz] [-i card.img] [-p 4510] [-S stats]
  *               [-e eth0|none] [-v]
@@ -58,6 +69,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/ethtool.h>
+#include <linux/fs.h>
 #include <linux/if_packet.h>
 #include <linux/sockios.h>
 #include <net/if.h>
@@ -89,6 +101,10 @@ static int spi_fd, img_fd, verbose;
  * no further sector was written for SYNC_IDLE_S (a save of many sectors -> one flush) */
 #define SYNC_IDLE_S 0.1
 static int img_dirty;
+static int img_ro;                      /* device opened read-only: writes are refused */
+static int img_isblk;                   /* a block device: img_ro also follows BLKROGET (blockdev --setro) */
+static const char *img_name = "";
+static double pf_quiet_until;           /* read-ahead paused after an I/O error */
 static double last_write;
 static double now(void);
 /* 40 MHz: linktest.py clean at 25/33/40 MHz (50 MHz fails), and sdlinktest.py: 300 random sectors
@@ -107,6 +123,7 @@ static struct {
 	 * read requests not confirmed on probation; SD_INVAL resent */
 	unsigned long st_insane, wr_refused, wr_wait, wr_unconf, wr_dmis, wr_implaus, wr_stale, rd_unconf,
 		inval_retry;
+	unsigned long io_err, wr_err;   /* device read errors (rd and read-ahead); writes refused: ro / error */
 } st;
 static uint8_t m65_mac[6];
 static int m65_mac_known;
@@ -124,6 +141,22 @@ static void logmsg(const char *fmt, ...)
 	vprintf(fmt, ap);
 	va_end(ap);
 	fflush(stdout);
+}
+
+/* I/O error on the served device (card pulled, read-only): one log line per second at most */
+static void io_note(const char *what, uint32_t lba, int err)
+{
+	static double last;
+	static unsigned long quiet;
+	double t = now();
+	if (t - last < 1.0) {
+		quiet++;
+		return;
+	}
+	logmsg("m65io: %s lba %u failed: %s (%lu more since the last line)\n", what, lba,
+	       err ? strerror(err) : "short transfer", quiet);
+	last = t;
+	quiet = 0;
 }
 
 /* ---- link verification (see the header) */
@@ -707,8 +740,16 @@ static int serve_write(const struct bstat *b)
 				wr_note(W_IMPLAUS, b, z ? "(all zero)" : NULL);
 				return 0;                    /* not acked: the core times out */
 			}
-		if (pwrite(img_fd, d, 512, (off_t)b->lba * 512) != 512)
-			perror("pwrite");
+		errno = 0;
+		if (img_ro || pwrite(img_fd, d, 512, (off_t)b->lba * 512) != 512) {
+			/* refused like an implausible block: never acked (the core times out and
+			 * reports a write error), not retried while the bridge presents it */
+			io_note(img_ro ? "write (device read-only)" : "write", b->lba, img_ro ? EROFS : errno);
+			st.wr_err++;
+			impl_seq = b->seq;
+			impl_lba = b->lba;
+			return 0;
+		}
 		st.wr++;
 		img_dirty = 1;
 		last_write = now();
@@ -756,9 +797,16 @@ static int serve_sd(const struct bstat *b)
 			return 1;
 		}
 		tx[0] = 0x10;
+		errno = 0;
 		ssize_t n = pread(img_fd, tx + 1, 512, (off_t)b->lba * 512);
-		if (n < 512)
-			memset(tx + 1 + (n > 0 ? n : 0), 0, 512 - (n > 0 ? n : 0));
+		if (n != 512) {                              /* I/O error: an SD error, not zeros */
+			io_note("read", b->lba, errno);
+			tx[0] = 0x13;
+			xfer(tx, rx, 1);
+			st.rd_err++;
+			st.io_err++;
+			return 1;
+		}
 		xfer_tx(tx, 513);
 		st.rd++;
 		if (verbose)
@@ -868,6 +916,8 @@ static int prefetch_step(const struct bstat *b)
 	}
 	if ((b->flags & 0x01) && !(b->flags & 0x22))   /* a read is waiting: serve_sd first */
 		return 0;
+	if (pf_quiet_until && now() < pf_quiet_until)
+		return 0;
 	int nact = pf_nactive(), idx = 0, best = -1;
 	unsigned bbase = 0, bsize = 16;
 	uint32_t best_ahead = 0xFFFFFFFFu;
@@ -905,9 +955,14 @@ static int prefetch_step(const struct bstat *b)
 	tx[1] = bbase + off;
 	tx[2] = n;
 	tx[3] = p->next >> 24; tx[4] = p->next >> 16; tx[5] = p->next >> 8; tx[6] = p->next;
+	errno = 0;
 	ssize_t got = pread(img_fd, tx + 7, n * 512, (off_t)p->next * 512);
-	if (got < (ssize_t)(n * 512))
-		memset(tx + 7 + (got > 0 ? got : 0), 0, n * 512 - (got > 0 ? got : 0));
+	if (got != (ssize_t)(n * 512)) {                     /* nothing cached; pause the read-ahead */
+		io_note("read-ahead", p->next, errno);
+		st.io_err++;
+		pf_quiet_until = now() + 1.0;
+		return 0;
+	}
 	if (xfer_tx(tx, 7 + n * 512))
 		return 1;
 	p->next += n;
@@ -934,6 +989,12 @@ static void cache_stats(void)
 static void write_stats(const char *path, const struct bstat *b)
 {
 	char tmp[256];
+	int ro = img_ro;
+	if (img_isblk && !ro) {                  /* writes to a read-only device fail with EPERM */
+		int r = 0;
+		if (!ioctl(img_fd, BLKROGET, &r) && r)
+			ro = 1;
+	}
 	snprintf(tmp, sizeof tmp, "%s.tmp", path);
 	FILE *f = fopen(tmp, "w");
 	if (!f)
@@ -943,14 +1004,16 @@ static void write_stats(const char *path, const struct bstat *b)
 		"eth_out=%lu eth_in=%lu eth_badfcs=%lu eth_big=%lu eth_fpga_drops=%lu "
 		"m65_mac=%02x:%02x:%02x:%02x:%02x:%02x pf=%lu pf_tx=%lu pf_hits=%lu pf_valid=%04x "
 		"st_insane=%lu wr_refused=%lu wr_wait=%lu wr_unconf=%lu wr_dmis=%lu wr_implaus=%lu "
-		"wr_stale=%lu rd_unconf=%lu inval_retry=%lu link_run=%lu link_verified=%d\n",
+		"wr_stale=%lu rd_unconf=%lu inval_retry=%lu link_run=%lu link_verified=%d "
+		"img=%s img_sectors=%llu img_ro=%d io_err=%lu wr_err=%lu\n",
 		st.rd, st.wr, st.rd_err, st.wr_drop, st.mon_in, st.mon_out,
 		st.bridge_down, st.polls, spi_hz, b->ver, b->flags, b->seq, b->lba,
 		st.eth_out, st.eth_in, st.eth_badfcs, st.eth_big, st.eth_fpga_drops,
 		m65_mac[0], m65_mac[1], m65_mac[2], m65_mac[3], m65_mac[4], m65_mac[5],
 		st.pf, st.pf_tx, st.pf_hits, st.pf_valid,
 		st.st_insane, st.wr_refused, st.wr_wait, st.wr_unconf, st.wr_dmis, st.wr_implaus,
-		st.wr_stale, st.rd_unconf, st.inval_retry, good_run, link_verified());
+		st.wr_stale, st.rd_unconf, st.inval_retry, good_run, link_verified(),
+		img_name, (unsigned long long)img_sectors, ro, st.io_err, st.wr_err);
 	fclose(f);
 	rename(tmp, path);
 }
@@ -1013,11 +1076,47 @@ int main(int argc, char **argv)
 	ioctl(spi_fd, SPI_IOC_WR_MAX_SPEED_HZ, &spi_hz);
 	spi_hz_want = spi_hz;
 
-	img_fd = open(image, O_RDWR);
+	img_fd = -1;
+	const char *card = getenv("M65_CARD");
+	if (card && *card) {
+		const char *w = getenv("M65_CARD_WAIT");
+		double wait_s = w ? atof(w) : 20.0, t0 = now();
+		struct stat cs;
+		int present;
+		while (!(present = !stat(card, &cs)) && now() - t0 < wait_s)
+			usleep(250000);
+		int fd = -1, ro = 0, e = ENOENT;
+		if (present) {
+			fd = open(card, O_RDWR | O_EXCL);
+			if (fd < 0 && (errno == EROFS || errno == EACCES || errno == EPERM)) {
+				fd = open(card, O_RDONLY | O_EXCL);
+				ro = 1;
+			}
+			e = errno;
+		}
+		if (fd >= 0) {
+			img_fd = fd;
+			img_ro = ro;
+			image = card;
+			logmsg("m65io: card %s found after %.1f s%s\n", card, now() - t0,
+			       ro ? ", READ-ONLY (writes refused)" : "");
+		} else
+			logmsg("m65io: card %s %s after %.1f s: serving the image %s instead\n", card,
+			       present ? strerror(e) : "absent", now() - t0, image);
+	}
+	if (img_fd < 0)
+		img_fd = open(image, O_RDWR);
 	if (img_fd < 0) { perror(image); return 1; }
+	img_name = image;
 	struct stat sb;
 	fstat(img_fd, &sb);
 	img_sectors = sb.st_size / 512;
+	if (S_ISBLK(sb.st_mode)) {
+		uint64_t bytes = 0;
+		if (ioctl(img_fd, BLKGETSIZE64, &bytes)) { perror("BLKGETSIZE64"); return 1; }
+		img_sectors = bytes / 512;
+		img_isblk = 1;
+	}
 
 	struct bstat b;
 	link_event();                            /* no write before the link is verified */
@@ -1193,7 +1292,8 @@ pace:	;
 
 		double t = now();
 		if (img_dirty && t - last_write >= SYNC_IDLE_S) {
-			fdatasync(img_fd);
+			if (fdatasync(img_fd))
+				io_note("fdatasync", 0, errno);
 			img_dirty = 0;
 		}
 		if (t >= next_stats) {
