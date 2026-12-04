@@ -234,6 +234,10 @@ plus `ffmpeg` and `arecord`.
   Right Alt or Win = MEGA, Pause = HELP). Cursor up / left go out as the dedicated keys plus the
   matrix, as above. All keys are released when the page loses focus or stops reporting for 1.5 s.
   The browser keeps Ctrl+W / Ctrl+T / Ctrl+N / Alt+Tab.
+- **On-screen keyboard** ("Keyboard" button): the MEGA65's key rows with, in blue, the PC key
+  that stands for each MEGA65 key; held keys light up, and every key can be clicked or touched (so
+  ESC, HELP, F13, NO SCROLL and CAPS LOCK are reachable too). Clicked SHIFT / CTRL / MEGA / ALT stay
+  down for the next key.
 - **Sound:** the dongle's audio (48 kHz stereo) as raw PCM, played through Web Audio with a cushion
   of about 60 ms; starts with the first click or key press.
 - **One owner of the dongle:** only one program can open the capture device, so other tools take

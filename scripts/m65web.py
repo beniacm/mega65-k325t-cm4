@@ -77,6 +77,34 @@ RESTORE_CODE = "PageUp"
 # RIGHT SHIFT + DOWN / RIGHT in the matrix (m65d: 10th value of `keys`, 10 = up, 20 = left).
 DEDICATED = {"ArrowUp": 0x10, "ArrowLeft": 0x20}
 
+# The on-screen keyboard: the MEGA65's key rows as (name, legend, shifted legend, width in key units);
+# name None = a gap.  Names are matrix names plus RESTORE, UP, LEFT (the dedicated cursor keys),
+# CAPS (the latching CAPS LOCK line) and SHIFTLOCK (a latched LEFT SHIFT).  A click on a key reaches
+# the server as the pseudo code "M65:<name>".
+LAYOUT = [
+    [("RUNSTOP", "RUN STOP", "", 1), ("ESC", "ESC", "", 1), ("ALT", "ALT", "", 1), ("CAPS", "CAPS LOCK", "", 1),
+     ("NOSCRL", "NO SCRL", "", 1), (None, "", "", 0.5), ("F1", "F1", "F2", 1), ("F3", "F3", "F4", 1),
+     ("F5", "F5", "F6", 1), ("F7", "F7", "F8", 1), (None, "", "", 0.5), ("F9", "F9", "F10", 1),
+     ("F11", "F11", "F12", 1), ("F13", "F13", "F14", 1), (None, "", "", 2), ("HELP", "HELP", "", 1)],
+    [("LEFTARROW", "\u2190", "", 1), ("1", "1", "!", 1), ("2", "2", "\"", 1), ("3", "3", "#", 1), ("4", "4", "$", 1),
+     ("5", "5", "%", 1), ("6", "6", "&", 1), ("7", "7", "'", 1), ("8", "8", "(", 1), ("9", "9", ")", 1),
+     ("0", "0", "", 1), ("+", "+", "", 1), ("-", "-", "", 1), ("POUND", "\u00a3", "", 1),
+     ("HOME", "CLR HOME", "", 1), ("INST", "INST DEL", "", 1)],
+    [("TAB", "TAB", "", 1.5), ("Q", "Q", "", 1), ("W", "W", "", 1), ("E", "E", "", 1), ("R", "R", "", 1),
+     ("T", "T", "", 1), ("Y", "Y", "", 1), ("U", "U", "", 1), ("I", "I", "", 1), ("O", "O", "", 1),
+     ("P", "P", "", 1), ("@", "@", "", 1), ("*", "*", "", 1), ("UPARROW", "\u2191", "\u03c0", 1),
+     ("RESTORE", "RESTORE", "", 1.5)],
+    [("CTRL", "CTRL", "", 1), ("SHIFTLOCK", "SHIFT LOCK", "", 1), ("A", "A", "", 1), ("S", "S", "", 1),
+     ("D", "D", "", 1), ("F", "F", "", 1), ("G", "G", "", 1), ("H", "H", "", 1), ("J", "J", "", 1),
+     ("K", "K", "", 1), ("L", "L", "", 1), (":", ":", "[", 1), (";", ";", "]", 1), ("=", "=", "", 1),
+     ("RETURN", "RETURN", "", 2)],
+    [("MEGA", "MEGA", "", 1), ("LSHIFT", "SHIFT", "", 1.5), ("Z", "Z", "", 1), ("X", "X", "", 1), ("C", "C", "", 1),
+     ("V", "V", "", 1), ("B", "B", "", 1), ("N", "N", "", 1), ("M", "M", "", 1), (",", ",", "<", 1),
+     (".", ".", ">", 1), ("/", "/", "?", 1), ("RSHIFT", "SHIFT", "", 1.5), (None, "", "", 1), ("UP", "\u25b2", "", 1)],
+    [(None, "", "", 3), ("SPACE", "", "", 9), (None, "", "", 1), ("LEFT", "\u25c0", "", 1), ("DOWN", "\u25bc", "", 1),
+     ("RIGHT", "\u25b6", "", 1)],
+]
+
 
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
@@ -146,6 +174,19 @@ class Keys:
         restore = 0
         ded = 0
         for code in down:
+            if code.startswith("M65:"):             # a key of the on-screen keyboard
+                n = code[4:]
+                if n == "RESTORE":
+                    restore = 1
+                elif n in ("UP", "LEFT"):
+                    ded |= 0x10 if n == "UP" else 0x20
+                    for name in ("RSHIFT", "DOWN" if n == "UP" else "RIGHT"):
+                        c, r = KEYPOS[name]
+                        cols[c] |= 1 << r
+                elif n in KEYPOS:
+                    c, r = KEYPOS[n]
+                    cols[c] |= 1 << r
+                continue
             ded |= DEDICATED.get(code, 0)
             if code == RESTORE_CODE:
                 restore = 1
@@ -378,6 +419,19 @@ html,body{margin:0;height:100%;background:#000;color:#bbb;font:13px sans-serif;o
 #wrap{height:calc(100% - 30px);display:flex;justify-content:center;align-items:center}
 #scr{height:100%;aspect-ratio:4/3;max-width:100%;object-fit:fill;image-rendering:auto;background:#111}
 #scr.sharp{image-rendering:pixelated}
+#kbd{position:fixed;left:50%;transform:translateX(-50%);bottom:6px;width:min(98vw,900px);display:none;
+ background:#101014e0;border:1px solid #444;border-radius:6px;padding:6px;box-sizing:border-box;user-select:none;touch-action:none}
+#kbd .row{display:flex;gap:3px;margin:3px 0}
+#kbd .k{position:relative;height:38px;min-width:0;background:#2b2b33;border:1px solid #55555f;border-radius:4px;
+ color:#eee;font:11px/1.05 sans-serif;display:flex;align-items:flex-end;justify-content:center;text-align:center;
+ padding-bottom:3px;box-sizing:border-box;cursor:pointer;overflow:hidden}
+#kbd .gap{visibility:hidden}
+#kbd .k .pc{position:absolute;top:1px;right:3px;color:#6cf;font-size:10px}
+#kbd .k .sh{position:absolute;top:1px;left:3px;color:#aaa;font-size:10px}
+#kbd .k.held{background:#c8a000;color:#000;border-color:#fff}
+#kbd .k.held .pc,#kbd .k.held .sh{color:#000}
+#kbd .k.latch{outline:2px solid #6c6}
+#kbd .note{color:#999;font-size:11px;margin:2px 2px 0}
 #help{position:fixed;top:36px;left:8px;background:#151515e8;border:1px solid #444;padding:8px 12px;display:none;line-height:1.5}
 .on{outline:2px solid #6c6}
 </style></head><body>
@@ -388,10 +442,12 @@ html,body{margin:0;height:100%;background:#000;color:#bbb;font:13px sans-serif;o
  <button id="brst">Reset</button>
  <button id="bsnd">Sound: off</button>
  <button id="bpix">Pixels: smooth</button>
+ <button id="bkbd">Keyboard</button>
  <button id="bhelp">Keys</button>
  <span id="st">connecting</span>
 </div>
 <div id="wrap"><img id="scr" alt=""></div>
+<div id="kbd"></div>
 <div id="help">Keys are positional, as on the USB keyboard at the machine:<br>
 Esc = RUN/STOP &nbsp; Page Up = RESTORE (hold 1 s: freezer) &nbsp; Page Down = &pound;<br>
 Backspace/Del = INST/DEL &nbsp; Insert = INST &nbsp; Home = CLR/HOME &nbsp; End = &uarr;<br>
@@ -406,14 +462,100 @@ const st = document.getElementById('st'), scr = document.getElementById('scr');
 function post(path, body){
   chain = chain.then(() => fetch(path, {method:'POST', body: JSON.stringify(body)}).catch(()=>{}));
 }
-function report(){ post('/keys', {sid: sid, seq: ++seq, down: [...down]}); beat(); }
+function report(){ post('/keys', {sid: sid, seq: ++seq, down: [...down]}); beat(); if (window.kbdPaint) kbdPaint(); }
 function beat(){
   if (down.size && !hb) hb = setInterval(() => post('/keys', {sid: sid, seq: ++seq, down: [...down]}), 400);
   if (!down.size && hb) { clearInterval(hb); hb = null; }
 }
 addEventListener('keydown', e => { e.preventDefault(); if (e.repeat || down.has(e.code)) return; down.add(e.code); report(); });
 addEventListener('keyup', e => { e.preventDefault(); if (down.delete(e.code)) report(); });
-function allup(){ if (down.size){ down.clear(); report(); } }
+function allup(){ if (down.size){ down.clear(); latched.clear(); report(); } }
+// ---- on-screen MEGA65 keyboard: shows which PC key is which MEGA65 key (blue, top right), lights the
+// keys that are held, and can be clicked or touched.  Clicked modifiers latch until the next key.
+const KM = __KEYMAP__, kbd = document.getElementById('kbd'), keyEl = {}, latched = new Set();
+const PCNAME = {Escape:'Esc', PageUp:'PgUp', PageDown:'PgDn', Backspace:'Bksp', Delete:'Del', Insert:'Ins', Enter:'Enter',
+  NumpadEnter:'', Space:'Space', Home:'Home', End:'End', Tab:'Tab', ScrollLock:'ScrLk', Pause:'Pause', ShiftLeft:'Shift',
+  ShiftRight:'Shift', ControlLeft:'Ctrl', ControlRight:'', AltLeft:'Alt', AltRight:'AltGr', MetaLeft:'Win', MetaRight:'',
+  ArrowUp:'\u2191', ArrowDown:'\u2193', ArrowLeft:'\u2190', ArrowRight:'\u2192', Backquote:'`', Minus:'-', Equal:'=',
+  BracketLeft:'[', BracketRight:']', Semicolon:';', Quote:"'", Backslash:'\\', Comma:',', Period:'.', Slash:'/'};
+const MODS = new Set(['LSHIFT', 'RSHIFT', 'CTRL', 'MEGA', 'ALT']);
+let capsOn = false;
+function pcLabel(code){
+  if (code in PCNAME) return PCNAME[code];
+  if (code.startsWith('Numpad')) return '';
+  if (code.startsWith('Key')) return code.slice(3);
+  if (code.startsWith('Digit')) return code.slice(5);
+  return code;
+}
+function namesFor(code){                       // MEGA65 keys a held code stands for (for the highlight)
+  if (code.startsWith('M65:')) { const n = code.slice(4); return n == 'SHIFTLOCK' ? ['SHIFTLOCK', 'LSHIFT'] : [n]; }
+  if (code == KM.restore) return ['RESTORE'];
+  if (code == 'ArrowUp') return ['UP'];
+  if (code == 'ArrowLeft') return ['LEFT'];
+  return KM.codes[code] || [];
+}
+function kbdBuild(){
+  const pc = {};                               // MEGA65 key -> PC key labels
+  const add = (n, l) => { if (l) (pc[n] = pc[n] || []).includes(l) || pc[n].push(l); };
+  for (const code in KM.codes) {
+    const names = KM.codes[code];
+    if (code == 'ArrowUp') add('UP', pcLabel(code));
+    else if (code == 'ArrowLeft') add('LEFT', pcLabel(code));
+    else if (names.length == 1) add(names[0], pcLabel(code));
+    else if (names.length == 2 && names[0] == 'RSHIFT') add(names[1], pcLabel(code));   // F2 = SHIFT + F1, Ins
+  }
+  add('RESTORE', pcLabel(KM.restore));
+  for (const row of KM.layout) {
+    const r = document.createElement('div'); r.className = 'row';
+    for (const [name, legend, shifted, w] of row) {
+      const k = document.createElement('div'); k.style.flex = w + ' ' + w + ' 0';
+      if (name === null) { k.className = 'k gap'; r.appendChild(k); continue; }
+      k.className = 'k'; k.dataset.n = name; k.append(legend);
+      const p = (pc[name] || []).filter(l => l.toUpperCase() != legend.toUpperCase());
+      if (p.length) { const e = document.createElement('span'); e.className = 'pc'; e.textContent = p.join(' '); k.appendChild(e); }
+      if (shifted) { const e = document.createElement('span'); e.className = 'sh'; e.textContent = shifted; k.appendChild(e); }
+      k.addEventListener('pointerdown', ev => { ev.preventDefault(); kbdPress(name, k, ev); });
+      const up = ev => { ev.preventDefault(); kbdRelease(name); };
+      k.addEventListener('pointerup', up); k.addEventListener('pointercancel', up); k.addEventListener('pointerleave', up);
+      (keyEl[name] = keyEl[name] || []).push(k); r.appendChild(k);
+    }
+    kbd.appendChild(r);
+  }
+  const n = document.createElement('div'); n.className = 'note';
+  n.textContent = 'Blue: the PC key for this MEGA65 key (none = same key, or only clickable here). Clicked SHIFT / CTRL / MEGA / ALT stay down for the next key.';
+  kbd.appendChild(n);
+}
+function kbdPress(name, el, ev){
+  if (name == 'CAPS') { capsOn = !capsOn; post('/cmd', {cmd: 'capslock', on: capsOn}); kbdPaint(); return; }
+  const code = 'M65:' + name;
+  if (MODS.has(name) || name == 'SHIFTLOCK') {             // latch: toggle
+    if (down.has(code)) { down.delete(code); latched.delete(code); } else { down.add(code); if (name != 'SHIFTLOCK') latched.add(code); }
+    report(); return;
+  }
+  try { el.setPointerCapture(ev.pointerId); } catch (e) {}
+  down.add(code); report();
+}
+function kbdRelease(name){
+  const code = 'M65:' + name;
+  if (MODS.has(name) || name == 'SHIFTLOCK' || name == 'CAPS' || !down.has(code)) return;
+  down.delete(code);
+  for (const m of latched) down.delete(m);                 // a latched modifier lasts for one key
+  latched.clear(); report();
+}
+function kbdPaint(){
+  const held = new Set();
+  for (const c of down) for (const n of namesFor(c)) held.add(n);
+  if (capsOn) held.add('CAPS');
+  for (const n in keyEl) for (const e of keyEl[n]) {
+    e.classList.toggle('held', held.has(n));
+    e.classList.toggle('latch', latched.has('M65:' + n) || (n == 'SHIFTLOCK' && down.has('M65:SHIFTLOCK')));
+  }
+}
+kbdBuild();
+const bkbd = document.getElementById('bkbd');
+function kbdShow(on){ kbd.style.display = on ? 'block' : 'none'; bkbd.classList.toggle('on', on); try { localStorage.setItem('m65kbd', on ? '1' : '0'); } catch (e) {} }
+bkbd.onclick = () => kbdShow(kbd.style.display != 'block');
+try { kbdShow(localStorage.getItem('m65kbd') == '1'); } catch (e) {}
 addEventListener('blur', allup);
 document.addEventListener('visibilitychange', () => { if (document.hidden) allup(); });
 document.getElementById('bfs').onclick = () => document.documentElement.requestFullscreen();
@@ -507,7 +649,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         cap = self.cap
         if path == "/":
-            self.reply(200, PAGE, "text/html; charset=utf-8")
+            km = {"codes": CODES, "restore": RESTORE_CODE, "layout": LAYOUT}
+            self.reply(200, PAGE.replace("__KEYMAP__", json.dumps(km)), "text/html; charset=utf-8")
         elif path == "/state":
             with cap.cv:
                 st = {"running": cap.proc is not None, "seq": cap.seq, "viewers": cap.viewers,
@@ -622,7 +765,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except ValueError:
             body = {}
         if u.path == "/keys":
-            down = [c for c in body.get("down", []) if isinstance(c, str)][:16]
+            down = [c for c in body.get("down", []) if isinstance(c, str)][:24]
             self.keys.update(str(body.get("sid")), int(body.get("seq", 0)), down)
             self.reply(200, "{}")
         elif u.path == "/cmd":
@@ -636,6 +779,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif c == "freezer":
                 for line in ("restore 1", "sleep 1.2", "restore 0"):
                     self.m65.send(line)
+            elif c == "capslock":
+                self.m65.send("capslock %d" % (1 if body.get("on") else 0))
             else:
                 self.reply(400, "{}")
                 return
