@@ -175,7 +175,7 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
    ```
    python3 /root/m65/m65flash.py backup /root/m65/backup/flash_orig.bin
    python3 /root/m65/m65flash.py write 0 /root/m65/bit/qmtech-k325t-cm4-radxacm3.bit
-   python3 /root/m65/m65flash.py write 1 /root/m65/bit/x16_k325t_radxacm3_t3f.bit
+   python3 /root/m65/m65flash.py write 1 /root/m65/bit/x16_k325t_radxacm3.bit
    ```
    Then `M65_SLOT1=x16` in `/root/m65/m65d.env`.  From now on the module and the flash are enough;
    power-on loads the MEGA65 from slot 0.
