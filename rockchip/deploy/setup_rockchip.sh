@@ -19,7 +19,8 @@
 # sample delay: 5 for M65IO_HZ=50000000), M65_HDD=1 (Amiga hard disk SPI + m65hdd.service).
 # The module is detected from /proc/device-tree/model:
 #  - Radxa CM3 (Debian 12): Radxa's SPI3 overlay and the BT.656 picture overlay (rockchip/cm3/, compiled
-#    with dtc on the PC) in /boot/dtbo; missing packages via apt; NetworkManager state and /tmp in RAM;
+#    with dtc on the PC) in /boot/dtbo; missing packages via apt (python3-spidev, python3-dev, gcc, kbd,
+#    mtools, dosfstools); NetworkManager state and /tmp in RAM;
 #    image services a headless module does not need are disabled; heartbeat LEDs off.
 #  - Luckfox Core3566 (Debian 10): SPI3 via /boot/config.txt.  Its boot partition (BT1120 DTB) is not
 #    written here: rockchip/boot_dtb/README.md.
@@ -407,6 +408,7 @@ install() {
     fi
     spi="{ python3 -c 'import spidev' 2>/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3-spidev python3-dev gcc libc6-dev make >/dev/null; } &&
          { command -v loadkeys >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends kbd >/dev/null; } &&
+         { command -v mcopy >/dev/null && command -v mkfs.fat >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends mtools dosfstools >/dev/null; } &&
          { [ -f /boot/dtbo/$RADXA_SPI_OVL.dtbo ] || mv /boot/dtbo/$RADXA_SPI_OVL.dtbo.disabled /boot/dtbo/$RADXA_SPI_OVL.dtbo; } &&
          $rsdi
          { [ '${M65_HDD:-0}' != 1 ] || [ -f /boot/dtbo/$RADXA_HDD_OVL.dtbo ] ||
