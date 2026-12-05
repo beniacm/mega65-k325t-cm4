@@ -43,6 +43,12 @@
  * counters' unused bits, status 20-21 on v4); a frame failing that counts as a lost bridge.  While on
  * probation (PROBATION_S after such an event) read requests are confirmed by a second frame too.
  * Every write that is not served is logged (rate limited) and counted (wr_refused + reasons).
+ * SD_WNAK (2026-12-05): a definitive refusal on core 5 (device read-only or write error, outside the
+ * X16 window, boot-signature guard) is answered with SD_WNAK 0x16 when the X16 bitstream offers it
+ * (STATUS 65, X16 interface version >= 4): the card's busy ends and the X16's next card access fails
+ * (CMDR-DOS reports an error, BASIC returns to READY; the card works again without a reset).  Logged
+ * with the LBA and the reason, counted in wr_nak.  Older bitstreams and other cores: never acked, as
+ * before.  Transient refusals (link not verified, unconfirmed, data mismatch, stale) are never NAKed.
  *
  * Card device (2026-12-04).  M65_CARD=<block device> (environment, e.g. from m65d.env) serves a
  * whole SD card sector for sector instead of the image: m65io waits up to M65_CARD_WAIT seconds
@@ -54,6 +60,22 @@
  * bridge's SD error (0x13, rd_err + io_err), writes are refused, the read-ahead pauses 1 s; the
  * daemon keeps running and serves the same device again only after a restart.  Writes are
  * buffered and made durable by fdatasync once no further sector was written for SYNC_IDLE_S.
+ *
+ * X16 core (core id 5, 2026-12-04).  m65io serves the card that belongs to the running core and
+ * re-decides at start, whenever the bridge comes back (another bitstream) and once a second:
+ *   - every other core: the card / image above, whole;
+ *   - core 5: M65_X16_PART=<1..4> = that MBR entry of the card as a WINDOW of the same device
+ *     (same fd): the X16 sees sector start..start+len-1 as its sectors 0..len-1.  The entry must
+ *     have the type M65_X16_PART_TYPE (hex, default da = "non-FS data": HYPPO, the freezer and
+ *     CMDR-DOS ignore it), lie inside the card and overlap no other entry; it is re-read on every
+ *     core change and on SIGUSR1.  Reads outside the window get the out-of-range answer (0x13),
+ *     writes outside it are refused (never acked); the write guard's boot-signature sectors are
+ *     taken from the window's own sector 0 (relative).  Entry missing / malformed (logged), or no
+ *     M65_X16_PART: M65_X16_IMAGE=<file> as a whole card; neither: no card (all reads out of range,
+ *     writes refused).  The MEGA65's card is never served whole to core 5.
+ *   Every core change (and every return of the bridge) drops the read-ahead state and sends
+ *   SD_INVAL, and buffered writes are synced before the served card changes.  The stats show the
+ *   card as img=<device>#p<n>@<start>+<length> while the window is served.
  *
  * Build:  gcc -O2 -Wall -o m65io m65io.c
  * Run:    m65io [-d /dev/spidev3.0] [-s hz] [-i card.img] [-p 4510] [-S stats]
@@ -112,6 +134,26 @@ static double now(void);
 static uint32_t spi_hz = 40000000;
 static uint32_t spi_hz_want;           /* -s: the link runs here unless it proves unreliable */
 static uint64_t img_sectors;
+/* X16 core (rk_bridge core id 5, x16-k325t, 2026-12-04): its own card.  M65_X16_IMAGE=<file> is served
+ * while core 5 runs; without it core 5 sees no card (every read "out of range", writes refused):
+ * the MEGA65's card is never handed to another machine's DOS. */
+#define X16_CORE_ID 5
+static const char *x16_image;
+static int img_fd_main = -1, img_fd_x16 = -1, img_ro_main, img_isblk_main;
+static uint64_t img_sectors_main, img_sectors_x16;
+static const char *img_name_main;
+static int served_core = -1;
+static int x16_ifver = -1;              /* STATUS 65 of the X16 core (64 = 'X'), from bridge_core_id() */
+static uint64_t img_base;               /* first sector of the served window (0: the whole card / image) */
+static int x16_part;                    /* M65_X16_PART: MBR entry 1..4 served to core 5, 0 = none */
+static unsigned x16_part_type = 0xDA;   /* M65_X16_PART_TYPE */
+static char img_namebuf[200];
+
+/* byte offset of a sector of the served card (window or whole) */
+static off_t img_off(uint64_t lba)
+{
+	return (off_t)((img_base + lba) * 512);
+}
 static struct {
 	unsigned long rd, wr, rd_err, wr_drop, mon_in, mon_out, bridge_down, polls;
 	unsigned long eth_out, eth_in, eth_badfcs, eth_big, eth_fpga_drops;
@@ -123,7 +165,7 @@ static struct {
 	 * read requests not confirmed on probation; SD_INVAL resent */
 	unsigned long st_insane, wr_refused, wr_wait, wr_unconf, wr_dmis, wr_implaus, wr_stale, rd_unconf,
 		inval_retry;
-	unsigned long io_err, wr_err;   /* device read errors (rd and read-ahead); writes refused: ro / error */
+	unsigned long io_err, wr_err, wr_nak;   /* device read errors (rd and read-ahead); writes refused: ro / error */
 } st;
 static uint8_t m65_mac[6];
 static int m65_mac_known;
@@ -541,7 +583,7 @@ static void prot_from(const uint8_t *s)
 static void prot_load(void)
 {
 	uint8_t s[512];
-	if (pread(img_fd, s, 512, 0) == 512)
+	if (img_sectors && pread(img_fd, s, 512, img_off(0)) == 512)
 		prot_from(s);
 	char list[80] = "";
 	for (int i = 0, n = 0; i < nprot; i++)
@@ -682,6 +724,18 @@ static void sd_get(uint8_t *tx, uint8_t *rx)
 		memset(rx, 0xA5, len);
 }
 
+/* a definitive refusal: SD_WNAK where the X16 bitstream offers it (else never acked, as before) */
+static void wr_refuse_final(const struct bstat *b, const char *why)
+{
+	if (served_core != X16_CORE_ID || x16_ifver < 4)
+		return;
+	uint8_t tx[1] = { 0x16 }, rx[1];
+	xfer(tx, rx, 1);
+	st.wr_nak++;
+	logmsg("m65io: write lba=%u seq=%u refused (%s): SD_WNAK sent, the X16's next card access "
+	       "fails\n", b->lba, b->seq, why);
+}
+
 static int serve_write(const struct bstat *b)
 {
 	static uint8_t tx[XFER_MAX], rx[XFER_MAX], rx2[XFER_MAX];
@@ -738,16 +792,18 @@ static int serve_write(const struct bstat *b)
 				for (int k = 0; k < 512 && z; k++)
 					z = !d[k];
 				wr_note(W_IMPLAUS, b, z ? "(all zero)" : NULL);
+				wr_refuse_final(b, "no boot signature on a protected sector");
 				return 0;                    /* not acked: the core times out */
 			}
 		errno = 0;
-		if (img_ro || pwrite(img_fd, d, 512, (off_t)b->lba * 512) != 512) {
+		if (img_ro || pwrite(img_fd, d, 512, img_off(b->lba)) != 512) {
 			/* refused like an implausible block: never acked (the core times out and
 			 * reports a write error), not retried while the bridge presents it */
 			io_note(img_ro ? "write (device read-only)" : "write", b->lba, img_ro ? EROFS : errno);
 			st.wr_err++;
 			impl_seq = b->seq;
 			impl_lba = b->lba;
+			wr_refuse_final(b, img_ro ? "device read-only" : "write error");
 			return 0;
 		}
 		st.wr++;
@@ -757,6 +813,15 @@ static int serve_write(const struct bstat *b)
 			prot_from(d);
 			logmsg("m65io: sector 0 written (seq=%u), %d boot-signature sectors\n", b->seq, nprot);
 		}
+	} else if (served_core == X16_CORE_ID) {
+		/* core 5: nothing exists outside its window / image -- refused like an I/O error (never
+		 * acked: the core times out and reports a write error), never written anywhere */
+		io_note("write outside the X16 card", b->lba, EINVAL);
+		st.wr_err++;
+		impl_seq = b->seq;
+		impl_lba = b->lba;
+		wr_refuse_final(b, "outside the X16 card");
+		return 0;
 	} else {
 		st.wr_drop++;
 	}
@@ -798,7 +863,7 @@ static int serve_sd(const struct bstat *b)
 		}
 		tx[0] = 0x10;
 		errno = 0;
-		ssize_t n = pread(img_fd, tx + 1, 512, (off_t)b->lba * 512);
+		ssize_t n = pread(img_fd, tx + 1, 512, img_off(b->lba));
 		if (n != 512) {                              /* I/O error: an SD error, not zeros */
 			io_note("read", b->lba, errno);
 			tx[0] = 0x13;
@@ -956,7 +1021,7 @@ static int prefetch_step(const struct bstat *b)
 	tx[2] = n;
 	tx[3] = p->next >> 24; tx[4] = p->next >> 16; tx[5] = p->next >> 8; tx[6] = p->next;
 	errno = 0;
-	ssize_t got = pread(img_fd, tx + 7, n * 512, (off_t)p->next * 512);
+	ssize_t got = pread(img_fd, tx + 7, n * 512, img_off(p->next));
 	if (got != (ssize_t)(n * 512)) {                     /* nothing cached; pause the read-ahead */
 		io_note("read-ahead", p->next, errno);
 		st.io_err++;
@@ -1005,7 +1070,7 @@ static void write_stats(const char *path, const struct bstat *b)
 		"m65_mac=%02x:%02x:%02x:%02x:%02x:%02x pf=%lu pf_tx=%lu pf_hits=%lu pf_valid=%04x "
 		"st_insane=%lu wr_refused=%lu wr_wait=%lu wr_unconf=%lu wr_dmis=%lu wr_implaus=%lu "
 		"wr_stale=%lu rd_unconf=%lu inval_retry=%lu link_run=%lu link_verified=%d "
-		"img=%s img_sectors=%llu img_ro=%d io_err=%lu wr_err=%lu\n",
+		"img=%s img_sectors=%llu img_ro=%d io_err=%lu wr_err=%lu wr_nak=%lu x16_ifver=%d\n",
 		st.rd, st.wr, st.rd_err, st.wr_drop, st.mon_in, st.mon_out,
 		st.bridge_down, st.polls, spi_hz, b->ver, b->flags, b->seq, b->lba,
 		st.eth_out, st.eth_in, st.eth_badfcs, st.eth_big, st.eth_fpga_drops,
@@ -1013,7 +1078,7 @@ static void write_stats(const char *path, const struct bstat *b)
 		st.pf, st.pf_tx, st.pf_hits, st.pf_valid,
 		st.st_insane, st.wr_refused, st.wr_wait, st.wr_unconf, st.wr_dmis, st.wr_implaus,
 		st.wr_stale, st.rd_unconf, st.inval_retry, good_run, link_verified(),
-		img_name, (unsigned long long)img_sectors, ro, st.io_err, st.wr_err);
+		img_name, (unsigned long long)img_sectors, ro, st.io_err, st.wr_err, st.wr_nak, x16_ifver);
 	fclose(f);
 	rename(tmp, path);
 }
@@ -1040,6 +1105,139 @@ static void inval_step(void)
 		return;
 	}
 	st.inval_retry++;
+}
+
+/* core id from a long STATUS frame (byte 52): two sane frames that agree, else -1 (a garbled
+ * frame must never switch the served card) */
+static int bridge_core_id(void)
+{
+	int id = -1, ver = -1;
+	for (int i = 0; i < 2; i++) {
+		uint8_t tx[72] = { 0x01 }, rx[72];   /* 52: core id; core 5: 64 'X', 65 version (72: a multiple of 8) */
+		if (xfer(tx, rx, sizeof tx) || !frame_sane(rx))
+			return -1;
+		int v = rx[2 + 52] == X16_CORE_ID && rx[2 + 64] == 'X' ? rx[2 + 65] : -1;
+		if (i && (rx[2 + 52] != id || v != ver))
+			return -1;
+		id = rx[2 + 52];
+		ver = v;
+	}
+	if (ver != x16_ifver)
+		logmsg("m65io: X16 interface version %d%s\n", ver, ver >= 4 ? " (refused writes: SD_WNAK)" : "");
+	x16_ifver = ver;
+	return id;
+}
+
+/* the X16 window: MBR entry x16_part of the main card, checked; 0 + reason when unusable */
+static int x16_window(uint64_t *start, uint64_t *len, char *why, size_t whylen)
+{
+	uint8_t m[512];
+	if (pread(img_fd_main, m, 512, 0) != 512) {
+		snprintf(why, whylen, "sector 0 unreadable (%s)", strerror(errno));
+		return 0;
+	}
+	if (m[510] != 0x55 || m[511] != 0xAA) {
+		snprintf(why, whylen, "no partition table (no 55 AA)");
+		return 0;
+	}
+	uint64_t s[4], l[4];
+	for (int i = 0; i < 4; i++) {
+		const uint8_t *e = m + 446 + 16 * i;
+		s[i] = e[8] | e[9] << 8 | e[10] << 16 | (uint32_t)e[11] << 24;
+		l[i] = e[12] | e[13] << 8 | e[14] << 16 | (uint32_t)e[15] << 24;
+	}
+	const uint8_t *e = m + 446 + 16 * (x16_part - 1);
+	if (e[0] & 0x7F) {
+		snprintf(why, whylen, "entry %d: boot flag %02x", x16_part, e[0]);
+		return 0;
+	}
+	if (e[4] != x16_part_type) {
+		snprintf(why, whylen, "entry %d: type %02x, not %02x", x16_part, e[4], x16_part_type);
+		return 0;
+	}
+	uint64_t ws = s[x16_part - 1], wl = l[x16_part - 1];
+	if (ws == 0 || wl < 2048 || ws + wl > img_sectors_main) {
+		snprintf(why, whylen, "entry %d: sectors %llu +%llu outside the card (%llu sectors) or < 1 MB",
+			 x16_part, (unsigned long long)ws, (unsigned long long)wl,
+			 (unsigned long long)img_sectors_main);
+		return 0;
+	}
+	for (int i = 0; i < 4; i++) {
+		const uint8_t *o = m + 446 + 16 * i;
+		if (i == x16_part - 1 || !o[4] || !l[i])
+			continue;
+		if (s[i] < ws + wl && ws < s[i] + l[i]) {
+			snprintf(why, whylen, "entry %d overlaps entry %d (type %02x)", x16_part, i + 1, o[4]);
+			return 0;
+		}
+	}
+	*start = ws;
+	*len = wl;
+	return 1;
+}
+
+/* serve the card that belongs to the running core: core 5 its window / image (or nothing), every
+ * other core the configured card / image.  Called at start, whenever the bridge comes back
+ * (force: the bitstream may be another one, even with the same core id), on SIGUSR1 (force) and
+ * once a second (only a changed core id acts). */
+static void serve_for_core(int core, int force)
+{
+	if (core < 0)                            /* no answer: keep what is served (never guess) */
+		return;
+	if (core == served_core && !force)
+		return;
+	if (img_dirty) {                         /* the old card's buffered writes first */
+		if (fdatasync(img_fd))
+			io_note("fdatasync", 0, errno);
+		img_dirty = 0;
+	}
+	int x16 = core == X16_CORE_ID;
+	img_base = 0;
+	if (x16) {
+		uint64_t ws = 0, wl = 0;
+		char why[160];
+		int win = x16_part && x16_window(&ws, &wl, why, sizeof why);
+		if (x16_part && !win)
+			logmsg("m65io: X16 partition %d of %s unusable: %s\n", x16_part, img_name_main, why);
+		if (win) {
+			img_fd = img_fd_main;
+			img_base = ws;
+			img_sectors = wl;
+			img_ro = img_ro_main;
+			img_isblk = img_isblk_main;
+			snprintf(img_namebuf, sizeof img_namebuf, "%s#p%d@%llu+%llu", img_name_main, x16_part,
+				 (unsigned long long)ws, (unsigned long long)wl);
+			img_name = img_namebuf;
+		} else {
+			if (x16_image && img_fd_x16 < 0) {
+				img_fd_x16 = open(x16_image, O_RDWR);
+				if (img_fd_x16 < 0)
+					logmsg("m65io: X16 image %s: %s (no card for core 5)\n", x16_image, strerror(errno));
+				else {
+					struct stat xs;
+					fstat(img_fd_x16, &xs);
+					img_sectors_x16 = xs.st_size / 512;
+				}
+			}
+			img_fd = img_fd_x16 >= 0 ? img_fd_x16 : img_fd_main;   /* (no card: img_sectors 0) */
+			img_sectors = img_fd_x16 >= 0 ? img_sectors_x16 : 0;
+			img_ro = 0;
+			img_isblk = 0;
+			img_name = img_fd_x16 >= 0 ? x16_image : "none(core5)";
+		}
+	} else {
+		img_fd = img_fd_main;
+		img_sectors = img_sectors_main;
+		img_ro = img_ro_main;
+		img_isblk = img_isblk_main;
+		img_name = img_name_main;
+	}
+	served_core = core;
+	memset(pfs, 0, sizeof pfs);              /* nothing cached from the other card / bitstream */
+	pf_seen = 0xFFFFFFFFu;
+	inval_pending = pf_on;
+	prot_load();
+	logmsg("m65io: core %d: serving %s (%llu sectors)\n", core, img_name, (unsigned long long)img_sectors);
 }
 
 int main(int argc, char **argv)
@@ -1118,6 +1316,25 @@ int main(int argc, char **argv)
 		img_isblk = 1;
 	}
 
+	img_fd_main = img_fd; img_sectors_main = img_sectors; img_ro_main = img_ro;
+	img_isblk_main = img_isblk; img_name_main = img_name;
+	x16_image = getenv("M65_X16_IMAGE");
+	if (x16_image && !*x16_image)
+		x16_image = NULL;
+	const char *xp = getenv("M65_X16_PART"), *xt = getenv("M65_X16_PART_TYPE");
+	if (xp && *xp) {
+		x16_part = atoi(xp);
+		if (x16_part < 1 || x16_part > 4) {
+			logmsg("m65io: M65_X16_PART=%s ignored (1..4)\n", xp);
+			x16_part = 0;
+		}
+	}
+	if (xt && *xt)
+		x16_part_type = strtoul(xt, NULL, 16) & 0xFF;
+	if (x16_part)
+		logmsg("m65io: X16 core: partition %d (type %02x) of %s, else %s\n", x16_part, x16_part_type,
+		       img_name_main, x16_image ? x16_image : "no card");
+
 	struct bstat b;
 	link_event();                            /* no write before the link is verified */
 	link_select(spi_hz_want);
@@ -1131,6 +1348,8 @@ int main(int argc, char **argv)
 		logmsg("m65io: read cache on (%d streams, 16 slots)\n", PF_STREAMS);
 	}
 	prot_load();
+	if (b.ok)
+		serve_for_core(bridge_core_id(), 1);
 
 	crc_init();
 	int ifindex = 0, pkt = -1;
@@ -1152,7 +1371,10 @@ int main(int argc, char **argv)
 			inval_req = 0;
 			if (pf_on)
 				inval_pending = 1;           /* SD_INVAL as soon as the link is up */
-			prot_load();                         /* the partition table may have changed */
+			if (served_core >= 0)                /* the partition table may have changed: */
+				serve_for_core(served_core, 1);  /* window, guard sectors, read-ahead      */
+			else
+				prot_load();
 			logmsg("m65io: read cache dropped (SIGUSR1: card image changed)\n");
 		}
 		int busy = 0;
@@ -1202,6 +1424,13 @@ int main(int argc, char **argv)
 		}
 		if (!was_ok && down_since > 0)
 			logmsg("m65io: bridge back after %.1f s\n", now() - down_since);
+		{
+			static double next_core_check;      /* and once a second (an outage too short to see) */
+			if (!was_ok || now() >= next_core_check) {
+				serve_for_core(bridge_core_id(), !was_ok);   /* another bitstream may run now */
+				next_core_check = now() + 1.0;
+			}
+		}
 		was_ok = 1;
 		if (spi_hz < spi_hz_want && now() >= next_up) {
 			link_upgrade();

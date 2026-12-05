@@ -40,6 +40,7 @@ Devices are classified by capability, one node can be several (keyboard + touchp
 events are dispatched by type.  Hot-plug: inotify on /dev/input (+ a 2 s rescan as fallback).
 After an evdev buffer overrun (SYN_DROPPED) and at plug-in the state is re-read from the kernel.
 """
+import m65x16                       # x16-k325t: the X16 core (core id 5)
 import ctypes
 import errno
 import fcntl
@@ -296,10 +297,25 @@ def _bitmap(hexwords):
     return bits
 
 
+# X16 core (core id 5): USB pads -> SNES pads (12 buttons; m65x16.SNES_* bit numbers).  Positional,
+# as an SNES pad: bottom face button = B, right = A, top = X, left = Y.  Linux gamepads report the
+# face buttons by position (BTN_SOUTH 0x130, EAST 0x131, NORTH 0x133, WEST 0x134); shoulders TL/TR
+# (0x136/0x137) and TL2/TR2 (0x138/0x139) = L / R.  Generic "joystick" pads (buttons 0x120..): the
+# twin-stick layout (Pad.remap set: 1 = top, 2 = right, 3 = bottom, 4 = left, 5..8 shoulders), else a
+# plain joystick: trigger 0x120 = B, 0x121 = A, 0x122 = Y, 0x123 = X, 0x124 = L, 0x125 = R.
+SNES_GAMEPAD = {0x130: 0, 0x134: 1, 0x131: 8, 0x133: 9, 0x136: 10, 0x138: 10, 0x137: 11, 0x139: 11,
+                0x132: 8, 0x135: 9}
+SNES_TWIN = {0x120: 9, 0x121: 8, 0x122: 0, 0x123: 1, 0x124: 10, 0x126: 10, 0x125: 11, 0x127: 11}
+SNES_STICK = {0x120: 0, 0x121: 8, 0x122: 1, 0x123: 9, 0x124: 10, 0x125: 11}
+_pad_seq = [0]
+
+
 class Pad:
     def __init__(self, fd, port, keys=(), absb=()):
         self.fd = fd
         self.port = port                  # 1 or 2, kept while connected
+        _pad_seq[0] += 1
+        self.seq = _pad_seq[0]            # arrival order (X16: pad 1 = the first USB pad)
         self.remap = {}                   # button code -> PAD_KEYS code
         if set(range(0x120, 0x12c)) <= set(keys) and not {BTN_SELECT, BTN_START} & set(keys) \
                 and {ABS_Z, ABS_RZ} <= set(absb):
@@ -346,6 +362,25 @@ class Pad:
             v = abs_value(self.fd, ax)
             if v is not None:
                 self.axis(ax, v)
+
+    def snes(self):
+        """X16 core: the 12 SNES buttons (bit 0 B, 1 Y, 2 Select, 3 Start, 4 Up, 5 Down, 6 Left,
+        7 Right, 8 A, 9 X, 10 L, 11 R; 1 = pressed)"""
+        table = SNES_TWIN if self.remap else SNES_STICK
+        w = 0
+        for c in self.fire:
+            b = SNES_GAMEPAD.get(c, table.get(c))
+            if b is not None:
+                w |= 1 << b
+        if BTN_SELECT in self.keys:
+            w |= 1 << 2
+        if BTN_START in self.keys:
+            w |= 1 << 3
+        j = self.joy()
+        for i, b in enumerate((4, 5, 6, 7)):      # joy bits up down left right
+            if j >> i & 1:
+                w |= 1 << b
+        return w
 
     def joy(self):
         up = self.hat[1] < 0 or self.stick[1] < 0 or self.dpad & 1
@@ -614,6 +649,11 @@ class InputHub:
                                 "kbd" if code < 0x100 else "mouse")
             if is_mouse and self.linux_focus and (typ == EV_REL or 0x110 <= code < 0x118):
                 pass                                         # the mouse belongs to Linux now
+            elif typ == EV_REL and is_mouse and getattr(self, "x16", False):
+                if code == REL_X:                            # X16: PS/2 packets, counts as sent
+                    self.x16_dx += val
+                elif code == REL_Y:
+                    self.x16_dy -= val                       # PS/2: up = positive
             elif typ == EV_REL and is_mouse:
                 if code == REL_X:
                     self.ax.add(val / MOUSE_SCALE)
@@ -652,6 +692,13 @@ class InputHub:
                 and not self._sys_combo(code, val):
             self.actions.append("kbdmap off")
             self.swallow.add(code)
+        elif getattr(self, "x16", False) and not self._sys_combo(code, val):
+            # X16 core: every key (Caps Lock and Page Up included) as an IBM key number, as the
+            # X16's SMC sends them; autorepeat (2) repeats the press like a PS/2 keyboard
+            k = m65x16.ibm_key(code, val != 0)
+            if k is not None:
+                self.x16_q.append(k)
+            (dev.keys.add if val else dev.keys.discard)(code)
         elif code == KEY_CAPSLOCK:
             if val == 1 and (not self.amiga or self.amiga_kbd == "mega65"):
                 self.caps = not self.caps       # latching key, like the real one
@@ -804,12 +851,43 @@ class InputHub:
         self.log("m65input: Amiga keyboard mode %s (%s map)" % (
             mode, "positional" if mode == "amiga" else "MEGA65 legends"))
 
+    def take_x16_keys(self):
+        """X16 core: IBM key numbers queued since the last call (bit 7 = release)"""
+        q, self.x16_q = getattr(self, "x16_q", []), []
+        return q
+
+    def x16_pads(self):
+        """X16 core: (present mask, [4 x 12-bit SNES words]); pad 1 = the first USB pad connected"""
+        pads = sorted(self.pads, key=lambda p: p.seq)[:4]
+        words = [p.snes() for p in pads] + [0] * (4 - len(pads))
+        return (1 << len(pads)) - 1, words
+
+    def take_x16_mouse(self):
+        """X16 core: PS/2 mouse packets for the motion and button changes since the last call"""
+        if not getattr(self, "x16", False):
+            return b""
+        btn = set().union(*(m.buttons for m in self.mice)) if self.mice else set()
+        b = (1 if BTN_LEFT in btn else 0) | (2 if BTN_RIGHT in btn else 0) | (4 if BTN_MIDDLE in btn else 0)
+        b |= self.script_buttons & 7                 # m65d 'mouse' command (web viewer)
+        out = b""
+        while self.x16_dx or self.x16_dy or b != self.x16_btn:
+            dx = max(-255, min(255, self.x16_dx))
+            dy = max(-255, min(255, self.x16_dy))
+            out += m65x16.mouse_packet(dx, dy, b)
+            self.x16_dx -= dx
+            self.x16_dy -= dy
+            self.x16_btn = b
+        return out
+
     def set_core(self, core_id):
         """the running core (rk_bridge core id): 2 C64, 3 Amiga and 4 VIXEN-32 (M2M) read the
         cursor up/left keys as dedicated keys only; 3 = Amiga: AMIGA_KEYMAP + quadrature mouse;
         4 = VIXEN-32: the MEGA65 key map + the Amiga mouse (counters, port 1; VIXEN-32 decodes
         an Amiga mouse on its port 1)"""
         self.matrix_cursor = core_id not in (2, 3, 4)
+        self.x16 = core_id == m65x16.X16_CORE_ID        # X16: key numbers through the SMC model
+        self.x16_q = []
+        self.x16_dx = self.x16_dy = self.x16_btn = 0
         amiga = core_id == 3
         qmouse = core_id in (3, 4)
         if amiga != self.amiga:
@@ -842,7 +920,12 @@ class InputHub:
         return j[1], j[2]
 
     def move_mouse(self, dx, dy):
-        """scripted movement in 1351 counts (dy > 0 = up); rate-limited, never dropped"""
+        """scripted movement in 1351 counts (dy > 0 = up); rate-limited, never dropped.
+        X16 core: PS/2 counts into the next packets (PS/2 counts up as positive, too)"""
+        if getattr(self, "x16", False):
+            self.x16_dx += int(dx)
+            self.x16_dy += int(dy)
+            return
         self.ax.add(dx, cap=False)
         self.ay.add(dy, cap=False)
 

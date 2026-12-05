@@ -13,11 +13,21 @@ key code 1..255 is pressed and released on a fresh m65input.InputHub (the daemon
 _kbd_key -> matrix() / ctrl_bits()); the hotkeys are SYSTEM_KEYS, each checked to fire with
 Ctrl+Alt.  So the picture shows what the daemon's code does with each key, for the chosen core.
 
+The X16 core (--core x16 = 5) has a PC keyboard: m65input sends every key as an IBM key number
+(m65x16.EVDEV_IBM, again derived through InputHub) to the X16's SMC and the X16 KERNAL decodes it
+with its keymap.  That picture is PC-shaped with the X16's legends: the keymap tables (default layout
+ABC/X16) and the PETSCII glyphs are read at run time from the X16 ROM file (--x16-rom, default
+$M65_X16_ROM or M65DIR/x16/rom.bin; nothing of it is kept); without it the US caps and the
+layout-independent keys are drawn, without graphics.  The X16 core shows the Linux picture cropped to
+its 640x480 frame (x 40..679, y 48..527 of 720x576): this picture keeps everything inside that window.
+
 usage:
-  m65kbdmap.py [--m65dir /root/m65] [--core mega65|c64|amiga|vixen32|1..4] [--amiga-kbd amiga|mega65]
-               (--out FILE.png|FILE.ppm [--sim] | --fb /dev/fb0 [--wait stdin|SECONDS] | --dump)
+  m65kbdmap.py [--m65dir /root/m65] [--core mega65|c64|amiga|vixen32|x16|1..5] [--amiga-kbd amiga|mega65]
+               [--x16-rom FILE|none] [--x16-layout ABC/X16]
+               (--out FILE.png|FILE.ppm [--sim] [--crop] | --fb /dev/fb0 [--wait stdin|SECONDS] | --dump)
   --out      write the picture to a file (PNG, or PPM); --sim first passes it through a model of the
-             HDMI path (RGB -> BT.601 YCbCr 4:2:2 -> the FPGA's bt656_video conversion -> RGB332)
+             HDMI path (RGB -> BT.601 YCbCr 4:2:2 -> the FPGA's bt656_video conversion -> RGB332);
+             --crop writes only the part the core shows (X16: its 640x480 window)
   --fb       draw into the framebuffer: saves its contents, puts the foreground console into graphics
              mode (fbcon stops drawing), draws, prints "shown", waits (stdin closed or "close" line,
              or SECONDS, or SIGTERM/SIGINT/SIGHUP), then restores the contents and the console mode
@@ -36,7 +46,7 @@ import zlib
 
 W, H = 720, 576
 MX, MY = 22, 20                  # safe margin (overscan) left/right and top/bottom
-CORES = {"mega65": 1, "c64": 2, "amiga": 3, "vixen32": 4}
+CORES = {"mega65": 1, "c64": 2, "amiga": 3, "vixen32": 4, "x16": 5}
 
 # ---- colours: RGB332 bytes (what linux_fb stores), all exact, few and well separated in luma
 BG = 0x01        # (0, 0, 85)      dark blue
@@ -158,7 +168,7 @@ ACTION_TEXT = {"reset": "reset the core", "core mega65": "MEGA65 core", "core sl
                "kbdmap": "this keyboard map on / off"}
 # Core behaviour the daemon does not decide (static, keep short)
 CORE_NOTES = {1: ["RESTORE held about 1 s: the freezer"]}
-CORE_TITLE = {1: "MEGA65 core", 2: "C64 core", 3: "Amiga core", 4: "VIXEN-32 core"}
+CORE_TITLE = {1: "MEGA65 core", 2: "C64 core", 3: "Amiga core", 4: "VIXEN-32 core", 5: "X16 core"}
 
 # ---- the PETSCII graphics on the key fronts (left: with MEGA, right: with SHIFT, as on the real caps)
 # PETSCII code of each matrix key: (plain, with SHIFT, with MEGA, with CTRL), the MEGA65 core's own
@@ -282,7 +292,11 @@ def derive(mi, keypos, matrix, core_id, amiga_kbd="amiga", md=None):
     hub.devs = {-1: dev}
     at = {(c, r): name for c, col in enumerate(matrix) for r, name in enumerate(col)}
 
+    x16 = bool(getattr(hub, "x16", False))   # X16 core: IBM key numbers (take_x16_keys), no matrix
+
     def clear():
+        if x16:
+            hub.take_x16_keys()
         dev.keys.clear()
         hub.caps = hub.restore = False
         for a in ("held", "lead", "latched"):
@@ -311,6 +325,14 @@ def derive(mi, keypos, matrix, core_id, amiga_kbd="amiga", md=None):
     shift = min(c for c in (42, 54) if c in getattr(mi, "KEYMAP", {42: 0}))
     for code in range(1, 256):
         clear()
+        if x16:
+            key(code, 1)
+            down = hub.take_x16_keys()
+            key(code, 0)
+            up = hub.take_x16_keys()
+            if down or up:
+                out[code] = {"keys": [], "lines": [], "latching": [], "ibm": down, "ibm_up": up}
+            continue
         key(code, 1)
         keys, lines = state()
         key(code, 0)
@@ -340,12 +362,15 @@ def derive(mi, keypos, matrix, core_id, amiga_kbd="amiga", md=None):
         key(code, 1)
         fired = bool(hub.actions) or hub.joy_swap != swap0
         at_fire, _ = state()              # what the core sees while the hotkey is down
+        sees_x16 = hub.take_x16_keys() if x16 else None   # X16: the key numbers sent up to then
         key(code, 0)
         key(a0, 0)
         key(c0, 0)
         hub.joy_swap = swap0
         hot.append({"code": code, "action": mi.SYSTEM_KEYS[code], "fired": fired, "core_sees": at_fire,
                     "linux_view": code in getattr(mi, "LINUX_FOCUS_KEYS", ())})
+        if x16:
+            hot[-1]["x16_sees"] = sees_x16
     # the reset hotkey with both Shifts held: which of HYPPO's utility-menu keys (ALT, both SHIFTs)
     # are in the matrix when the reset fires
     reset_keys = None
@@ -362,7 +387,7 @@ def derive(mi, keypos, matrix, core_id, amiga_kbd="amiga", md=None):
                           "shifts": "LSHIFT" in ks and "RSHIFT" in ks}
     clear()
     us = {v: ch for ch, v in getattr(mi, "US_CHARS", {}).items()}
-    return {"core": core_id, "amiga_kbd": hub.amiga_kbd if hub.amiga else None, "keys": out,
+    return {"core": core_id, "amiga_kbd": hub.amiga_kbd if hub.amiga else None, "keys": out, "x16": x16,
             "shift_char": {c: us[(c, True)] for c in out if (c, True) in us},
             "hotkeys": hot, "any_key_closes": bool(getattr(mi, "KBDMAP_ANY_KEY", False)),
             "reset_keys": reset_keys,
@@ -513,15 +538,17 @@ def draw_glyph(cv, x, y, rows, scale, c):
                 cv.rect(x + gx * scale, y + gy * scale, scale, scale, c)
 
 
-def draw_front(cv, info, name, kx, ky, kw, kh, zt, zb, m65, chargen):
+def draw_front(cv, info, name, kx, ky, kw, kh, zt, zb, m65, chargen, pet=None):
     """the MEGA65 key m65's front legends inside the zone zt..zb of a key: digit keys 1-8 the colours
     with CTRL (left) / MEGA (right), 9 / 0 RVS ON / OFF; other keys the PETSCII graphics with MEGA
-    (left) / SHIFT (right), 16x16 when there is room (1 px apart at the least), else 8x8"""
+    (left) / SHIFT (right), 16x16 when there is room (1 px apart at the least), else 8x8.
+    pet: (plain, SHIFT, MEGA, CTRL) PETSCII codes instead of KEY_PETSCII[m65] (the X16: ALT for MEGA)"""
     glyphs, colours, rvs = [], [], []
-    pet = KEY_PETSCII.get(m65) if m65 else None
+    if pet is None:
+        pet = KEY_PETSCII.get(m65) if m65 else None
     if not pet:
         return glyphs, colours, rvs
-    if m65 in "0123456789" and len(pet) > 3:
+    if m65 and m65 in "0123456789" and len(pet) > 3:
         sy = zt + (zb - zt - SW) // 2
         for side, code in (("ctrl", pet[3]), ("mega", pet[2])):
             if code in COLCODE:
@@ -764,10 +791,39 @@ def draw_pc_view(cv, info, d, top, chargen):
     return y + 15 + 4
 
 
+def draw_hotkeys(cv, info, d, slot1, x0, y, width):
+    """the Ctrl+Alt hotkeys (SYSTEM_KEYS) in two columns from (x0, y); returns the y below them"""
+    cv.text(x0, y, "Hold Ctrl+Alt and press:", WHITE, "b7")
+    y += fh("b7") + 3
+    hk = []
+    for h in d["hotkeys"]:
+        label = pc_key(h["code"])[0]
+        text = ACTION_TEXT_CORE.get(d["core"], {}).get(h["action"]) or ACTION_TEXT.get(h["action"], h["action"])
+        text = text.format(slot1={"c64": "C64", "amiga": "Amiga", "x16": "X16"}.get(slot1, slot1))
+        if h["linux_view"]:
+            text += " (also in Linux)"
+        if not h["fired"]:
+            text += " (DOES NOT FIRE)"
+        hk.append((label, text))
+        info["hotkeys"].append([h["code"], label, text])
+    colw = width // 2
+    for i, (label, text) in enumerate(hk):
+        cx, cy = x0 + (i % 2) * colw, y + (i // 2) * 16
+        bw = max(30, tw(label, "s6") + 6)
+        cv.rect(cx, cy, bw, 13, YELLOW)
+        cv.text(cx + 3, cy + 2, label, INK, "s6")
+        cv.text(cx + bw + 6, cy, text, WHITE, "b6")
+        if cx + bw + 6 + tw(text, "b6") > x0 + (i % 2 + 1) * colw - (6 if i % 2 == 0 else 0):
+            info["overflow"].append("hotkey " + label)
+    return y + ((len(hk) + 1) // 2) * 16 + 4
+
+
 def render(d, slot1="c64", chargen=None, view="pc", order=None):
     """the picture (Canvas) and a description of what was drawn where (for --dump / tests).
     chargen: the MEGA65's upper-case / graphics set (2 KB) for the PETSCII graphics, or None.
     view: pc | mega65; order: the views in the order Ctrl+Alt+K steps through them (for the note)"""
+    if d["core"] == X16_CORE:
+        return render_x16(d, slot1, chargen, view, order)
     cv = Canvas()
     info = {"core": d["core"], "view": view, "keys": {}, "missing": [], "overflow": [], "notes": [], "hotkeys": []}
     if d["core"] != 1:
@@ -782,27 +838,7 @@ def render(d, slot1="c64", chargen=None, view="pc", order=None):
         keys = place(d)[0]
 
     # ---- below the keyboard: hotkeys (Ctrl+Alt+key) and notes
-    cv.text(MX, y, "Hold Ctrl+Alt and press:", WHITE, "b7")
-    y += fh("b7") + 3
-    hk = []
-    for h in d["hotkeys"]:
-        label = pc_key(h["code"])[0]
-        text = ACTION_TEXT.get(h["action"], h["action"]).format(slot1={"c64": "C64", "amiga": "Amiga"}
-                                                                .get(slot1, slot1))
-        if h["linux_view"]:
-            text += " (also in Linux)"
-        if not h["fired"]:
-            text += " (DOES NOT FIRE)"
-        hk.append((label, text))
-        info["hotkeys"].append([h["code"], label, text])
-    colw = (W - 2 * MX) // 2
-    for i, (label, text) in enumerate(hk):
-        cx, cy = MX + (i % 2) * colw, y + (i // 2) * 16
-        bw = max(30, tw(label, "s6") + 6)
-        cv.rect(cx, cy, bw, 13, YELLOW)
-        cv.text(cx + 3, cy + 2, label, INK, "s6")
-        cv.text(cx + bw + 6, cy, text, WHITE, "b6")
-    y += ((len(hk) + 1) // 2) * 16 + 4
+    y = draw_hotkeys(cv, info, d, slot1, MX, y, W - 2 * MX)
     notes = []
     caps = [c for c, e in d["keys"].items() if "CAPS" in e["lines"]]
     if caps and all("CAPS" in d["keys"][c]["latching"] for c in caps):
@@ -842,6 +878,380 @@ def render(d, slot1="c64", chargen=None, view="pc", order=None):
         y += fh("b6") + 1
     info["bottom"] = y
     if y > H - MY:
+        info["overflow"].append("bottom")
+    return cv, info
+
+
+# ------------------------------------------------------------------------------------------------
+# the X16 core (core id 5): a PC keyboard.  m65input sends each key as an IBM System/2 key number
+# (m65x16.EVDEV_IBM, derived through InputHub like the other cores); the X16 KERNAL decodes it with
+# the keymap tables of its ROM (read at run time, below) and with a few keys handled in its code.
+X16_CORE = 5
+X16_WIN = (40, 48, 640, 480)     # what the X16 core shows of the 720x576 Linux picture: its 640x480 frame
+X16_MX, X16_MY = 6, 6            # margin inside that window
+X16_UNIT, X16_GAP = 36, 1        # main-block key unit and the gap between keys (1-unit key: 35 px)
+X16_LAYOUT = "ABC/X16"           # the KERNAL's first keymap = its default (keymap/keymap.s)
+# where things are in the 256 KB ROM (x16-rom inc/banks.inc, cfg/keymap-x16.cfgtpl, cfg/charset-x16.cfgtpl):
+# bank 1 = keymaps: at $C000 16-byte entries (14-byte name, 0 = end; address of an LZSA2 block); bank 6 =
+# character sets, the first ($C000) the PETSCII upper-case / graphics set (128 x 8 bytes)
+X16_ROM_SIZE, X16_BANK = 0x40000, 0x4000
+X16_BANK_KEYBD, X16_BANK_CHARSET = 1, 6
+X16_KEYMAP_LEN = 11 * 128 + 16 + 224 + 14       # 11 tables, CAPS bits, dead keys, name (ps2kbd.s KEYMAP)
+X16_LETTERS = (set(range(0x11, 0x1B)) | set(range(0x1F, 0x28)) | set(range(0x2E, 0x35)))   # IBM Q..P A..L Z..M
+# modifier keys and their shflag bits (kernal/drivers/x16/ps2kbd.s modifier_key_codes / _shift_states);
+# a table is chosen by the shflag value (PETSCII mode): 0 plain, 1 SHIFT, 2 ALT (the C64's C= key),
+# 4 CTRL, 6 CTRL+ALT (= AltGr)
+X16_MODIFIERS = {0x2C: 1, 0x3C: 2, 0x3A: 4, 0x3B: 8, 0x39: 1, 0x3E: 6, 0x40: 4, 0x3F: 8, 0x7D: 32}
+X16_MOD_TEXT = {1: ("SHIFT", ""), 2: ("ALT", "C="), 4: ("CTRL", ""), 8: ("WIN", ""), 6: ("ALT GR", ""),
+                32: ("40/80", "")}
+X16_CAPS, X16_NUMLOCK, X16_PAUSE = 0x1E, 0x5A, 0x7E   # handled in ps2kbd.s's code, not by the tables
+X16_KEYPAD = [0x5B, 0x5C, 0x5D, 0x5F, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6C]
+# the keys every layout gets regardless of the .klc file (keymap/klc_to_asm.py "stamp in ..."): only used
+# when the ROM cannot be read.  IBM key -> (plain, SHIFT) PETSCII; then CTRL / ALT on the digits
+X16_STAMPS = {0x0F: (0x14, 0x94), 0x10: (0x09, 0x18), 0x2B: (0x0D, 0x8D), 0x3D: (0x20, 0xA0), 0x50: (0x13, 0x93),
+              0x51: (0x04, 0x84), 0x53: (0x91, 0x91), 0x54: (0x11, 0x11), 0x4F: (0x9D, 0x9D), 0x59: (0x1D, 0x1D),
+              0x55: (0x82, 0x82), 0x56: (0x02, 0x02), 0x4B: (0x94, 0x94), 0x4C: (0x19, 0x19), 0x7E: (0x03, 0x03),
+              0x6E: (0x1B, 0x1B), 0x41: (0x06, 0x06), 0x70: (0x85, 0x85), 0x71: (0x89, 0x89), 0x72: (0x86, 0x86),
+              0x73: (0x8A, 0x8A), 0x74: (0x87, 0x87), 0x75: (0x8B, 0x8B), 0x76: (0x88, 0x88), 0x77: (0x8C, 0x8C),
+              0x78: (0x10, 0x10), 0x79: (0x15, 0x15), 0x7A: (0x16, 0x16), 0x7B: (0x17, 0x17)}
+X16_STAMP_CTRL = dict(zip(range(2, 12), (0x90, 0x05, 0x1C, 0x9F, 0x9C, 0x1E, 0x1F, 0x9E, 0x12, 0x92)))
+X16_STAMP_ALT = dict(zip(range(2, 10), (0x81, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0x9B)))
+# PETSCII codes as key legends (the X16 Programmer's Reference Guide's names, shortened)
+X16_CODE_TEXT = {0x03: "STOP", 0x83: "RUN", 0x0D: "RETURN", 0x14: "DEL", 0x94: "INST", 0x13: "HOME", 0x93: "CLR",
+                 0x09: "TAB", 0x1B: "ESC", 0x04: "END", 0x91: "↑", 0x11: "↓", 0x9D: "←", 0x1D: "→",
+                 0x82: "PG UP", 0x02: "PG DN", 0x19: "FWD DEL", 0x06: "MENU", 0x85: "F1", 0x89: "F2",
+                 0x86: "F3", 0x8A: "F4", 0x87: "F5", 0x8B: "F6", 0x88: "F7", 0x8C: "F8", 0x10: "F9", 0x15: "F10",
+                 0x16: "F11", 0x17: "F12"}
+X16_CHAR = {0x5C: "£", 0x5E: "↑", 0x5F: "←"}
+X16_SHIFT_SHOWN = {0x94, 0x93, 0x83}            # shifted control codes worth a legend (INST, CLR, RUN)
+# the screen editor's F-key texts (kernal/cbm/editor.s fkeydtb, shortened; tests compare): F1 LIST:, F2
+# SAVE"@:, F3 LOAD ", F4 SCREEN -1 (40/80), F5 RUN:, F6 MONITOR, F7 DOS"$, F8 DOS"
+X16_FKEY = {0x85: "LIST", 0x89: "SAVE", 0x86: "LOAD", 0x8A: "40/80", 0x87: "RUN", 0x8B: "MON", 0x88: "DIR",
+            0x8C: "DOS"}
+# keyboard joystick 0 (kernal/drivers/x16/joystick.s intab0/1 -> outtab0/1): IBM key -> SNES button
+X16_JOY = [(0x59, "RIGHT"), (0x4F, "LEFT"), (0x54, "DOWN"), (0x53, "UP"), (0x2B, "START"), (0x2C, "SELECT"),
+           (0x1F, "Y"), (0x2E, "B"), (0x3C, "B"), (0x30, "R"), (0x21, "L"), (0x20, "X"), (0x2F, "A"), (0x3A, "A")]
+ACTION_TEXT_CORE = {X16_CORE: {"view toggle": "Linux <-> X16 picture"}}
+
+
+def lzsa2(src, pos=0):
+    """a raw LZSA2 block (the KERNAL's memory_decompress, kernal/lzsa.s) from src[pos:] -> bytes"""
+    out, p, nib = bytearray(), [pos], []
+
+    def byte():
+        p[0] += 1
+        return src[p[0] - 1]
+
+    def nibble():
+        if nib:
+            return nib.pop()
+        v = byte()
+        nib.append(v & 15)
+        return v >> 4
+    off = 0
+    while True:
+        tok = byte()
+        lit = tok >> 3 & 3
+        if lit == 3:
+            lit = 3 + nibble()
+            if lit == 18:
+                lit = 18 + byte()
+                if lit == 18 + 239:
+                    lit = byte() | byte() << 8
+        out += src[p[0]:p[0] + lit]
+        p[0] += lit
+        xyz, z = tok >> 5, (tok >> 5 & 1) ^ 1
+        if xyz < 2:
+            off = 0xFFE0 | nibble() << 1 | z
+        elif xyz < 4:
+            off = 0xFE00 | z << 8 | byte()
+        elif xyz < 6:
+            off = ((0xE000 | nibble() << 9 | z << 8) - 512 + byte()) & 0xFFFF
+        elif xyz == 6:
+            off = byte() << 8
+            off |= byte()
+        ml = (tok & 7) + 2
+        if ml == 9:
+            ml += nibble()
+            if ml == 24:
+                b = byte()
+                if b == 232:
+                    return bytes(out)
+                ml = byte() | byte() << 8 if b == 233 else 24 + b
+        s = len(out) - (0x10000 - off)
+        if s < 0:
+            raise ValueError("LZSA2 offset before the start")
+        for i in range(ml):
+            out.append(out[s + i])
+
+
+def load_x16_rom(path, layout=X16_LAYOUT):
+    """{"charset": the upper-case / graphics set (1 KB), "tables": {shflag: 128 bytes}, "caps": 16 bytes,
+    "layout": name, "layouts": [names]} from the X16 ROM file, or None.  Nothing of it is kept."""
+    try:
+        with open(path, "rb") as f:
+            rom = f.read(X16_ROM_SIZE + 1)
+    except OSError as e:
+        sys.stderr.write("m65kbdmap: no X16 ROM (%s): map without the X16 keymap and graphics\n" % e)
+        return None
+    if len(rom) != X16_ROM_SIZE:
+        sys.stderr.write("m65kbdmap: %s: %d bytes, not an X16 ROM: map without the X16 keymap and graphics\n"
+                         % (path, len(rom)))
+        return None
+    out = {"path": path, "layouts": []}
+    cs = rom[X16_BANK_CHARSET * X16_BANK:X16_BANK_CHARSET * X16_BANK + 1024]
+    if glyph_bits(cs, 1) and glyph_bits(cs, 0x40) and not glyph_bits(cs, 0x20):    # A, the - line; space blank
+        out["charset"] = cs
+    bank = rom[X16_BANK_KEYBD * X16_BANK:(X16_BANK_KEYBD + 1) * X16_BANK]
+    for i in range(32):
+        e = bank[16 * i:16 * i + 16]
+        if not e[0]:
+            break
+        name = e[:14].split(b"\0")[0].decode("latin-1")
+        out["layouts"].append(name)
+        if name != layout:
+            continue
+        try:
+            data = lzsa2(bank, (e[14] | e[15] << 8) - 0xC000)
+        except (IndexError, ValueError):
+            data = b""
+        tabs = {data[128 * k]: data[128 * k:128 * k + 128] for k in range(11)
+                if len(data) == X16_KEYMAP_LEN and data[128 * k] != 0xFF}
+        if data[-14:].split(b"\0")[0] == e[:14].split(b"\0")[0] and 0 in tabs and 1 in tabs:
+            out.update(tables=tabs, caps=data[11 * 128:11 * 128 + 16], layout=name)
+    if "tables" not in out:
+        sys.stderr.write("m65kbdmap: %s: keymap %s not found: US caps, layout-independent X16 keys only\n"
+                         % (path, layout))
+    if "charset" not in out:
+        sys.stderr.write("m65kbdmap: %s: no PETSCII character set in bank %d: map without the graphics\n"
+                         % (path, X16_BANK_CHARSET))
+    return out if ("tables" in out or "charset" in out) else None
+
+
+def x16_text(p):
+    """PETSCII code p as a key legend: a word, a character, or None (graphics: drawn as a glyph)"""
+    if p in X16_CODE_TEXT:
+        return X16_CODE_TEXT[p]
+    if 0x21 <= p <= 0x5F:
+        return X16_CHAR.get(p, chr(p))
+    return None
+
+
+def x16_caps_letters(rom):
+    """True when the keymap's CAPS bits are exactly the 26 letters (CAPS LOCK = SHIFT for them)"""
+    caps = rom.get("caps") if rom else None
+    if not caps:
+        return False
+    on = {k for k in range(128) if caps[k >> 3] & (0x80 >> (k & 7))}
+    return on == X16_LETTERS
+
+
+def x16_key(d, code, rom):
+    """what the X16 makes of PC key `code`: {"kind": dead (m65input sends nothing) | none (the KERNAL types
+    nothing) | mod | key | us (no keymap: the US cap), "ibm", "legend", "sub" (second legend), "pet":
+    (plain, SHIFT, ALT, CTRL) PETSCII or None}"""
+    e = d["keys"].get(code) or {}
+    ibm = [k for k in e.get("ibm", []) if k < 0x80]
+    c = {"kind": "dead", "ibm": None, "legend": "", "sub": "", "pet": None}
+    if not ibm:
+        return c
+    k = c["ibm"] = ibm[0]
+    tabs = rom.get("tables") if rom else None
+    if k in X16_MODIFIERS:
+        c["kind"] = "mod"
+        c["legend"], c["sub"] = X16_MOD_TEXT[X16_MODIFIERS[k]]
+        return c
+    if k == X16_CAPS:
+        c.update(kind="mod", legend="CAPS LOCK")
+        return c
+    if k == X16_NUMLOCK:
+        c.update(kind="mod", legend="NUM LOCK")
+        return c
+    if k == X16_PAUSE:                 # STOP; with SHIFT RUN (ps2kbd.s is_reg_key)
+        c.update(kind="key", legend=X16_CODE_TEXT[0x03], sub=X16_CODE_TEXT[0x83], pet=(0x03, 0x83, 0, 0))
+        return c
+    if tabs:
+        pet = tuple(tabs[t][k] if t in tabs else 0 for t in (0, 1, 2, 4))
+    elif k in X16_STAMPS:
+        pet = X16_STAMPS[k] + (0, 0)
+    elif k in X16_STAMP_CTRL:
+        pet = (0, 0, X16_STAMP_ALT.get(k, 0), X16_STAMP_CTRL[k])
+    else:
+        pet = None
+    if pet is not None and not any(pet):
+        c["kind"] = "none"
+        return c
+    c["kind"], c["pet"] = "key", pet
+    if pet is None or not tabs and not pet[0]:
+        c.update(kind="us", legend=pc_key(code)[0])
+        return c
+    c["legend"] = "" if pet[0] == 0x20 else (x16_text(pet[0]) or "")
+    if pet[0] in X16_FKEY:
+        c["sub"] = X16_FKEY[pet[0]]
+    elif pet[1] != pet[0] and (pet[1] in X16_SHIFT_SHOWN or 0x21 <= pet[1] <= 0x5F):
+        c["sub"] = x16_text(pet[1])
+    return c
+
+
+def _norm(t):
+    return t.upper().replace(" ", "")
+
+
+def render_x16(d, slot1="x16", rom=None, view="pc", order=None):
+    """the X16 core's picture: a PC keyboard with what the X16 types on each key, inside X16_WIN"""
+    cv = Canvas()
+    ox, oy, ow, oh = X16_WIN
+    x0, x1, ybot = ox + X16_MX, ox + ow - X16_MX, oy + oh - X16_MY
+    tabs = rom.get("tables") if rom else None
+    charset = rom.get("charset") if rom else None
+    info = {"core": d["core"], "view": view, "keys": {}, "missing": [], "overflow": [], "notes": [], "hotkeys": [],
+            "pc": {}, "window": list(X16_WIN), "layout": rom.get("layout") if tabs else None,
+            "graphics": bool(charset), "keymap": bool(tabs)}
+    y = oy + X16_MY
+    cv.text(x0, y, "USB keyboard on the X16 core: what each PC key types", WHITE, "b9")
+    tag = ("keymap %s" % rom["layout"]) if tabs else "no X16 ROM: US caps"
+    cv.text(x1 - tw(tag, "s6"), y + 4, tag, GREY, "s6")
+    y += fh("b9") + 3
+    # the legend line
+    x = cv.text(x0, y, "Big: the X16 key", WHITE, "b6")
+    x = cv.text(x + 10, y, "Pause", YELLOW, "s6")
+    x = cv.text(x + 6, y, "= PC name", WHITE, "b6")
+    cv.rect(x + 10, y, 22, 12, KEY_NONE)
+    x = cv.text(x + 38, y, "= types nothing", GREY, "b6")
+    a = x16_key(d, EVDEV["KeyA"], rom)["pet"] or (0, 0, 0, 0)
+    sample = [glyph_bits(charset, screen_code(a[i])) for i in (2, 1)] if charset else []
+    if sample and all(sample):
+        draw_glyph(cv, x + 10, y + 2, sample[0], 1, GREEN)
+        draw_glyph(cv, x + 21, y + 2, sample[1], 1, GREEN)
+        x = cv.text(x + 33, y, "= ALT / SHIFT", GREEN, "b6")
+    one = x16_key(d, EVDEV["Digit1"], rom)["pet"] or (0, 0, 0, 0)
+    if one[3] in COLCODE and one[2] in COLCODE:
+        for i, p in enumerate((one[3], one[2])):
+            sx = (x + 10 + i * 12) & ~1
+            cv.rect(sx, y + 1, 10, 10, WHITE)
+            cv.rect(sx + 1, y + 2, 8, 8, INK)
+            cv.rect(sx + 2, y + 3, 6, 6, COL332[COLCODE[p]])
+        x = cv.text(x + 36, y, "= CTRL / ALT", WHITE, "b6")
+    info["legend_right"] = x
+    if x > x1:
+        info["overflow"].append("legend line")
+    y += fh("b6") + 6
+
+    # the keyboard: the main block (15 units) gets X16_UNIT per unit, so that a 1-unit key carries two 16x16
+    # glyphs 1 px apart; the cursor / navigation block (3.25 units) the rest of the width
+    total = sum(w for _, w in PC_LAYOUT[0])
+    unit2 = (x1 - x0 - 15 * X16_UNIT) / (total - 15)
+
+    def kxpos(u):
+        return x0 + int(round(u * X16_UNIT if u <= 15 else 15 * X16_UNIT + (u - 15) * unit2))
+    kh, gap, pitch = 38, X16_GAP, 41
+    top = y
+    for ri, row in enumerate(PC_LAYOUT):
+        u = 0.0
+        ky = top + ri * pitch + (5 if ri else 0)          # the F-key row a little apart, as on the keyboard
+        for kc, w in row:
+            kx = kxpos(u)
+            kw = kxpos(u + w) - kx - gap
+            u += w
+            if not kc:
+                continue
+            code = EVDEV[kc]
+            c = x16_key(d, code, rom)
+            kind = c["kind"]
+            name, sym, _ = pc_key(code)
+            dark = kind in ("dead", "none")
+            cv.rect(kx, ky, kw, kh, KEY_NONE if dark else KEY)
+            inner = kw - 2
+            leg = name if dark else c["legend"]
+            font, lines = legend_lines(leg, inner) if leg else ("b6", [])
+            col = GREY if dark else WHITE
+            for i, t in enumerate(lines):
+                cv.text(kx + 1, ky + 1 + i * fh(font), t, col, font)
+            lb = ky + 1 + max(1, len(lines)) * fh(font)
+            sub, spos = c["sub"], None
+            if sub:
+                if len(lines) == 1 and tw(lines[0], font) + 4 + tw(sub, "b6") <= inner:
+                    spos = [kx + kw - 1 - tw(sub, "b6"), ky + 1, sub, "b6"]
+                else:
+                    sf = "b6" if tw(sub, "b6") <= inner else "s6" if tw(sub, "s6") <= inner else "s5t"
+                    spos = [kx + 1, lb, sub, sf]
+                    lb += fh(sf)
+                cv.text(spos[0], spos[1], sub, LIGHT, spos[3])
+            npos = None
+            if not dark and code not in MAIN_BLOCK and not (c["pet"] and c["pet"][0] == 0x20) \
+                    and not (_norm(leg).startswith(_norm(sym)) or
+                                                            _norm(SAME.get(sym, sym)) == _norm(leg)):
+                nfont = "s6" if tw(name, "s6") <= inner else "s5t"
+                npos = [kx + kw - 1 - tw(name, nfont), ky + kh - 1 - fh(nfont), name, nfont]
+                cv.text(npos[0], npos[1], name, YELLOW, nfont)
+                if npos[1] < lb:
+                    info["overflow"].append(kc)
+            zb = ky + kh - 1 - (fh(npos[3]) + 1 if npos else 0)
+            glyphs, colours, rvs = [], [], []
+            if kind in ("key", "us") and c["pet"]:
+                digit = c["legend"] if c["legend"] in tuple("0123456789") else "-"
+                glyphs, colours, rvs = draw_front(cv, info, kc, kx, ky, kw, kh, lb + 1, zb, digit, charset,
+                                                  pet=c["pet"])
+            if lb > ky + kh:
+                info["overflow"].append(kc)
+            info["pc"][kc] = {"code": code, "ibm": c["ibm"], "rect": [kx, ky, kw, kh], "kind": kind,
+                              "legend": leg, "font": font, "lines": lines, "sub": spos, "name": npos,
+                              "pet": list(c["pet"]) if c["pet"] else None,
+                              "glyphs": glyphs, "colours": colours, "rvs": rvs}
+    y = top + len(PC_LAYOUT) * pitch + 5 + 2
+
+    # ---- the X16's own rules (its KERNAL), then the hotkeys
+    notes = ["ALT = the C64's C= key: ALT / SHIFT + key = left / right graphic;  ALT+SHIFT: upper / lower case"]
+    n2 = "CTRL / ALT + 1-8: the colours;  CTRL+9 / 0: reverse on / off"
+    if x16_caps_letters(rom):
+        n2 += ";  CAPS LOCK: letters as with SHIFT"
+    notes.append(n2)
+    notes.append("F1-F8: editor shortcuts;  SHIFT+STOP: load and run the first file;  SHIFT+40/80: next video "
+                 "output")
+    if tabs and all(len({tabs[t][k] for t in tabs if t < 0x80}) == 1 for k in X16_KEYPAD):
+        notes.append("Keypad: the same characters as the main keys;  NUM LOCK: only its light")
+    ibm_pc = {}
+    for code, e in sorted(d["keys"].items()):
+        for k in e.get("ibm", []):
+            if k < 0x80 and code in EVDEV.values():
+                ibm_pc.setdefault(k, {29: "LCtrl", 42: "LShift", 56: "LAlt"}.get(code, pc_key(code)[0]))
+    joy = {}
+    for k, b in X16_JOY:
+        if k in ibm_pc:
+            joy.setdefault(b, []).append(ibm_pc[k])
+    if joy:
+        arrows = all(b in joy for b in ("UP", "DOWN", "LEFT", "RIGHT"))
+        parts = (["cursor keys"] if arrows else []) + ["%s=%s" % ("/".join(joy[b]), b) for b in
+                                                       ("A", "B", "X", "Y", "L", "R", "START", "SELECT")
+                                                       + (() if arrows else ("UP", "DOWN", "LEFT", "RIGHT"))
+                                                       if b in joy]
+        notes.append("Keyboard joystick 0: " + ", ".join(parts))
+    # the notes are in the order of importance: the last ones go when the hotkeys need the room
+    lines = [wrap(t.split(" "), x1 - x0, "b6") for t in notes]
+    need = fh("b7") + 3 + ((len(d["hotkeys"]) + 1) // 2) * 16 + 4 + (fh("b6") + 1) * 1 + 4
+    while lines and y + sum(len(ls) for ls in lines) * (fh("b6") + 1) + need > ybot:
+        info.setdefault("notes_dropped", []).append(" ".join(lines.pop()))
+    for ls in lines:
+        for ln in ls:
+            cv.text(x0, y, ln, LIGHT, "b6")
+            info["notes"].append(ln)
+            y += fh("b6") + 1
+    y += 4
+    y = draw_hotkeys(cv, info, d, slot1, x0, y, x1 - x0)
+    if any(h["action"] == "kbdmap" for h in d["hotkeys"]):
+        kb = [pc_key(h["code"])[0] for h in d["hotkeys"] if h["action"] == "kbdmap"][0]
+        anyk = d.get("any_key_closes")
+        order = list(order or [view])
+        first = d.get("views") and len(order) > 1 and order[0] == view
+        if first:
+            t = "Back to the X16: any other key (not sent)" if anyk else "Back to the X16: Ctrl+Alt+%s twice" % kb
+        else:
+            t = "Back to the X16: Ctrl+Alt+%s%s" % (kb, " or any other key (not sent)" if anyk else "")
+        cv.text(x0, y, t, LIGHT, "b6")
+        info["notes"].append(t)
+        y += fh("b6") + 1
+    info["bottom"] = y
+    if y > ybot:
         info["overflow"].append("bottom")
     return cv, info
 
@@ -899,6 +1309,14 @@ def simulate_hdmi(px, w=W):
             b = clip((298 * yc + 516 * cbc + 128) >> 8)
             out[j] = (r >> 5) << 5 | (g >> 5) << 2 | b >> 6
     return out
+
+
+def crop(px, win, w=W):
+    """the window (x, y, w, h) of a picture w pixels wide"""
+    x, y, cw, ch = win
+    if (x, y, cw) == (0, 0, w):
+        return px[:cw * ch]
+    return b"".join(bytes(px[(y + r) * w + x:(y + r) * w + x + cw]) for r in range(ch))
 
 
 def write_png(path, rgb, w=W, h=H):
@@ -1052,8 +1470,15 @@ def main():
                     "MEGA65 keyboard with the PC key(s) for each key")
     ap.add_argument("--views", help="--fb: the views in the order Ctrl+Alt+K steps through them, e.g. "
                     "pc,mega65 (all drawn at the start; the first is shown; 'view NAME' on stdin switches)")
+    ap.add_argument("--x16-rom", default=None,
+                    help="the X16 core: the ROM file for its keymap and PETSCII glyphs (read, nothing kept), or "
+                    "'none' (default: $M65_X16_ROM, else M65DIR/x16/rom.bin)")
+    ap.add_argument("--x16-layout", default=X16_LAYOUT, help="the X16 keymap to show (default %(default)s, the "
+                    "KERNAL's first and default layout)")
     ap.add_argument("--out")
     ap.add_argument("--sim", action="store_true")
+    ap.add_argument("--crop", action="store_true", help="--out: only the part of the picture the core shows "
+                    "(X16: the 640x480 window)")
     ap.add_argument("--fb")
     ap.add_argument("--wait", default="stdin")
     ap.add_argument("--fb-geom", help="WxHxBPP: --fb is a plain file (tests), no ioctl")
@@ -1064,7 +1489,7 @@ def main():
     t0 = time.monotonic()
     core = CORES.get(a.core.lower()) if not a.core.isdigit() else int(a.core)
     if core is None:
-        ap.error("--core mega65|c64|amiga|vixen32|1..4")
+        ap.error("--core mega65|c64|amiga|vixen32|x16|1..5")
     if a.slot1 is None:
         a.slot1 = os.environ.get("M65_SLOT1")
         try:
@@ -1074,7 +1499,7 @@ def main():
         except OSError:
             pass
         a.slot1 = (a.slot1 or "c64").lower()
-        a.slot1 = a.slot1 if a.slot1 in ("c64", "amiga") else "c64"
+        a.slot1 = a.slot1 if a.slot1 in ("c64", "amiga", "x16") else "c64"
     mi, md = load_daemon(a.m65dir)
     d = derive(mi, md.KEYPOS, md.MATRIX, core, a.amiga_kbd, md)
     chargen = None
@@ -1083,6 +1508,9 @@ def main():
             chargen = read_chargen()
         else:
             chargen = open(a.chargen, "rb").read()
+    if core == X16_CORE:
+        rom = a.x16_rom or os.environ.get("M65_X16_ROM") or os.path.join(a.m65dir, "x16", "rom.bin")
+        chargen = None if rom == "none" else load_x16_rom(rom, a.x16_layout)
     t1 = time.monotonic()
     order = a.views.split(",") if a.views else [a.view]
     if any(v not in VIEW_NAME for v in order):
@@ -1109,8 +1537,10 @@ def main():
         print()
     if a.out:
         px = simulate_hdmi(cv.px) if a.sim else cv.px
+        win = X16_WIN if a.crop and core == X16_CORE else (0, 0, W, H)
+        px = crop(px, win)
         rgb = to_rgb(px)
-        (write_ppm if a.out.endswith(".ppm") else write_png)(a.out, rgb)
+        (write_ppm if a.out.endswith(".ppm") else write_png)(a.out, rgb, win[2], win[3])
     if a.fb:
         show_on_fb(pictures, a.fb, a.wait, a.fb_geom, not a.no_console)
     if a.time:

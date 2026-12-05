@@ -82,6 +82,11 @@ import traceback
 
 
 import m65input
+import m65x16                       # x16-k325t: the X16 core (core id 5)
+try:
+    import m65x16card               # x16-k325t: file operations on the X16's card partition
+except ImportError:                  # (x16part.py missing): x16card unavailable, caps says so
+    m65x16card = None
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lxshell"))
 
@@ -182,8 +187,12 @@ class Bridge:
 
     def video_diag(self):
         """STATUS 59..63: VIDEO register + linux_fb diagnostics (older bitstreams: zeros)"""
-        r = self.spi.xfer2([0x01, 0] + [0] * 72)[2:]
+        r = self.spi.xfer2([0x01, 0] + [0] * 152)[2:]
         d, w = r[60:64], r[64:72]
+        if r[52] == 5 and r[64] == ord("X") and r[65] >= 2:
+            # the X16 core (board top 3): 60..71 are its own status; linux_fb's diag is at 136..139
+            # (no raw-bus window)
+            d, w = r[136:140], [0] * 8
         return {"sel": r[59], "frames": d[0], "lines": d[1] << 4 | d[2] >> 4,
                 "rise": d[2] >> 3 & 1, "de_seen": d[2] >> 2 & 1, "yc_swapped": d[2] >> 1 & 1,
                 "locked": d[2] & 1, "px_per_line": d[3] << 4,
@@ -256,12 +265,267 @@ class Daemon:
         self.lx_core = None
         self.lx_probed = False
         self.lx_settle = 0.0
+        # X16 core (core id 5): ROM file on the module (never in git), loaded at core start
+        self.x16 = m65x16.X16(self.br, os.environ.get("M65_X16_ROM", "/root/m65/x16/rom.bin"),
+                              log=lambda m: print(m, flush=True))
+        self.x16_retry = 0.0
+        # X16 NVRAM (the clock chip's 64-byte SRAM): preloaded from this file at core start, written
+        # back when the core marks it dirty -- at most once per X16_NV_MIN_S and only if it changed
+        # (no continuous writer on the module's flash)
+        self.x16_nv_path = os.environ.get("M65_X16_NVRAM", "/root/m65/x16/nvram.bin")
+        try:                            # content of the file (as last read / written)
+            self.x16_nv_saved = open(self.x16_nv_path, "rb").read()
+        except OSError:
+            self.x16_nv_saved = None
+        self.x16_nv_pending = None      # newer content waiting for the 10 s limit
+        self.x16_nv_written = 0.0
+        self.x16_nv_check = 0.0
+        self.x16_events = None          # STATUS 60 b0 / b1 as last seen (toggle per request)
+        self.x16_poweroff = os.environ.get("M65_X16_POWEROFF", "poweroff").strip().lower()
+        self.x16_pads_sent = None
+        if m65x16card:
+            try:
+                m65x16card.setup_dirs()
+            except OSError as e:
+                print("m65d: upload directory: %s" % e, flush=True)
+        self.x16q = []                  # X16 core: (due time, IBM key numbers) from type / key / keys
+        self.x16_keys_down = set()      # X16 core: key numbers held by the `keys` command
         self.ctl_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.ctl_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.ctl_srv.bind(("0.0.0.0", args.ctl_port))
         self.ctl_srv.listen(4)
 
     # ---- keyboard / input
+    def x16_hold(self, on):
+        """X16 core: hold / release the machine (INPUT ctrl b0) and send it at once"""
+        self.ctrl = (self.ctrl | 1) if on else (self.ctrl & ~1)
+        self.input_dirty = True
+        self.push_input()
+
+    # ---- X16 core: the control commands' keys as the SMC's IBM key numbers (the USB path's map)
+    X16_MATRIX_EV = None
+
+    def x16_matrix_map(self):
+        """MEGA65 matrix position -> Linux key code: the inverse of m65input.KEYMAP (single keys
+        only), so a key the viewer sends as a MEGA65 matrix key reaches the X16 as the PC key the
+        USB path maps to that MEGA65 key"""
+        if Daemon.X16_MATRIX_EV is None:
+            inv = {}
+            for code, names in sorted(m65input.KEYMAP.items()):
+                if len(names) == 1 and names[0] in KEYPOS:
+                    inv.setdefault(KEYPOS[names[0]], code)
+            Daemon.X16_MATRIX_EV = inv
+        return Daemon.X16_MATRIX_EV
+
+    def x16_queue_chars(self, text, hold=0.06, gap=0.04):
+        """type on the X16: each character as its US-layout key (+ left Shift), press / release"""
+        t = max([time.time()] + [d for d, _ in self.x16q])
+        for ch in text:
+            code, shift = m65input.US_CHARS[ch]
+            k = m65x16.ibm_key(code, True)
+            press = ([44] if shift else []) + [k]
+            self.x16q.append((t, press))
+            self.x16q.append((t + hold, [c | 0x80 for c in reversed(press)]))
+            t += hold + gap
+
+    # IBM key numbers of the modifiers (left/right Shift, Ctrl, Alt, GUI): first on press, last on release
+    X16_MODS = (44, 57, 58, 64, 60, 62, 59, 63)
+    # the X16's own keys by name (`key <name>` on core 5); RUN/STOP is Pause/Break on the X16
+    X16_KEYNAMES = {"RUNSTOP": 126, "STOP": 126, "PAUSE": 126, "BREAK": 126, "40/80": 125, "4080": 125,
+                    "SCRLK": 125, "MENU": 65, "ESC": 110, "INSERT": 75, "INS": 75, "DELETE": 76, "FWDDEL": 76,
+                    "HOME": 80, "END": 81, "PGUP": 85, "PGDN": 86, "UP": 83, "DOWN": 84, "LEFT": 79,
+                    "RIGHT": 89, "RETURN": 43, "ENTER": 43, "BACKSPACE": 15, "INST": 15, "DEL": 15,
+                    "TAB": 16, "SPACE": 61, "CAPSLOCK": 30, "LSHIFT": 44, "RSHIFT": 57, "CTRL": 58,
+                    "ALT": 60, "ALTGR": 62, "WIN": 59, **{"F%d" % i: n for i, n in zip(range(1, 13),
+                    (112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123))}}
+
+    X16_FEATURE_VER = {"prg": 3, "nmi": 3, "peek": 5}
+
+    def x16_feature(self, what):
+        """1 if the running X16 bitstream has it (STATUS 65 interface version 3: halt / RAM write and the
+        NMI button; 5: RAM peek); 0 off core 5 or on an older bitstream"""
+        if self.core != m65x16.X16_CORE_ID:
+            return 0
+        st = self.x16.status()
+        return int(bool(st) and st.get("ver", 0) >= self.X16_FEATURE_VER.get(what, 3))
+
+    def x16_order(self, downs, ups):
+        """press / release codes in the order the X16 must see them: on press the modifiers first,
+        on release the modifiers last; within each group the given order (press order) is kept"""
+        mods = self.X16_MODS
+        d = [k for k in downs if k in mods] + [k for k in downs if k not in mods]
+        u = [k for k in ups if k not in mods] + [k for k in ups if k in mods]
+        return d + [k | 0x80 for k in u]
+
+    def x16_keys_state(self, cols, ctrl):
+        """`keys` on the X16 (old matrix clients): the matrix state -> presses / releases of the keys
+        that changed.  The viewer's composite MEGA65 forms are decoded back to the one PC key:
+        dedicated up / left bit (with or without RIGHT SHIFT + DOWN / RIGHT) = cursor up / left,
+        RIGHT SHIFT + a key that m65input's KEYMAP makes from LEFT SHIFT + key (Insert, F2..F14) =
+        that PC key; RUN/STOP = Pause/Break (the X16's STOP)."""
+        inv = self.x16_matrix_map()
+        held = {(c, r) for c in range(9) for r in range(8) if cols[c] >> r & 1}
+        rs = KEYPOS["RSHIFT"]
+        out = []                                       # IBM numbers, in a stable order
+        if ctrl & 0x10:
+            out.append(83)
+            if rs in held and KEYPOS["DOWN"] in held:
+                held -= {rs, KEYPOS["DOWN"]}
+        if ctrl & 0x20:
+            out.append(79)
+            if rs in held and KEYPOS["RIGHT"] in held:
+                held -= {rs, KEYPOS["RIGHT"]}
+        if rs in held:
+            for code, names in m65input.KEYMAP.items():
+                if len(names) == 2 and names[0] == "LSHIFT" and KEYPOS.get(names[1]) in held:
+                    held -= {rs, KEYPOS[names[1]]}
+                    out.append(m65x16.ibm_key(code, True))
+                    break
+        for pos in sorted(held):
+            if pos == KEYPOS["RUNSTOP"]:
+                out.append(126)
+            elif pos in inv:
+                k = m65x16.ibm_key(inv[pos], True)
+                if k:
+                    out.append(k)
+        down = set(out)
+        prev = getattr(self, "x16_keys_order", [])
+        new = [k for k in out if k not in self.x16_keys_down]
+        gone = [k for k in prev if k not in down]
+        codes = self.x16_order(new, gone)
+        self.x16_keys_down = down
+        self.x16_keys_order = [k for k in prev if k in down] + new
+        if codes:
+            self.x16q.append((time.time(), codes))
+
+    X16_REPEAT_DELAY, X16_REPEAT_RATE = 0.5, 30.0     # pckeys typematic (the X16 KERNAL has none)
+    X16_NO_REPEAT = (126,)      # Pause/Break (STOP): a PS/2 keyboard sends it once, no typematic; a held
+                                # Pause repeating STOP at 30/s put several STOPs into the KERNAL's buffer
+
+    def x16_pckeys(self, evcodes):
+        """`pckeys` (viewer, core 5): the PC keys held, as Linux key codes in press order.  Keys that are
+        gone are released first (reverse press order, modifiers last), then the new ones pressed in
+        list order (modifiers first); an unchanged set does nothing.  The last pressed non-modifier key
+        repeats (0.5 s, then 30 per second) while it stays held, as a PS/2 keyboard does."""
+        out = []
+        for e in evcodes:
+            k = m65x16.ibm_key(e, True)
+            if k and k not in out:
+                out.append(k)
+        prev = getattr(self, "x16_pc_order", [])
+        new = [k for k in out if k not in prev]
+        gone = [k for k in reversed(prev) if k not in out]
+        mods = self.X16_MODS
+        ups = [k for k in gone if k not in mods] + [k for k in gone if k in mods]
+        downs = [k for k in new if k in mods] + [k for k in new if k not in mods]
+        codes = [k | 0x80 for k in ups] + downs
+        self.x16_pc_order = [k for k in prev if k in out] + new
+        rep = getattr(self, "x16_pc_repeat", None)
+        if any(k not in mods and k not in self.X16_NO_REPEAT for k in new):
+            last = [k for k in new if k not in mods and k not in self.X16_NO_REPEAT][-1]
+            self.x16_pc_repeat = [last, time.time() + self.X16_REPEAT_DELAY]
+        elif any(k in self.X16_NO_REPEAT for k in new):
+            self.x16_pc_repeat = None             # Pause/Break: a PS/2 keyboard never repeats it
+        elif rep and rep[0] not in out:
+            self.x16_pc_repeat = None
+        if codes:
+            self.x16q.append((time.time(), codes))
+        return len(codes)
+
+    def x16_pc_typematic(self, now):
+        rep = getattr(self, "x16_pc_repeat", None)
+        if rep and now >= rep[1]:
+            self.x16q.append((now, [rep[0]]))
+            rep[1] = max(rep[1] + 1.0 / self.X16_REPEAT_RATE, now)
+
+    def x16_run_keys(self, now):
+        while self.x16q and self.x16q[0][0] <= now:
+            _, codes = self.x16q.pop(0)
+            if self.core == m65x16.X16_CORE_ID:
+                self.x16.keys(codes, "cmd")
+
+    X16_NV_MIN_S = 10.0     # at most one write per 10 s
+    X16_NV_QUIET_S = 3.0    # and only once the NVRAM has not changed for 3 s: the KERNAL writes its
+                            # profile in several I2C transactions at start, which gave two saves
+
+    def x16_nv_preload(self):
+        """the NVRAM file into the core (before the machine starts), then its dirty flag cleared"""
+        try:
+            data = open(self.x16_nv_path, "rb").read()
+        except OSError:
+            data = None
+        if data is not None and len(data) == m65x16.NV_SIZE:
+            self.x16.nv_write(data)
+            self.x16_nv_saved = data
+            print("m65d: X16 NVRAM preloaded from %s" % self.x16_nv_path, flush=True)
+        elif data is not None:
+            print("m65d: X16 NVRAM file %s has %d bytes, not %d: ignored" % (self.x16_nv_path, len(data),
+                  m65x16.NV_SIZE), flush=True)
+        self.x16.nv_clear()
+
+    def x16_nv_write(self, data, now):
+        tmp = self.x16_nv_path + ".tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.x16_nv_path)
+            self.x16_nv_saved, self.x16_nv_pending, self.x16_nv_written = data, None, now
+            print("m65d: X16 NVRAM saved to %s" % self.x16_nv_path, flush=True)
+        except OSError as e:
+            print("m65d: X16 NVRAM save: %s" % e, flush=True)
+            self.x16_nv_written = now           # retry no sooner than the limit
+
+    def x16_step(self, now):
+        """X16 core: load the ROM whenever the core waits for one (configuration, m65d restart);
+        NVRAM write-back; the X16's power-off / reset requests"""
+        st = self.x16.status()
+        if not self.x16.is_x16(st):
+            return
+        if st["flags"] & 0x20:
+            if now < self.x16_retry:
+                return
+            self.x16_events = None
+            self.x16_pads_sent = None             # a fresh core: send the pads again
+            if not self.x16.load_rom(self.x16_hold, before_release=self.x16_nv_preload):
+                self.x16_retry = now + 5.0
+                return
+            if ntp_synced():                      # the clock at every machine start (no battery)
+                self.x16.rtc()
+            self.rtc_due = time.time() + 2.0      # and aligned / hourly through rtc_write
+            return
+        if st["ver"] < 2:                         # a top-2 bitstream: nothing more to do
+            return
+        # power-off / reset requests: STATUS 60 b0 / b1 toggle once per request
+        ev = st["flags"] & 0x03
+        if self.x16_events is None:
+            self.x16_events = ev
+        elif ev != self.x16_events:
+            changed, self.x16_events = ev ^ self.x16_events, ev
+            if changed & 0x02:
+                print("m65d: X16 reset request (the machine restarted, ROM kept)", flush=True)
+            if changed & 0x01:
+                print("m65d: X16 power-off request (M65_X16_POWEROFF=%s)" % self.x16_poweroff, flush=True)
+                if self.x16_poweroff == "poweroff":
+                    self.poweroff()
+                    return
+        # NVRAM: dirty -> clear the flag first, then read (a write after the clear marks it again)
+        if st["flags"] & 0x04 and now >= self.x16_nv_check:
+            self.x16.nv_clear()
+            self.x16_nv_check = now + 1.0
+            data = self.x16.nvram()
+            if data is None:                      # torn read: look again soon
+                self.x16_nv_check = now + 0.1
+            elif data != self.x16_nv_saved:
+                self.x16_nv_pending = data
+                self.x16_nv_changed = now
+            else:
+                self.x16_nv_pending = None        # changed back to what the file holds
+        if (self.x16_nv_pending is not None and now - self.x16_nv_written >= self.X16_NV_MIN_S
+                and now - getattr(self, "x16_nv_changed", 0.0) >= self.X16_NV_QUIET_S):
+            self.x16_nv_write(self.x16_nv_pending, now)
+
     def push_input(self):
         # scripted state OR physical USB keyboards/gamepads
         if self.input_dirty:
@@ -279,6 +543,17 @@ class Daemon:
                 ctrl = (ctrl & ~0x30) | (kctrl & 0x30)
             state = (ctrl, self.ja | pj1, self.jb | pj2, tuple(cols),
                      self.pots_override or self.inp.pots())
+            if self.core == m65x16.X16_CORE_ID:
+                codes = self.inp.take_x16_keys()
+                if codes:
+                    self.x16.keys(codes, "usb")
+                pads = self.inp.x16_pads()
+                if pads != self.x16_pads_sent:
+                    self.x16.pads(*pads)
+                    self.x16_pads_sent = pads
+                mp = self.inp.take_x16_mouse()
+                if mp:
+                    self.x16.mouse(mp)
             pend = self.inp.take_pending()
             if state != self.sent or (self.core == 1 and time.time() - self.sent_at >= INPUT_KEEPALIVE):
                 self.br.set_input(state[0], state[1], state[2], list(state[3]), state[4])
@@ -374,20 +649,20 @@ class Daemon:
     kbdmap_order = ()           # the views in Ctrl+Alt+K order (the one opened first, then the other)
     kbdmap_view = None          # the view shown
 
-    CORE_IDS = {"mega65": 1, "c64": 2, "amiga": 3}
-    CORE_NAMES = {1: "mega65", 2: "c64", 3: "amiga", 4: "vixen32"}
+    CORE_IDS = {"mega65": 1, "c64": 2, "amiga": 3, "x16": 5}
+    CORE_NAMES = {1: "mega65", 2: "c64", 3: "amiga", 4: "vixen32", 5: "x16"}
     # cores whose bitstream shows the Rockchip's picture (linux_fb behind the VIDEO register 0x70).
     # The bridge reports no such capability: STATUS 59 echoes the VIDEO register in every build,
     # and STATUS 60..71 carry other diagnostics in other cores (the Amiga's VIDEO register even
     # selects a stall-monitor view).  So by core id: only the MEGA65 (1; 0 = an older MEGA65
     # bitstream, read as 1) has it; the C64 (2), the Amiga (3) and VIXEN-32 (4) do not.
-    LINUX_PICTURE_CORES = {1}
+    LINUX_PICTURE_CORES = {1, 5}        # bitstreams with linux_fb: MEGA65, X16 (board top 3)
 
     @property
     def slot1(self):
         """name of the core in flash slot 1 (M65_SLOT1 in m65d.env)"""
         n = os.environ.get("M65_SLOT1", "c64").strip().lower()
-        return n if n in ("c64", "amiga") else "c64"
+        return n if n in ("c64", "amiga", "x16") else "c64"
 
     def monitor(self, line, wait=True):
         with socket.create_connection(("127.0.0.1", self.args.mon_port), timeout=2) as s:
@@ -470,6 +745,12 @@ class Daemon:
         t = time.time() if immediate else self.rtc_due
         if not immediate:
             self.rtc_due = int(t) + 3600              # and again every hour
+        if self.core == m65x16.X16_CORE_ID:
+            if ntp_synced():
+                self.x16.rtc()
+            else:
+                self.rtc_due = time.time() + 20
+            return
         if self.core != 1:
             return
         if not ntp_synced():
@@ -568,7 +849,39 @@ class Daemon:
                 print("m65d: shutdown message: %s" % e, flush=True)
         subprocess.Popen(["systemctl", "poweroff"])
 
+    CORE_SWITCH_TIMEOUT = 40.0      # a switch not seen finished by then is given up (via the MEGA65: <= 30 s)
+
     def switch_core(self, target):
+        """a core switch; while one is in progress the latest request is queued and applied when it
+        has finished (never accepted and dropped: 2026-12-04, a `core slot1` 0.5 s after `core
+        mega65` found the old core still answering, said "already" and was lost)"""
+        sw = getattr(self, "core_switching", None)
+        if sw and time.time() < sw[1]:
+            self.core_queued = target
+            print("m65d: core %s queued (switch to %s in progress)" % (target, sw[0]), flush=True)
+            return "ok queued %s (core switch to %s in progress)" % (target, sw[0])
+        self.core_switching = None
+        r = self.switch_core_now(target)
+        if r.startswith("ok switching to "):
+            final = r[len("ok switching to "):].split()[0]
+            self.core_switching = (final, time.time() + self.CORE_SWITCH_TIMEOUT, self.CORE_IDS[final])
+        return r
+
+    def core_switch_step(self, c):
+        """the running core id was read: a switch in progress has finished when its target runs (or has
+        timed out); then a queued request is applied"""
+        sw = getattr(self, "core_switching", None)
+        if not sw:
+            return
+        if c == sw[2] or time.time() >= sw[1]:
+            if c != sw[2]:
+                print("m65d: core switch to %s not seen finished: given up" % sw[0], flush=True)
+            self.core_switching = None
+            q, self.core_queued = getattr(self, "core_queued", None), None
+            if q:
+                print("m65d: queued " + self.switch_core(q), flush=True)
+
+    def switch_core_now(self, target):
         cur = self.br.core_id()
         if cur is None:
             return "err no bridge answer"
@@ -578,7 +891,7 @@ class Daemon:
         if target == "slot1":
             target = self.slot1
         if target not in self.CORE_IDS:
-            return "err core mega65|slot1|c64|amiga|toggle"
+            return "err core mega65|slot1|c64|amiga|x16|toggle"
         if target != "mega65" and target != self.slot1:
             return "err flash slot 1 holds the %s core (M65_SLOT1 in m65d.env)" % self.slot1
         want, addr = self.CORE_IDS[target], (0x000000 if target == "mega65" else 0x800000)
@@ -639,7 +952,7 @@ class Daemon:
             return
         self.via_mega65 = self.via_mega65_seen = None
         try:
-            print("m65d: " + self.switch_core(target), flush=True)
+            print("m65d: " + self.switch_core_now(target), flush=True)   # the second half of this switch
         except OSError as e:                # monitor not there yet: try again on the next check
             self.via_mega65 = (target, deadline)
             self.via_mega65_seen = now
@@ -678,10 +991,13 @@ class Daemon:
             b["frames_per_s"] = ((b["frames"] - a["frames"]) & 0xFF) * 5
             b["bt_clk_mhz"] = round(((b["clk64k"] - a["clk64k"]) & 0xFFFF) * 65536 * 5 / 1e6, 1)
             return "ok " + " ".join("%s=%s" % kv for kv in b.items())
+        asked = target
+        if target == "core":                    # the running core's own picture (any core)
+            target = "mega65"
         if target == "toggle":
             target = "mega65" if self.inp.linux_focus else "linux"
         if target not in ("linux", "mega65"):
-            return "err view linux|mega65|toggle|rise|fall|diag"
+            return "err view linux|core|mega65|toggle|rise|fall|diag"
         self.kbdmap_close("view " + target)
         if target == "linux":
             core = self.br.core_id()
@@ -689,7 +1005,7 @@ class Daemon:
             if core not in self.LINUX_PICTURE_CORES:
                 # the keyboard would go to Linux while the HDMI output keeps the core's picture
                 # (the user sees a dead keyboard): refuse, picture and keyboard stay with the core
-                msg = "err no Linux picture in the %s core (only the MEGA65 bitstream has linux_fb); " \
+                msg = "err no Linux picture in the %s core (this bitstream has no linux_fb); " \
                       "keyboard stays with the core" % self.CORE_NAMES.get(core, core)
                 print("m65d: view linux refused: " + msg[4:], flush=True)
                 return msg
@@ -702,7 +1018,7 @@ class Daemon:
                 pass
         self.br.set_video((1 if target == "linux" else 0) | getattr(self, "vid_edge", 0))
         self.inp.set_linux_focus(target == "linux")
-        return "ok view " + target
+        return "ok view " + (asked if asked in ("core", "mega65", "linux") else target)
 
     # ---- the keyboard map on the HDMI output: m65kbdmap.py (a child process) draws it into the
     # framebuffer and says "shown"; then the Linux picture is switched on, the keyboard stays with
@@ -745,6 +1061,8 @@ class Daemon:
             msg = "err no Linux picture in the %s core: no keyboard map on HDMI" % self.CORE_NAMES.get(core, core)
             print("m65d: kbdmap refused: " + msg[4:], flush=True)
             return msg
+        if core == 5:                           # the X16: one PC-shaped picture (renderer --core 5)
+            arg, order = "pc", ["pc"]
         args = [sys.executable, "-B", KBDMAP_SCRIPT, "--fb", KBDMAP_FB, "--wait", "stdin",
                 "--core", str(core), "--slot1", self.slot1, "--views", ",".join(order)] + list(KBDMAP_EXTRA)
         if self.inp.amiga:
@@ -952,6 +1270,74 @@ class Daemon:
             return "ok"
         cmd, rest = p[0].lower(), (p[1] if len(p) > 1 else "")
         a = rest.split()
+        if cmd == "caps":
+            # what this daemon supports (the browser viewer hides the rest)
+            return "ok caps " + " ".join([
+                "cores=" + ",".join(str(c) for c in sorted(self.CORE_NAMES)),
+                "linux_picture=" + ",".join(str(c) for c in sorted(self.LINUX_PICTURE_CORES)),
+                "x16card=" + ("ls,df,get,put,rm,mkdir" if m65x16card else "none"),
+                "x16upload=" + (m65x16card.UPLOAD if m65x16card else "none"),
+                "x16prg=%d" % self.x16_feature("prg"), "x16keys=type,key,keys,pckeys", "pckeys=5",
+                "x16nmi=%d" % self.x16_feature("nmi"), "x16pads=1",
+                "x16nvram=1", "x16peek=%d" % self.x16_feature("peek"), "x16state=1", "x16keylog=1",
+                "x16cardpath=rest"])
+        if cmd == "x16peek":
+            # x16peek ADDR [N]: N (1..256, default 1) bytes of low RAM from ADDR (hex: $037B, 0x037B,
+            # 037B), read from the core's shadow of low RAM: the machine is not touched
+            if self.core != m65x16.X16_CORE_ID:
+                return "err x16peek: not on this core"
+            try:
+                addr = m65x16.parse_addr(a[0]) if a else None
+                if addr is None:
+                    raise ValueError("x16peek ADDR [N]")
+                n = int(a[1]) if len(a) > 1 else 1
+                data = self.x16.peek(addr, n)
+            except (ValueError, RuntimeError) as e:
+                return "err x16peek: %s" % e
+            return "ok x16peek $%04X %d %s" % (addr, n, data.hex())
+        if cmd == "x16state":
+            # norom / reset / halted / input (the screen editor waits for a line) / running / unknown
+            if self.core != m65x16.X16_CORE_ID:
+                return "ok x16state off (core %s)" % self.CORE_NAMES.get(self.core, self.core)
+            try:
+                state, detail = self.x16.state()
+            except (ValueError, RuntimeError) as e:
+                return "err x16state: %s" % e
+            return "ok x16state %s (%s)" % (state, detail)
+        if cmd == "x16keylog":
+            # the last 32 IBM key numbers sent to core 5: JSON [{"t", "code", "key", "up", "src"}]
+            import json as _json
+            log = [{"t": round(t, 3), "code": c, "key": c & 0x7F, "up": bool(c & 0x80), "src": src}
+                   for t, c, src in list(self.x16.keylog)]
+            return "ok " + _json.dumps(log, separators=(",", ":"))
+        if cmd == "x16prg":
+            # x16prg NAME [run]: /run/m65/upload/NAME into the X16's RAM (CPU halted, no card), then
+            # RUN typed for a BASIC program at $0801, or SYS <address> for another load address
+            if self.core != m65x16.X16_CORE_ID:
+                return "err x16prg: not on this core"
+            st = self.x16.status()
+            if not st or st.get("ver", 0) < 3:
+                return "err x16prg: this X16 bitstream has no RAM write port (status version < 3)"
+            if not a or "/" in a[0] or a[0].startswith("."):
+                return "err x16prg NAME [run]"
+            up = m65x16card.UPLOAD if m65x16card else "/run/m65/upload"
+            try:
+                prg = open(os.path.join(up, a[0]), "rb").read()
+                la = self.x16.load_prg(prg)
+            except (OSError, ValueError, RuntimeError) as e:
+                return "err x16prg: %s" % e
+            run = len(a) > 1 and a[1] == "run"
+            if run:
+                self.x16_queue_chars("run\n" if la == m65x16.BASIC_START else "sys %d\n" % la)
+            print("m65d: x16prg %s: %d bytes at $%04X%s" % (a[0], len(prg) - 2, la, ", started" if run else ""),
+                  flush=True)
+            return "ok x16prg %s %d bytes at $%04X%s" % (a[0], len(prg) - 2, la, "; started" if run else "")
+        if cmd == "x16card":
+            if not m65x16card:
+                return "err x16card: m65x16card.py / x16part.py not installed"
+            card = os.environ.get("M65_CARD", "")
+            # package 4: the rest of the line, so names with blanks work ("get MY GAME.PRG")
+            return m65x16card.command(card, rest, self.x16_hold, lambda: self.core == m65x16.X16_CORE_ID)
         if cmd == "status":
             st = self.br.status()
             return ("ok " + " ".join("%s=%s" % kv for kv in st.items()) + " " + self.io_stats()
@@ -1063,6 +1449,54 @@ class Daemon:
                     self.inp.script_buttons = int(a[2], 0)
             self.input_dirty = True
             return "ok pots %s" % " ".join("%02x" % p for p in self.inp.pots())
+        if cmd == "pckeys":
+            # pckeys <code,code,...> (or none): the held PC keys as Linux key codes in press order
+            # (the browser viewer on core 5; no MEGA65 matrix in between)
+            if self.core != m65x16.X16_CORE_ID:
+                return "err pckeys: not on this core"
+            try:
+                codes = [int(x) for x in rest.replace(",", " ").split()]
+            except ValueError:
+                return "err pckeys <linux key codes>"
+            self.x16_pckeys(codes)
+            return "ok"
+        if cmd == "keys" and self.core == m65x16.X16_CORE_ID:
+            cols = [int(v, 16) for v in a[:9]] + [0] * (9 - len(a[:9]))
+            self.x16_keys_state(cols, int(a[9], 16) if len(a) > 9 else 0)
+            return "ok"
+        if cmd == "key" and self.core == m65x16.X16_CORE_ID:
+            hold = int(a[1]) / 1000.0 if len(a) > 1 else 0.06
+            name = a[0]
+            if name.upper() in self.X16_KEYNAMES:
+                k = self.X16_KEYNAMES[name.upper()]
+                t = time.time()
+                self.x16q += [(t, [k]), (t + hold, [k | 0x80])]
+                return "ok"
+            if len(name) == 1 and name in m65input.US_CHARS:
+                self.x16_queue_chars(name, hold=hold)
+                return "ok"
+            try:
+                combo = key_combo(name)
+            except KeyError:
+                return "err no key for %r" % name
+            inv = self.x16_matrix_map()
+            if any(p not in inv for p in combo):
+                return "err no X16 key for %r" % name
+            press = [m65x16.ibm_key(inv[p], True) for p in combo]
+            t = time.time()
+            self.x16q += [(t, press), (t + hold, [k | 0x80 for k in reversed(press)])]
+            return "ok"
+        if cmd in ("type", "typecase") and self.core == m65x16.X16_CORE_ID:
+            # the X16 core: US-layout keys as the SMC sends them (PETSCII upper case from unshifted
+            # letters, as on a real X16 at its READY prompt; typecase: capitals with Shift)
+            text = rest.replace("\\n", "\n")
+            if cmd == "type":
+                text = "".join(ch.lower() if ch.isalpha() else ch for ch in text)
+            bad = [ch for ch in text if ch not in m65input.US_CHARS]
+            if bad:
+                return "err no key for %r" % bad[0]
+            self.x16_queue_chars(text)
+            return "ok %d keys" % len(text)
         if cmd == "keys":
             self.cols = [int(v, 16) for v in a[:9]] + [0] * (9 - len(a[:9]))
             # optional 10th value: the dedicated cursor keys, 10 = up, 20 = left (INPUT ctrl b4 / b5)
@@ -1123,6 +1557,10 @@ class Daemon:
             self.input_dirty = True
             self.reset_until = 0.0
         self.run_keys(now)
+        if self.core == m65x16.X16_CORE_ID and getattr(self, "x16_pc_repeat", None):
+            self.x16_pc_typematic(now)
+        if self.x16q:
+            self.x16_run_keys(now)
         if self.util_alt_until and now >= self.util_alt_until:
             self.util_alt_until = 0.0
             self.input_dirty = True
@@ -1152,7 +1590,12 @@ class Daemon:
                 self.last_down = down
             self.lx_check(c, reconf)
             self.via_mega65_step(c, now)
+            if c is not None:
+                self.core_switch_step(c)
+            if c == m65x16.X16_CORE_ID:
+                self.x16_step(now)
             if c is not None and c != self.core:
+                self.x16_pc_order, self.x16_pc_repeat = [], None      # the viewer's pckeys set
                 if self.core is not None:
                     self.kbdmap_close("core change")
                 self.core = c

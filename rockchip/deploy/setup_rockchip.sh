@@ -19,7 +19,9 @@
 #    HDMI off.  check compares the installed .dtbo with the repo and the live display state.
 # Both: /root/m65/m65d.env gets M65_PLUG_HOST=$M65_PLUG_HOST (default 192.168.1.133:4530, the PC
 # that runs scripts/plugd.py; M65_PLUG_HOST= (empty) = no plugd, the line is removed); other lines
-# in m65d.env are kept.
+# in m65d.env are kept: the rig's own settings (README), e.g. M65_SLOT1, M65_CARD, M65_ETHREMOTE and the
+# X16 core's M65_X16_PART / M65_X16_IMAGE / M65_X16_ROM (the ROM file in $DEST/x16 is the user's, never
+# copied by this script).
 # Event logs: m65io / m65d write to /run/m65 (RAM, tmpfiles-m65.conf); /root/m65/m65io.log and
 # m65d.log are links to them.  install removes old log files from $DEST and the persistent journal
 # files of the image's first boots (/var/log/journal; journald is volatile, journald-m65.conf);
@@ -42,6 +44,7 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)            # .../rockchip
 DEST=/root/m65
 # files deployed to /root/m65 (everything the service and the PC-side tools call)
 FILES="m65d_restart.sh m65d_stop.sh m65_bootreset.py m65io.c m65d.py m65input.py m65kbdmap.py m65flash.py
+       m65x16.py m65x16card.py x16/x16part.py
        uinput_test.py input_bench.py input_selftest.py linktest.py usbtest.sh
        m65run lxshell/lxcore/__init__.py
        lxshell/lxcore/bus.py lxshell/lxcore/display.py lxshell/lxcore/keys.py lxshell/lxcore/menu.py
@@ -198,6 +201,7 @@ check() {
     echo DEFTGT \$(systemctl get-default);
     echo SPIDEV \$(ls /dev/spidev3.0 2>/dev/null) \$(python3 -c 'import spidev; print(\"py-ok\")' 2>/dev/null);
     echo GCC \$(command -v gcc);
+    echo MTOOLS \$(command -v mcopy);
     for f in $(for e in $IDE; do printf '%s ' ${e#*:}; done); do echo IDE \$(md5sum 2>/dev/null < \$f | cut -d' ' -f1) \$f; done;
     echo CA65 \$(ca65 --version 2>&1 | head -1);
     echo LLVMMOS \$(/opt/llvm-mos/bin/clang --version 2>/dev/null | head -1);
@@ -310,6 +314,8 @@ check() {
     || { echo "DIFF  persistent journal: files, open: $(echo "$out" | sed -n 's/^PJOURNAL *//p') (want 0 0)"; bad=1; }
   case "$(echo "$out" | awk '/^DEFTGT/{print $2}')" in graphical.target) echo "WARN  default target graphical (desktop)";; esac
   echo "$out" | grep -q "^GCC /" && echo "ok    gcc" || { echo "DIFF  gcc missing (apt install gcc)"; bad=1; }
+  # m65d x16card (the X16 core's card) writes through mtools
+  echo "$out" | grep -q "^MTOOLS /" && echo "ok    mtools" || echo "WARN  mtools missing (apt install mtools; m65d x16card needs it)"
   # m65d voids Ctrl+Alt+Insert in the console keymap with loadkeys when the picture goes to Linux
   echo "$out" | grep -q "^LOADKEYS /" && echo "ok    loadkeys" || { echo "DIFF  loadkeys missing (apt install kbd)"; bad=1; }
   echo "info  SPI rate: $(echo "$out" | sed -n 's/^IOHZ *//p') (m65d.env M65IO_HZ / what m65io uses now; m65d follows m65io)"

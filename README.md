@@ -373,7 +373,7 @@ MEGA65's picture on the same HDMI output, and the USB keyboard follows the pictu
 | | |
 |---|---|
 | **Ctrl+Alt+Insert** | toggle Linux / MEGA65 (picture and keyboard) |
-| `m65ctl view linux\|mega65\|toggle` | the same from a script (TCP 4511 on the Rockchip) |
+| `m65ctl view linux\|mega65\|core\|toggle` | the same from a script (TCP 4511 on the Rockchip; `core` = the running core's picture) |
 | **F5 in vim** (`make run` → `m65run`) | build, load, start on the MEGA65, then switch to it |
 
 Typical loop: edit in vim on the Linux picture, F5, the program runs on the MEGA65 picture with
@@ -485,6 +485,8 @@ scripts/sd_populate.sh  # copy system files + ROM + extra dirs into an existing 
 rockchip/m65d.py        # Rockchip daemon (root): SD server, monitor pipe :4510, control :4511
 rockchip/m65d_restart.sh, rockchip/m65d_stop.sh
 rockchip/m65input.py    # USB keyboard/gamepad/1351-mouse bridge (imported by m65d.py); uinput_test.py = virtual devices
+rockchip/m65kbdmap.py   # the USB keyboard map as a picture (m65d kbdmap / Ctrl+Alt+K; --out FILE.png on a PC)
+rockchip/m65x16.py, rockchip/m65x16card.py, rockchip/x16/x16part.py   # X16-compatible core (core id 5)
 rockchip/m65flash.py    # configuration flash: id | backup | write <slot> <bit> | verify | boot <slot>
 rockchip/m65d.service   # systemd (enabled): m65d, SCHED_FIFO, performance governor, Restart=always;
 rockchip/m65io.service  #   pulls in m65io (Restart=always; m65d_stop/m65d_restart.sh handle both)
@@ -1100,6 +1102,53 @@ That line changes the machine like RAM / chipset / CPU / IDE: the shell holds th
 cold boot.  A settings key the running menu does not have (e.g. "Fast 68020" under the older menu) is kept and
 written back, so the setting is in effect again under a bitstream that has the line.
 
+## X16-compatible core (core id 5): the module side
+
+The X16-compatible core is built outside this repository; on the module it is bridge core id **5**
+(`m65ctl core x16`, or flash slot 1 with `M65_SLOT1=x16`).  The daemons support it with
+`rockchip/m65x16.py` (bridge mailbox `0x90 CORE_PUT`, key numbers, packets), `rockchip/m65x16card.py`
+(file operations) and `rockchip/x16/x16part.py` (card partition tool):
+
+- **ROM:** `M65_X16_ROM` (default `/root/m65/x16/rom.bin`; your file, never in git) is loaded through
+  the bridge while the machine is held, whenever the core waits for a ROM (after configuration, after
+  an m65d restart).  The clock is set at every machine start and hourly once NTP is synchronised.
+- **NVRAM** (the clock chip's 64 bytes): preloaded from `M65_X16_NVRAM` (default
+  `/root/m65/x16/nvram.bin`) before the machine starts, written back only when it changed, at most
+  once per 10 s and after 3 s without a change.
+- **Power-off / reset requests** of the machine: a power-off shuts the module down like
+  Ctrl+Alt+End (`M65_X16_POWEROFF=poweroff`, the default; any other value only logs it).
+- **Input:** USB keys go to the core as PC key numbers (the X16 keyboard is a PC keyboard; Ctrl+Alt
+  hotkeys stay hotkeys), up to four USB pads as SNES pads (pad 1 = the first one plugged), the mouse
+  as PS/2 packets.  Scripted: `type` / `typecase` (US layout), `key NAME` (also `RUNSTOP` = Pause/Break,
+  `40/80`, `MENU`, `ESC`, F1..F12), `keys` (the MEGA65 matrix form decoded back to PC keys),
+  `pckeys CODE,...` (the PC keys held, Linux key codes in press order; 0.5 s / 30 per s repeat, Pause
+  never repeats), `mouse dx dy b`.
+- **Card:** m65io serves the card that belongs to the running core and decides again on every core
+  change.  For core 5, `M65_X16_PART=<1..4>` serves that MBR entry of the MEGA65's card as a window
+  (type `M65_X16_PART_TYPE`, default `da` "non-FS data", which HYPPO, the freezer and the X16's DOS
+  ignore; inside the card, no overlap); without a usable entry `M65_X16_IMAGE=<file>` is served whole,
+  and without either no card.  The MEGA65's card is never handed to core 5.  Refused writes are
+  answered with `SD_WNAK` on bitstreams with X16 interface version 4 or later (the X16's DOS reports
+  an error instead of hanging); `m65ctl status` shows `img=<device>#p<n>@<start>+<length>`, `wr_nak=`,
+  `x16_ifver=`.
+- `rockchip/x16/x16part.py shrink|addp3|format|fill|info|manifest|extract|undo` makes that partition
+  inside an existing MEGA65 card: shrinks p1 in place (no data moves), adds entry 3 (type `da`)
+  between p1 and the MEGA65 system partition, formats the X16's own FAT32 card in it (`mkfs.fat`)
+  and fills it (mtools).  Every writing step is a dry run without `--apply`, and saves each sector
+  it changes first (`--save DIR`, `undo`).
+- **Commands:** `x16card ls|df|get|put|rm|mkdir ...` (the X16's card through mtools; a write while
+  core 5 runs holds the machine in reset and restarts it; uploads come from `/run/m65/upload`, RAM),
+  `x16prg NAME [run]` (a PRG straight into RAM, X16 interface version 3 or later), `x16peek ADDR [N]`
+  (low RAM from the core's shadow, version 5), `x16state` (`input` = the screen editor waits for a
+  line, `running`, `halted`, `reset`, `norom`, `unknown`), `x16keylog` (the last 32 key numbers sent, JSON) and
+  `caps` (what this m65d supports, one line; the browser viewer reads it).
+- **Picture:** the X16 bitstream shows the Linux picture too (`view linux`, `kbdmap`: one PC-shaped
+  map with the X16's legends, read at run time from the ROM file).  `view core` = the running
+  core's own picture on every core.
+
+m65d also queues a `core` request that arrives while a switch is still in progress and applies it
+when the switch has finished (before, a `core slot1` 0.5 s after `core mega65` was lost).
+
 ## Standalone: both cores in flash, switched from the Rockchip
 
 No PC or JTAG is needed in normal use:
@@ -1112,8 +1161,8 @@ No PC or JTAG is needed in normal use:
 
 | USB keyboard (not passed to the core) | `m65ctl` | |
 |---|---|---|
-| Ctrl+Alt+F12 | `core toggle` | MEGA65 ⇄ the slot 1 core (C64 or Amiga) |
-| Ctrl+Alt+F1 / F2 | `core mega65` / `core slot1` | (`core c64` / `core amiga` name it; `M65_SLOT1` in m65d.env says which is there) |
+| Ctrl+Alt+F12 | `core toggle` | MEGA65 ⇄ the slot 1 core (C64, Amiga or X16) |
+| Ctrl+Alt+F1 / F2 | `core mega65` / `core slot1` | (`core c64` / `core amiga` / `core x16` name it; `M65_SLOT1` in m65d.env says which is there) |
 | Ctrl+Alt+Del | `reset` | reset the running core |
 | Ctrl+Alt+End | `poweroff` | shut the Rockchip down safely, then plugd cuts the smart plug (see below) |
 
