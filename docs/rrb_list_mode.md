@@ -1,10 +1,8 @@
 # RRB list mode (K325T extension, after upstream issue #747)
 
-Status: implemented and verified on the board (2026-11-08); demos in `scripts/demos/`. The list
-mode lead ("First raster line budget", step 1) is verified in simulation only, board test pending. Follows the text of
+Implemented in the K325T MEGA65 core; demos in `scripts/demos/`.  Follows
 [MEGA65/mega65-core#747](https://github.com/MEGA65/mega65-core/issues/747) ("Make RRB even more
-amazing") and its comments (relative GOTOX), plus #597 (flip per object). Our own encoding: if
-upstream implements #747 differently later, we switch to theirs.
+amazing") and its comments (relative GOTOX), plus #597 (flip per object), with our own encoding.
 
 ## Goal
 
@@ -302,7 +300,7 @@ finishes that idea in its own states instead of touching the skeleton.
 
 ## First raster line budget
 
-Step 1 of the TODO: objects must be complete on the first raster line of every character row.
+Requirement: objects must be complete on the first raster line of every character row.
 Measured before (bitstream 9719b5145, V400, 80 columns, fast RRB, 6 v2 objects): an object at
 X 10 that straddles two rows lost the badline of the lower row; at X 600 never; V200 hid it
 (two lines per glyph row); the v1 demo (12 entries per row) lost most rows on the left.
@@ -329,7 +327,7 @@ What the FSM spends after F (fast RRB, XCTL bit 4):
 | to the first token's dispatch | 9 |
 | badline: row fetch (`FetchScreenRamLine2`, one byte per cycle) | 1 + 2 x CHRCOUNT: **161** for 80 tokens |
 | list mode (bit 5 or 6): `ListWait` + start + `ListRun` exit | ~8 |
-| list mode: expansion (counter 10) | v2 scan ~7 + 1 per table object (13 for 6, 22 for 15 objects without a part in the row); per object part ~16-36 (1 part 36, 6 parts 128 -- the board measured 137 --, 15 parts 335, 30 parts 545; these are before step 4's expander speed-up: now 17 per one-glyph part, 13 for a two-row object's second part) |
+| list mode: expansion (counter 10) | v2 scan ~7 + 1 per table object (13 for 6, 22 for 15 objects without a part in the row); per object part ~16-36 (1 part 36, 6 parts 128 -- the board measured 137 --, 15 parts 335, 30 parts 545; these are before the expander speed-up: now 17 per one-glyph part, 13 for a two-row object's second part) |
 | per token: normal glyph, or GOTOX whose high byte bits 4..0 are 0 | 8 (without fast RRB a normal glyph waits for the painter: ~11; fast token path, bit 7: 6) |
 | per token: full-colour glyph (8 chip RAM reads) | 16 (fast token path: 4) |
 | per token: GOTOX with X >= 256 or the Y offset sign (high byte bits 4..0 /= 0) while FCLRHI/FCLRLO make that glyph number full colour | 16 (it takes the full-colour fetch path) |
@@ -474,7 +472,7 @@ per line, **4421** on a badline (+ the 493-cycle row fetch), against 2592.
   pixel cycle; FCM/NCM skip the painter's set-up state (done at dispatch). A GOTOX still waits
   for the painter to be idle (it moves the write position).
 - (b) 4 pixels per cycle was not needed: with (a) + (c) the painter (4 cycles per 8 FCM pixels)
-  is the limit for FCM, and the token rate matches it. (Step 7 added it anyway, for plain/NCM glyphs, GOTOX
+  is the limit for FCM, and the token rate matches it. (The 4 px painting adds it anyway, for plain/NCM glyphs, GOTOX
   pairs and object piles: XCTL2 bit 0, "4 px painting" below.)
 
 Gating: XCTL bit 7 together with bit 4, CHR16 text lines (not bitmap, not 8-bit characters, not
@@ -498,13 +496,13 @@ objects) in one row, V200, GHDL: that row's badline paints in **2073** cycles (r
 expansion 245, first object part at 1871), no late pixels; + the sprite fetch (~100) leaves
 ~420 of 2592 cycles.
 
-## 4 px painting (XCTL2 bit 0, step 7)
+## 4 px painting (XCTL2 bit 0)
 
 **XCTL2 `$FFD71F1`** (level 4: test `$FFD71FD` >= 4 first; read/write, cleared by reset; bits
 7..1 read 0 and are reserved). Bit 0
 works only together with XCTL bits 4 and 7 (fast RRB painting + fast token path); with bit 0
 off, or without bits 4 and 7, every picture and every cycle is as before (GHDL: the 71
-`run_viciv_lead.sh` scenarios with the bit off are byte-identical to step 6's outputs).
+`run_viciv_lead.sh` scenarios with the bit off are byte-identical to those of a build without it).
 
 What it changes (all of it gated by the bit):
 
@@ -651,7 +649,7 @@ background pixel of the screen colour shows), and every line runs to the full te
   painting. Measured in GHDL (`tb_viciv_lead`, V400, 48-token row of 24 GOTOX + 24 FCM, bits 4
   and 7, one-glyph full-colour objects all in row 10):
 
-  | objects | expansion | badline painting (counter 25) | other lines | plain parts | was (step 4) |
+  | objects | expansion | badline painting (counter 25) | other lines | plain parts | before the speed-up |
   |---|---|---|---|---|---|
   | 64 | 1258 | **1371** | 1151 | 1576 | 2350 |
   | 128 | 2346 | **2459** (one line, 2592) | 1983 | 2728 (DBLRR; loses badlines in one line) | lost line |
@@ -671,11 +669,11 @@ background pixel of the screen colour shows), and every line runs to the full te
 - Raster effects: with list mode on, paint-time registers take effect one raster line later
   (write them one line earlier), see "First raster line budget".
 - BRAM: the colour row buffer and the 2 KB list-row screen buffer cost no new block RAM
-  (build after step 5: 421.5 of 445 tiles, 63.2k LUTs, WNS +0.028 ns); the lead needs none.
+  (level 2 build: 421.5 of 445 tiles, 63.2k LUTs, WNS +0.028 ns); the lead needs none.
   Level 3: the table snapshot (1024 objects in three block RAMs by reader: X/Y/mask/height
   read by both the scan and the pass, 1 RAMB36; the collision fields, 1; the drawing fields,
   2) and the buckets (2048 x 10 bits, 1 RAMB36), replacing two LUT RAMs (the 512 x 64 table,
-  the 256 x 64 box RAM): build after step 6 425.5 of 445 tiles (+4), 69.2k LUTs, WNS +0.275 ns.
+  the 256 x 64 box RAM): level 3 build 425.5 of 445 tiles (+4), 69.2k LUTs, WNS +0.275 ns.
 
 ## Diagnostic counters
 
@@ -779,13 +777,7 @@ before 2592.
   circles), then the demos.
 - Regression: intro-disk demo run with the bit clear.
 
-## Demos
-
-- **BASIC 65**: N bouncing objects (full-colour 2x2 characters) driven by POKEs into the list
-  entries; the background row text stays untouched.
-- **B65 BASIC**: the same through its far-memory `?`/`!` operators (spec to the B65 subagent).
-
-## Things learned on the board
+## Hardware rules
 
 - **A raster line ends where its last glyph was painted.** The VIC-IV's
   `raster_buffer_max_write_address` follows the write position (it is not a maximum); the
