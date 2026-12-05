@@ -1,44 +1,33 @@
 #!/bin/bash
-# setup_rockchip.sh -- put the MEGA65/C64 bridge deployment onto a Luckfox Core3566 or a Radxa CM3,
-# or check one.  Runs on the PC, talks to the Rockchip over SSH (root key login).
+# setup_rockchip.sh -- install or check the bridge deployment on the Linux module in the K325T
+# carrier's CM4 socket (Radxa CM3 or Luckfox Core3566).  Runs on the PC; talks to the module as root
+# over SSH (key login).
 #
-#   rockchip/deploy/setup_rockchip.sh check   [root@HOST]   read-only: compare the board with the repo
-#   rockchip/deploy/setup_rockchip.sh install [root@HOST]   copy files, install + enable the service
+#   rockchip/deploy/setup_rockchip.sh check   [root@HOST]   read-only: compare the module with the repo
+#   rockchip/deploy/setup_rockchip.sh install [root@HOST]   copy, build, install, enable; safe to re-run
+#   rockchip/deploy/setup_rockchip.sh stage   DIR [radxa-cm3|luckfox]
+#           no SSH: write the files install puts on a module into DIR (DIR/root/m65, DIR/etc/..., ...),
+#           for comparisons; nothing is built, enabled or removed
 #
-# Default host: root@192.168.1.143.  Units: m65d.service (+ m65io.service), m65-bootreset.service.
-# The board is detected from /proc/device-tree/model:
-#  - Luckfox Core3566 (Debian 10, default): SPI3 via /boot/config.txt (spi3cs1=on = spi3-m1).  The boot
-#    partition (BT1120 + sdmmc2 DTB) is NOT written by this script -- see README.md "Rebuilding the
-#    Rockchip from scratch", step 2.
-#  - Radxa CM3 (Debian 12, "Radxa CM3 ..."): no config.txt; SPI3 = Radxa's overlay
-#    rk3568-spi3-m0-cs0-spidev in /boot/dtbo (enabled by renaming *.dtbo.disabled + u-boot-update ->
-#    fdtoverlays in extlinux.conf).  Packages it lacks (python3-spidev, python3-dev) are installed
-#    with apt, kbd too (m65d's loadkeys).  The Linux picture: rockchip/cm3/$M65_BT656.dts (default
-#    bt656-576p50; bt656-576i50 = the interlaced fallback) is compiled with dtc on the PC and
-#    installed as /boot/dtbo/<name>.dtbo (the other variant is removed); it turns the module's own
-#    HDMI off.  check compares the installed .dtbo with the repo and the live display state.
-# Both: /root/m65/m65d.env gets M65_PLUG_HOST=$M65_PLUG_HOST (default 192.168.1.133:4530, the PC
-# that runs scripts/plugd.py; M65_PLUG_HOST= (empty) = no plugd, the line is removed); other lines
-# in m65d.env are kept: the rig's own settings (README), e.g. M65_SLOT1, M65_CARD, M65_ETHREMOTE and the
-# X16 core's M65_X16_PART / M65_X16_IMAGE / M65_X16_ROM (the ROM file in $DEST/x16 is the user's, never
-# copied by this script).
-# Event logs: m65io / m65d write to /run/m65 (RAM, tmpfiles-m65.conf); /root/m65/m65io.log and
-# m65d.log are links to them.  install removes old log files from $DEST and the persistent journal
-# files of the image's first boots (/var/log/journal; journald is volatile, journald-m65.conf);
-# timesyncd-m65.conf stops timesyncd's 60 s clock-file stamp.
-# Radxa CM3: NetworkManager's state directory (DHCP lease rewritten at every renewal) is a tmpfs seeded
-# from /var/lib/m65-nm (m65-nm-ram.service + m65-nm-ram.sh; secret_key, NetworkManager.state and the
-# lease stay persistent there, changed files are copied back only at shutdown).  The Luckfox's network
-# stack is left as it is.
-# Radxa CM3: /tmp in RAM (tmp-m65.mount -> /etc/systemd/system/tmp.mount, 256 MB); the Luckfox keeps
-# its /tmp.
-# The Amiga shell's menu data files (rockchip/lxshell/menus/*.menu) go to $DEST/menus (install adds or
-# replaces them, keeps other files there); check compares them.
-# card.img is not created either (README "SD card image").  install does not restart anything;
-# reboot afterwards.
+# Default host: root@$M65_HOST, else root@192.168.1.143.
+# install never writes card images, ROM files, NVRAM files or bitstreams, and never replaces
+# $DEST/m65d.env: a module without one gets rockchip/m65d.env.example as m65d.env.  In m65d.env it
+# changes only the lines asked for:
+#   M65_PLUG_HOST=<host:port> install   the PC running scripts/plugd.py (safe power-off); empty: removed
+#   M65IO_HZ=<Hz> install               the bridge's requested SPI rate; empty: removed
+# Radxa CM3 options: M65_BT656=bt656-576i50 (interlaced picture overlay), M65_SPI_RSD=<ns> (SPI3 receive
+# sample delay: 5 for M65IO_HZ=50000000), M65_HDD=1 (Amiga hard disk SPI + m65hdd.service).
+# The module is detected from /proc/device-tree/model:
+#  - Radxa CM3 (Debian 12): Radxa's SPI3 overlay and the BT.656 picture overlay (rockchip/cm3/, compiled
+#    with dtc on the PC) in /boot/dtbo; missing packages via apt; NetworkManager state and /tmp in RAM;
+#    image services a headless module does not need are disabled; heartbeat LEDs off.
+#  - Luckfox Core3566 (Debian 10): SPI3 via /boot/config.txt.  Its boot partition (BT1120 DTB) is not
+#    written here: rockchip/boot_dtb/README.md.
+# Logs and stats are in RAM (/run/m65, /run/m65io.stats), the journal is volatile.  install restarts
+# nothing: reboot afterwards (or sh /root/m65/m65d_restart.sh).
 set -u
 MODE=${1:-check}
-HOST=${2:-root@192.168.1.143}
+HOST=${2:-root@${M65_HOST:-192.168.1.143}}
 TZ=${M65_TZ:-Europe/Bratislava}                    # the MEGA65's RTC is set in local time
 HERE=$(cd "$(dirname "$0")/.." && pwd)            # .../rockchip
 DEST=/root/m65
@@ -50,7 +39,7 @@ FILES="m65d_restart.sh m65d_stop.sh m65_bootreset.py m65io.c m65d.py m65input.py
        lxshell/lxcore/bus.py lxshell/lxcore/display.py lxshell/lxcore/keys.py lxshell/lxcore/menu.py
        lxshell/lxcore/browser.py lxshell/lxcore/pages.py lxshell/lxcore/settings.py
        lxshell/lxcore/runner.py lxshell/lxcore/fatimg.py lxshell/lxamiga/__init__.py
-       lxshell/lxamiga/m2m.py lxshell/lxamiga/shell.py lxshell/lxamiga/machine.py"
+       lxshell/lxamiga/m2m.py lxshell/lxamiga/shell.py lxshell/lxamiga/machine.py m65d.env.example"
 UNITS="m65d.service m65io.service m65-bootreset.service"
 # the Amiga shell's screen presets: the AExp project's two ready-made aexp_screen.cfg files, taken from
 # the core repo (like hddsrv's sources); used when the Amiga directory holds no aexp_screen.cfg, chosen
@@ -115,8 +104,12 @@ RADXA_VIDEO_PINS="140 118 119 120 121 122 123 124 125"
 # Radxa CM3: the BT.656 overlay (rockchip/cm3/<name>.dts) and its byte clock (VOP dclk = 2x pixel clock)
 RADXA_VIDEO_OVL=${M65_BT656:-bt656-576p50}
 case "$RADXA_VIDEO_OVL" in bt656-576i50) RADXA_DCLK=27000000;; *) RADXA_DCLK=54000000;; esac
-# Ctrl+Alt+End power-off: plugd on the PC with the smart plug (README "Real-time clock and safe power-off")
-PLUG_HOST=${M65_PLUG_HOST-192.168.1.133:4530}
+# Ctrl+Alt+End power-off through plugd on the PC with the smart plug (optional): M65_PLUG_HOST=<host:port>
+# install writes it into m65d.env, M65_PLUG_HOST= (empty) removes it; unset = left as it is
+PLUG_SET=${M65_PLUG_HOST+set}
+PLUG_HOST=${M65_PLUG_HOST-}
+# Radxa CM3: heartbeat LEDs off (systemd-tmpfiles)
+RADXA_LEDS=tmpfiles-m65-leds.conf
 # the bridge's SPI rate for m65io (m65d follows it): M65IO_HZ=<Hz> install writes it into m65d.env,
 # M65IO_HZ= (empty) removes it (default 40000000 = 33 MHz on the wire); unset = left as it is
 IO_HZ_SET=${M65IO_HZ+set}
@@ -202,6 +195,18 @@ check() {
     echo SPIDEV \$(ls /dev/spidev3.0 2>/dev/null) \$(python3 -c 'import spidev; print(\"py-ok\")' 2>/dev/null);
     echo GCC \$(command -v gcc);
     echo MTOOLS \$(command -v mcopy);
+    echo MKFSFAT \$(command -v mkfs.fat);
+    echo PYTHON \$(python3 -c 'import sys; print(\"%d.%d\" % sys.version_info[:2])' 2>/dev/null);
+    echo LEDS \$(md5sum 2>/dev/null < /etc/tmpfiles.d/m65-leds.conf | cut -d' ' -f1);
+    echo MHUNIT \$(md5sum 2>/dev/null < /etc/systemd/system/m65hdd.service | cut -d' ' -f1);
+    echo EFILE \$([ -f $DEST/m65d.env ] && echo present);
+    set -a; [ -f $DEST/m65d.env ] && . $DEST/m65d.env; set +a;
+    echo EKEYS slot1=\${M65_SLOT1:-c64} card=\${M65_CARD:-image} x16part=\${M65_X16_PART:-none};
+    echo CARDDEV \$([ -n \"\${M65_CARD:-}\" ] && [ -b \"\${M65_CARD:-}\" ] && echo present);
+    echo X16ROM \$(stat -c %s \"\${M65_X16_ROM:-$DEST/x16/rom.bin}\" 2>/dev/null);
+    echo X16PTYPE \$([ -n \"\${M65_X16_PART:-}\" ] && [ -b \"\${M65_CARD:-}\" ] && python3 -c 'import sys; m = open(sys.argv[1], \"rb\").read(512); n = int(sys.argv[2]); print(\"%02x\" % m[446 + 16 * (n - 1) + 4] if m[510:] == bytes((0x55, 0xAA)) else \"nombr\")' \"\$M65_CARD\" \"\$M65_X16_PART\" 2>/dev/null);
+    echo KICK \$(stat -L -c %s \"\${M65_AMIGA_DIR:-$DEST/amiga}/kick.rom\" 2>/dev/null);
+    echo RUNCORE \$(python3 -c 'import socket; s = socket.create_connection((\"127.0.0.1\", 4511), 3); s.sendall(b\"core\\n\"); print(s.recv(200).decode().strip())' 2>/dev/null | tr ' ' _);
     for f in $(for e in $IDE; do printf '%s ' ${e#*:}; done); do echo IDE \$(md5sum 2>/dev/null < \$f | cut -d' ' -f1) \$f; done;
     echo CA65 \$(ca65 --version 2>&1 | head -1);
     echo LLVMMOS \$(/opt/llvm-mos/bin/clang --version 2>/dev/null | head -1);
@@ -316,15 +321,51 @@ check() {
   echo "$out" | grep -q "^GCC /" && echo "ok    gcc" || { echo "DIFF  gcc missing (apt install gcc)"; bad=1; }
   # m65d x16card (the X16 core's card) writes through mtools
   echo "$out" | grep -q "^MTOOLS /" && echo "ok    mtools" || echo "WARN  mtools missing (apt install mtools; m65d x16card needs it)"
+  echo "$out" | grep -q "^MKFSFAT /" && echo "ok    dosfstools" || echo "WARN  mkfs.fat missing (apt install dosfstools; x16part.py format needs it)"
+  echo "info  python3 $(echo "$out" | awk '/^PYTHON/{print $2}')"
+  if [ $B = radxa-cm3 ]; then
+    [ "$(echo "$out" | awk '/^LEDS/{print $2}')" = "$(md5l "$HERE/$RADXA_LEDS")" ] && echo "ok    /etc/tmpfiles.d/m65-leds.conf" \
+      || { echo "DIFF  /etc/tmpfiles.d/m65-leds.conf"; bad=1; }
+  fi
+  local hu; hu=$(echo "$out" | awk '/^MHUNIT/{print $2}')
+  if [ -n "$hu" ]; then [ "$hu" = "$(md5l "$HERE/m65hdd.service")" ] && echo "ok    m65hdd.service" \
+    || { echo "DIFF  m65hdd.service content"; bad=1; }; fi
   # m65d voids Ctrl+Alt+Insert in the console keymap with loadkeys when the picture goes to Linux
   echo "$out" | grep -q "^LOADKEYS /" && echo "ok    loadkeys" || { echo "DIFF  loadkeys missing (apt install kbd)"; bad=1; }
   echo "info  SPI rate: $(echo "$out" | sed -n 's/^IOHZ *//p') (m65d.env M65IO_HZ / what m65io uses now; m65d follows m65io)"
   local env; env=$(echo "$out" | sed -n 's/^ENV *//p')
-  if [ -n "$PLUG_HOST" ]; then
+  if [ -z "$PLUG_SET" ]; then
+    echo "info  power plug hook: ${env:-none} (M65_PLUG_HOST=<host:port> install sets it)"
+  elif [ -n "$PLUG_HOST" ]; then
     [ "$env" = "M65_PLUG_HOST=$PLUG_HOST" ] && echo "ok    $DEST/m65d.env $env (plugd)" \
       || { echo "DIFF  $DEST/m65d.env '${env:-no M65_PLUG_HOST}' (want M65_PLUG_HOST=$PLUG_HOST)"; bad=1; }
   else
     [ -z "$env" ] && echo "ok    no plugd (M65_PLUG_HOST empty)" || { echo "DIFF  $DEST/m65d.env has '$env' (want none)"; bad=1; }
+  fi
+  # m65d.env and the user's own data (never installed by this script)
+  [ "$(echo "$out" | awk '/^EFILE/{print $2}')" = present ] && echo "ok    $DEST/m65d.env present" \
+    || { echo "DIFF  $DEST/m65d.env missing (install copies m65d.env.example)"; bad=1; }
+  local keys slot1 cardk x16p; keys=$(echo "$out" | sed -n 's/^EKEYS *//p')
+  slot1=$(echo "$keys" | sed -n 's/.*slot1=\([^ ]*\).*/\1/p'); cardk=$(echo "$keys" | sed -n 's/.*card=\([^ ]*\).*/\1/p')
+  x16p=$(echo "$keys" | sed -n 's/.*x16part=\([^ ]*\).*/\1/p')
+  echo "info  m65d.env: $keys"
+  echo "info  running core: $(echo "$out" | sed -n 's/^RUNCORE *//p' | tr _ ' ')"
+  if [ "$cardk" != image ]; then
+    [ "$(echo "$out" | awk '/^CARDDEV/{print $2}')" = present ] && echo "ok    M65_CARD $cardk present (user data)" \
+      || echo "WARN  M65_CARD $cardk is not a block device: m65io serves $DEST/card.img instead"
+  fi
+  if [ "$slot1" = x16 ] || [ "$x16p" != none ]; then
+    local xr; xr=$(echo "$out" | awk '/^X16ROM/{print $2}')
+    [ -n "$xr" ] && echo "ok    X16 ROM file, $xr bytes (user data)" || { echo "DIFF  X16 ROM file missing (M65_X16_ROM, default $DEST/x16/rom.bin; user data)"; bad=1; }
+  fi
+  if [ "$x16p" != none ]; then
+    local pt; pt=$(echo "$out" | awk '/^X16PTYPE/{print $2}')
+    [ "$pt" = da ] && echo "ok    card MBR entry $x16p has type da (the X16's card)" \
+      || echo "WARN  card MBR entry $x16p: type '${pt:-?}', not da: core 5 gets M65_X16_IMAGE or no card (README: X16 partition)"
+  fi
+  if [ "$slot1" = amiga ]; then
+    [ -n "$(echo "$out" | awk '/^KICK/{print $2}')" ] && echo "ok    Amiga kick.rom (user data)" \
+      || echo "WARN  no kick.rom in the Amiga directory (your own Kickstart; user data)"
   fi
   local e
   for e in $IDE; do
@@ -341,8 +382,10 @@ check() {
   # must not reboot the Rockchip
   [ "$(echo "$out" | awk '/^CAD /{print $2}')" = "masked" ] && echo "ok    ctrl-alt-del.target masked" \
     || { echo "DIFF  ctrl-alt-del.target not masked"; bad=1; }
-  local card; card=$(echo "$out" | awk '/^CARD/{print $2}')
-  [ -n "$card" ] && echo "ok    card.img $((card / 1048576)) MB" || { echo "DIFF  $DEST/card.img missing (README: SD card image)"; bad=1; }
+  local card; card=$(echo "$out" | awk '$1=="CARD" {print $2}')
+  if [ -n "$card" ]; then echo "ok    card.img $((card / 1048576)) MB (user data)"
+  elif [ "$(echo "$out" | awk '/^CARDDEV/{print $2}')" = present ]; then echo "ok    no card.img; the card device is served (user data)"
+  else echo "DIFF  no MEGA65 card: neither $DEST/card.img nor M65_CARD (user data, README)"; bad=1; fi
   [ $bad = 0 ] && echo "== $HOST matches the repo" || echo "== $HOST differs (see DIFF lines)"
   return $bad
 }
@@ -375,22 +418,24 @@ install() {
          { mountpoint -q /var/lib/NetworkManager || [ -d /var/lib/m65-nm ] ||
            { mkdir -m 700 /var/lib/m65-nm && cp -a /var/lib/NetworkManager/. /var/lib/m65-nm/ && echo 'NetworkManager state seeded to /var/lib/m65-nm (tmpfs after the reboot)'; }; } &&
          install -m 644 $RADXA_TMP_UNIT /etc/systemd/system/tmp.mount &&
+         install -m 644 $RADXA_LEDS /etc/tmpfiles.d/m65-leds.conf && { systemd-tmpfiles --create /etc/tmpfiles.d/m65-leds.conf 2>/dev/null; true; } &&
          systemctl daemon-reload && systemctl enable -q $RADXA_NMRAM_UNIT tmp.mount &&
          { [ \"\$(grep -m1 fdtoverlays /boot/extlinux/extlinux.conf | tr ' ' '\\n' | grep '^/boot/dtbo/' | sort)\" = \"\$(ls /boot/dtbo/*.dtbo | sort)\" ] ||
            { u-boot-update >/dev/null 2>&1 && echo 'extlinux.conf: overlay list updated'; }; } &&
          grep -q '/$RADXA_SPI_OVL.dtbo' /boot/extlinux/extlinux.conf && grep -q '/$RADXA_VIDEO_OVL.dtbo' /boot/extlinux/extlinux.conf &&
          { systemctl disable --now $(echo $RADXA_OFF) >/dev/null 2>&1; true; }"
   fi
-  # m65d.env: only the M65_PLUG_HOST line is ours
-  local penv="{ grep -v '^M65_PLUG_HOST=' m65d.env 2>/dev/null; [ -z '$PLUG_HOST' ] || echo 'M65_PLUG_HOST=$PLUG_HOST'; } > m65d.env.new && mv m65d.env.new m65d.env && { [ -s m65d.env ] || rm m65d.env; }"
-  [ -z "$IO_HZ_SET" ] || penv="$penv && { grep -v '^M65IO_HZ=' m65d.env 2>/dev/null; [ -z '$IO_HZ' ] || echo 'M65IO_HZ=$IO_HZ'; } > m65d.env.new && mv m65d.env.new m65d.env && { [ -s m65d.env ] || rm m65d.env; }"
+  # m65d.env: the template when there is none; then only the lines asked for
+  local penv="{ [ -e m65d.env ] || { cp m65d.env.example m65d.env && echo 'm65d.env created from m65d.env.example: edit it'; }; }"
+  [ -z "$PLUG_SET" ] || penv="$penv && { grep -v '^M65_PLUG_HOST=' m65d.env; [ -z '$PLUG_HOST' ] || echo 'M65_PLUG_HOST=$PLUG_HOST'; } > m65d.env.new && mv m65d.env.new m65d.env"
+  [ -z "$IO_HZ_SET" ] || penv="$penv && { grep -v '^M65IO_HZ=' m65d.env; [ -z '$IO_HZ' ] || echo 'M65IO_HZ=$IO_HZ'; } > m65d.env.new && mv m65d.env.new m65d.env"
   echo "copying to $HOST:$DEST"
-  tar -C "$HERE" -cf - $FILES $UNITS deploy/config.txt ide m65-safe.shutdown journald-m65.conf tmpfiles-m65.conf timesyncd-m65.conf m65-nm-ram.sh $RADXA_NMRAM_UNIT $RADXA_TMP_UNIT $vtar | \
+  tar -C "$HERE" -cf - $FILES $UNITS deploy/config.txt ide m65-safe.shutdown journald-m65.conf tmpfiles-m65.conf timesyncd-m65.conf m65-nm-ram.sh $RADXA_NMRAM_UNIT $RADXA_TMP_UNIT $RADXA_LEDS $vtar | \
     rsh "mkdir -p $DEST && tar -C $DEST -xf - && cd $DEST && chmod 644 $(echo $FILES) && rm -f /usr/local/bin/m65run && install -m 755 m65run /usr/local/bin/m65run && rm -f m65io &&
          for u in $UNITS; do install -m 644 \$u /etc/systemd/system/\$u && rm \$u || exit 1; done &&
          $spi && $penv &&
          rm -r deploy && gcc -O2 -Wall -o m65io m65io.c &&
-         for e in $(echo $IDE); do install -D -m \$(case \${e#*:} in /usr/local/bin/*|*.shutdown) echo 755;; *) echo 644;; esac) \${e%%:*} \${e#*:} || exit 1; done && rm -r ide m65-safe.shutdown journald-m65.conf tmpfiles-m65.conf timesyncd-m65.conf m65-nm-ram.sh $RADXA_NMRAM_UNIT $RADXA_TMP_UNIT &&
+         for e in $(echo $IDE); do install -D -m \$(case \${e#*:} in /usr/local/bin/*|*.shutdown) echo 755;; *) echo 644;; esac) \${e%%:*} \${e#*:} || exit 1; done && rm -r ide m65-safe.shutdown journald-m65.conf tmpfiles-m65.conf timesyncd-m65.conf m65-nm-ram.sh $RADXA_NMRAM_UNIT $RADXA_TMP_UNIT && rm -f $RADXA_LEDS &&
          { systemctl try-restart systemd-timesyncd 2>/dev/null; true; } &&
          systemctl restart systemd-journald && rm -rf /var/log/journal/* &&
          systemd-tmpfiles --create /etc/tmpfiles.d/m65-run.conf &&
@@ -421,8 +466,38 @@ install() {
   echo "installed; m65io built.  Reboot the Rockchip (or: ssh ... sh $DEST/m65d_restart.sh), then: $0 check $HOST"
 }
 
+# the files install puts on a module, written below $1 (no SSH, nothing built or enabled): the same
+# lists as install, for comparisons with a module (README "Replicate")
+stage() {
+  local R=$1 B=${2:-radxa-cm3} e u
+  case "$R" in ""|/*/..*|*/../*) echo "stage DIR [radxa-cm3|luckfox]"; exit 1;; esac
+  mkdir -p "$R" && [ "$(cd "$R" && pwd -P)" != / ] || { echo "stage: refusing $R"; exit 1; }
+  mkdir -p "$R$DEST" "$R/etc/systemd/system" "$R$MENU_DIR"
+  tar -C "$HERE" -cf - $FILES | tar -C "$R$DEST" -xf -
+  [ -e "$R$DEST/m65d.env" ] || cp "$HERE/m65d.env.example" "$R$DEST/m65d.env"
+  command install -D -m 755 "$HERE/m65run" "$R/usr/local/bin/m65run"
+  for u in $UNITS; do command install -m 644 "$HERE/$u" "$R/etc/systemd/system/$u"; done
+  for e in $IDE; do command install -D -m 644 "$HERE/${e%%:*}" "$R${e#*:}"; done
+  for e in $MENUS; do command install -m 644 "$HERE/lxshell/menus/$e" "$R$MENU_DIR/$e"; done
+  if [ "$B" = radxa-cm3 ]; then
+    command install -D -m 755 "$HERE/m65-nm-ram.sh" "$R$RADXA_NMRAM_SH"
+    command install -m 644 "$HERE/$RADXA_NMRAM_UNIT" "$R/etc/systemd/system/$RADXA_NMRAM_UNIT"
+    command install -m 644 "$HERE/$RADXA_TMP_UNIT" "$R/etc/systemd/system/tmp.mount"
+    command install -D -m 644 "$HERE/$RADXA_LEDS" "$R/etc/tmpfiles.d/m65-leds.conf"
+    dtbo_build; command install -D -m 644 "$DTBO_TMP/$RADXA_VIDEO_OVL.dtbo" "$R/boot/dtbo/$RADXA_VIDEO_OVL.dtbo"
+    if [ "${M65_HDD:-0}" = 1 ]; then
+      command install -D -m 644 "$HERE/hdd/m65hdd.py" "$R$DEST/hdd/m65hdd.py"
+      command install -m 644 "$HERE/m65hdd.service" "$R/etc/systemd/system/m65hdd.service"
+    fi
+  else
+    command install -D -m 644 "$HERE/deploy/config.txt" "$R/boot/config.txt"
+  fi
+  echo "staged for $B in $R ($(find "$R" -type f | wc -l) files)"
+}
+
 case "$MODE" in
   check) check;;
   install) install;;
+  stage) stage "${2:-}" "${3:-}";;
   *) sed -n '2,10p' "$0"; exit 1;;
 esac
