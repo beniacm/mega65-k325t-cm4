@@ -722,8 +722,10 @@ class Mouse:
 class CoreInfo:
     """Which core runs (m65d `core`), whether the joystick ports are swapped (`inputs`) and what this
     m65d offers (`caps`; an older one answers "err unknown command": caps stay empty).  Asked every
-    2 s while a page polls /state or the capture runs (the capture profile follows the core); at once
-    after a core switch from the page (poke)."""
+    2 s while a page polls /state or the capture runs (the capture profile follows the core), every
+    10 s otherwise, at once after a core switch from the page (poke), and before /state, /frame.* and
+    /stream answer when the last answer is older than 2 s (fresh): a core loaded behind the viewer's
+    back (JTAG, Ctrl+Alt+F1/F2, m65ctl) is seen by the next request."""
 
     def __init__(self, host, port=4511, active=lambda: False):
         self.host, self.port = host, port
@@ -732,6 +734,8 @@ class CoreInfo:
         self.caps, self.caps_at = {}, 0.0
         self.active = active
         self.listeners = []             # f(core) on a change
+        self.at = self.tried = 0.0      # time of the last answer from m65d / of the last question
+        self.qlock = threading.Lock()
         self.ev = threading.Event()
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -750,9 +754,21 @@ class CoreInfo:
                 out[k] = [x for x in v.split(",") if x]
         return out
 
+    def fresh(self, max_age=2.0):
+        """the core as m65d says it now (a query when the last answer is older than max_age)"""
+        if time.time() - max(self.at, self.tried) > max_age:   # m65d away: one try per max_age only
+            self.query()
+        return self.core
+
     def query(self):
-        import re
+        with self.qlock:
+            self._query()
+
+    def _query(self):
+        self.tried = time.time()
         r = ask(self.host, self.port, "core")
+        if r.startswith("ok"):
+            self.at = time.time()
         m = re.search(r"core=(\S+)", r)
         core = m.group(1) if m else ""
         if core in ("None", "") and r.startswith("ok"):
@@ -781,7 +797,7 @@ class CoreInfo:
         while True:
             self.ev.wait(2.0)
             self.ev.clear()
-            if time.time() - self.asked > 5.0 and not self.active():
+            if time.time() - self.asked > 5.0 and not self.active() and time.time() - self.at < 10.0:
                 continue
             self.query()
 
@@ -794,12 +810,71 @@ def safe_name(n):
     return isinstance(n, str) and bool(SAFE_NAME.match(n)) and ".." not in n
 
 
+CARD_CHARS = re.compile(r'^[^\x00-\x1f\x7f/\\"]+$')
+
+
+def card_name(n):
+    """one name as a card listing shows it (FAT short name like 911001~1.BIN, or a long name with spaces,
+    lower case, ~ + ...): printable, no / \\ ", not . or .., no leading - or blank, at most 255"""
+    return (isinstance(n, str) and 0 < len(n) <= 255 and bool(CARD_CHARS.match(n)) and n not in (".", "..")
+            and not n.startswith("-") and n == n.strip())
+
+
+def ftp_name(n):
+    """a MEGA65 card name mega65_ftp can take (it reads its command arguments with %s: no blanks)"""
+    return card_name(n) and " " not in n
+
+
 def safe_path(p):
-    """a card path: safe names separated by '/', optionally starting with '/' ("" or "/" = the root)"""
+    """an X16 card path: card names separated by '/', optionally starting with '/' ("" or "/" = the
+    root).  m65d takes the rest of the x16card line as the path (web_daemon_interface.md N7)."""
     if not isinstance(p, str) or len(p) > 255:
         return False
     parts = [x for x in p.split("/") if x]
-    return all(safe_name(x) for x in parts) and "//" not in p.strip("/")
+    return all(card_name(x) for x in parts) and "//" not in p.strip("/")
+
+
+def local_name(n):
+    """the spool's name for a file fetched from a card: letters, digits, . _ - only"""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", n).lstrip(".-")[:64] or "file"
+
+
+def mon_read(host, port, addr, length, timeout=2.0):
+    """`length` bytes from the MEGA65's memory through its serial monitor (m65io's TCP pipe), in
+    256-byte M commands; raises OSError when a reply is incomplete"""
+    out = b""
+    for page in range(addr, addr + length, 256):
+        with socket.create_connection((host, port), timeout=3) as s:
+            s.sendall(("M%x\r" % page).encode())
+            s.settimeout(0.3)
+            buf, t0, rows = b"", time.time(), {}
+            want = [page + 16 * i for i in range(16)]
+            while time.time() - t0 < timeout and any(w not in rows for w in want):
+                try:
+                    d = s.recv(65536)
+                    if d:
+                        buf += d
+                except socket.timeout:
+                    pass
+                rows = {int(a, 16): bytes.fromhex(b)
+                        for a, b in re.findall(r":([0-9A-F]{8}):([0-9A-F]{32})", buf.decode("latin-1"))}
+        if any(w not in rows for w in want):
+            raise OSError("monitor read of $%x incomplete" % page)
+        out += b"".join(rows[w] for w in want)
+    return out[:length]
+
+
+def screen_text(code):
+    """a screen code of the upper-case set as text (enough to read READY.): letters, digits, . and
+    blanks (the blinking cursor is a reversed blank); everything else '?'"""
+    c = code & 0x7F if code in (0xA0,) or 0x81 <= code <= 0x9A else code
+    if c in (0x20, 0xA0):
+        return " "
+    if 1 <= c <= 26:
+        return chr(64 + c)
+    if 0x30 <= c <= 0x39 or c in (0x2E, 0x20, 0x2C, 0x3A, 0x22, 0x24, 0x28, 0x29):
+        return chr(c)
+    return "?"
 
 
 class Jobs:
@@ -881,20 +956,26 @@ class Jobs:
     PROTECTED = re.compile(r"(?i)^(MEGA65\.(ROM|D81)|.*\.(M65|COR|BIT))$")
     OPS = {"m65_run": "mega65", "sd_put": "mega65", "sd_ls": "mega65", "sd_get": "mega65", "sd_del": "mega65",
            "sd_mount": "mega65", "x16_put": "x16card", "x16_ls": "x16card", "x16_get": "x16card",
-           "x16_rm": "x16card", "type": ""}
+           "x16_rm": "x16card", "type": "", "x16_loadrun": "", "x16_prg": "x16prg"}
 
     def start(self, body):
         op = body.get("op")
         if op not in self.OPS:
             return False, "unknown operation"
-        for k in ("name",):
-            if k in body and not safe_name(body[k]):
+        if "name" in body:
+            # uploads (the spool) take strict names; names from the MEGA65 card listing as mega65_ftp shows them
+            ok = (ftp_name if op in ("sd_get", "sd_del", "sd_mount") else safe_name)(body["name"])
+            if not ok:
                 return False, "bad file name"
         if "path" in body and not safe_path(body["path"]):
             return False, "bad path"
         if body.get("clear") not in (None, "new", "reset"):
             return False, "bad clear option"
-        if op in ("m65_run", "sd_put", "x16_put") and not os.path.isfile(os.path.join(self.spool, body.get("name", ""))):
+        if "force" in body and body["force"] is not True:
+            return False, "bad force option"
+        if " " in body.get("path", "") and "rest" not in self.coreinfo.caps.get("x16cardpath", []):
+            return False, "this m65d cannot take card names with blanks (no x16cardpath=rest in caps)"
+        if op in ("m65_run", "sd_put", "x16_put", "x16_prg") and not os.path.isfile(os.path.join(self.spool, body.get("name", ""))):
             return False, "no such upload"
         if op in ("sd_put", "sd_del") and self.PROTECTED.match(body.get("name", "")):
             return False, "a MEGA65 system file: not from the browser (use the machine's own tools)"
@@ -905,6 +986,8 @@ class Jobs:
                 return False, "not available: the MEGA65 host tool is not installed on this server"
             if self.coreinfo.core and self.coreinfo.core != "mega65":
                 return False, "the MEGA65 core is not running (now: %s)" % self.coreinfo.core
+        if need == "x16prg" and "1" not in self.coreinfo.caps.get("x16prg", []):
+            return False, "not available on this daemon / bitstream (x16prg)"
         if need == "x16card":
             have = self.coreinfo.caps.get("x16card", [])
             want = {"x16_put": "put", "x16_ls": "ls", "x16_get": "get", "x16_rm": "rm"}[op]
@@ -933,6 +1016,44 @@ class Jobs:
             self.finish(False, "internal error: %r" % e)
         finally:
             self.keys.busy = self.mouse.busy = self.chargen.busy = None
+
+    def screen(self):
+        """the MEGA65's text screen as lines, read through the monitor (VIC-IV registers, then screen
+        RAM); None when it cannot be read or is not a plain 8-bit text screen"""
+        try:
+            vic = mon_read(self.host, self.mon_port, 0xFFD3000, 256)
+            addr = vic[0x60] | vic[0x61] << 8 | vic[0x62] << 16
+            step, width, rows = vic[0x58] | vic[0x59] << 8, vic[0x5E], vic[0x7B] + 1
+            if vic[0x54] & 1 or vic[0x11] & 0x20 or not (20 <= width <= 100) or not (10 <= rows <= 60) \
+                    or not (width <= step <= 256):
+                return None             # 16-bit characters, bitmap mode or nonsense: no BASIC screen
+            ram = mon_read(self.host, self.mon_port, addr, step * rows)
+        except (OSError, ValueError, IndexError):
+            return None
+        return ["".join(screen_text(c) for c in ram[r * step:r * step + width]).rstrip() for r in range(rows)]
+
+    def at_ready(self):
+        """("ready" | "busy" | "unknown", the last line with text): ready = the last line with text on the
+        MEGA65's screen is READY. (BASIC printed its prompt and nothing came after it)"""
+        lines = self.screen()
+        if lines is None:
+            return "unknown", ""
+        last = next((l.strip() for l in reversed(lines) if l.strip()), "")
+        return ("ready" if last == "READY." else "busy"), last
+
+    def need_ready(self, body, what):
+        """MEGA65: True when the screen shows the READY prompt or the page confirmed (force); otherwise the
+        job ends with a question for the page (result "confirm": the same job with force)"""
+        if body.get("force"):
+            return True
+        self.progress("checking for the READY prompt")
+        state, last = self.at_ready()
+        if state == "ready":
+            return True
+        why = ("the MEGA65's screen does not end in READY. (last line: %r): a program seems to be running"
+               % last[:40]) if state == "busy" else "the READY check failed (screen not readable)"
+        self.finish(False, "%s. %s anyway?" % (why, what), {"confirm": dict(body, force=True), "screen": last})
+        return False
 
     def tool(self, argv):
         """a MEGA65 host tool: the page's keys / mouse wait meanwhile -> (ok, output)"""
@@ -987,6 +1108,8 @@ class Jobs:
         the program in memory) is never used: the same check protects a running flash utility
         (mega65_ftp.c load_helper).  -> (ok, out), or None after finishing the job with "refused"."""
         clear = body.get("clear")
+        if clear == "new" and not self.need_ready(body, "Type NEW and retry"):
+            return None
         if clear == "new":
             self.progress("typing NEW (the program in memory is cleared)")
             self.keys.release()
@@ -1001,11 +1124,19 @@ class Jobs:
         if self.REFUSED in out:
             self.monitor("t0")          # mega65_ftp left the CPU in trace mode (t1) when it refused
             retry = {k: v for k, v in body.items() if k != "clear"}
-            if clear:
-                self.finish(False, "still refused after %s: a program is in the MEGA65's memory again "
-                                   "(an AUTOBOOT on the mounted disk, or it was not at READY). Stop it, "
-                                   "type NEW, then try again." % ("NEW" if clear == "new" else "the reset"),
-                            {"retry": None})
+            if clear == "reset":
+                state, last = self.at_ready()
+                if state == "busy":
+                    msg = ("still refused after the reset: the card started a program by itself (AUTOBOOT; "
+                           "the screen's last line: %r). Leave that program to BASIC (the MEGA65 menu system: "
+                           "press /), then use NEW and retry." % last[:40])
+                else:
+                    msg = ("still refused after the reset, although the screen shows %s. Type NEW, then retry."
+                           % ("READY." if state == "ready" else "nothing readable"))
+                self.finish(False, msg, {"retry": retry, "only": "new"})
+            elif clear:
+                self.finish(False, "still refused after NEW: something is still in the MEGA65's memory. "
+                                   "Try Reset and retry.", {"retry": retry, "only": "reset"})
             else:
                 self.finish(False, "mega65_ftp refused: a program is in the MEGA65's memory. Listing or "
                                    "copying needs that memory: the program is lost.", {"retry": retry})
@@ -1014,6 +1145,8 @@ class Jobs:
 
     def op_m65_run(self, body):
         name, c64 = body["name"], body.get("mode") == "c64"
+        if not self.need_ready(body, "Load %s and type RUN" % name):
+            return
         argv = [self.m65_tool, "-l", self.dev()] + (["-4"] if c64 else []) + [name]
         self.progress("loading %s%s" % (name, " in C64 mode" if c64 else ""))
         ok, out = self.tool(argv)
@@ -1025,7 +1158,8 @@ class Jobs:
         # program in memory but not started).  m65d types RUN instead, once BASIC took m65's REM line.
         time.sleep(0.8)
         r = self.ctl("type RUN\\n")
-        self.finish(r.startswith("ok"), ("%s loaded%s, RUN typed" % (name, " in C64 mode" if c64 else ""))
+        blind = " (into whatever was running: confirmed without READY)" if body.get("force") else ""
+        self.finish(r.startswith("ok"), ("%s loaded%s, RUN typed%s" % (name, " in C64 mode" if c64 else "", blind))
                     if r.startswith("ok") else "%s loaded, typing RUN failed: %s" % (name, r or "m65d unreachable"))
 
     def ftp_result(self, ok, out, good):
@@ -1062,13 +1196,14 @@ class Jobs:
 
     def op_sd_get(self, body):
         name = body["name"]
-        dst = os.path.join(self.out, name)
+        local = local_name(name)
+        dst = os.path.join(self.out, local)
         self.progress("reading %s from the SD card" % name)
         r = self.ftp_job(body, "get %s %s" % (name, dst))
         if r is None:
             return
         ok, msg = self.ftp_result(r[0], r[1], os.path.isfile(dst))
-        self.finish(ok, ("%s ready" % name) if ok else msg, {"download": name})
+        self.finish(ok, ("%s ready" % name) if ok else msg, {"download": local})
 
     def op_sd_del(self, body):
         r = self.ftp_job(body, "del %s" % body["name"])
@@ -1103,6 +1238,52 @@ class Jobs:
         d = self.coreinfo.caps.get("x16upload", ["/run/m65/upload"])
         return d[0] if d else "/run/m65/upload"
 
+    # ---- the X16's READY check: m65d `x16state` (caps x16state=1; package 4): "input" = the screen editor
+    # waits for a line (READY. or a BASIC INPUT: m65d cannot tell those apart)
+    def x16_state(self):
+        """x16state's word, or None when no check is possible: an older m65d (no x16state in caps), or
+        "unknown" = an X16 bitstream without the RAM peek (board 2026-12-05, t3c: "ok x16state unknown
+        (interface version 2: no RAM peek)" at READY) -- the job messages then say they type blind"""
+        self.x16_nocheck = ""
+        if "1" not in self.coreinfo.caps.get("x16state", []):
+            self.x16_nocheck = "this m65d"
+            return None
+        m = re.match(r"ok x16state (\w+)", self.ctl("x16state", timeout=5.0))
+        st = m.group(1) if m else "unknown"
+        if st == "unknown":
+            self.x16_nocheck = "this X16 bitstream"
+            return None
+        return st
+
+    def need_ready_x16(self, body, what):
+        if body.get("force"):
+            return True
+        self.progress("checking for the READY prompt (x16state)")
+        st = self.x16_state()
+        if st is None or st == "input":
+            return True
+        self.finish(False, "the X16 is not waiting for input (x16state: %s): a program seems to be running. %s anyway?"
+                    % (st, what), {"confirm": dict(body, force=True), "screen": st})
+        return False
+
+    def wait_x16_input(self, limit=8.0):
+        """after a restart: until x16state says input (-> "input"), the last state after `limit` s, or
+        None when no check is possible (then the old fixed wait)"""
+        t0, st = time.time(), "unknown"
+        while time.time() - t0 < limit:
+            st = self.x16_state()
+            if st is None or st == "input":
+                return st
+            time.sleep(0.25)
+        return st
+
+    def x16_blind(self, body):
+        if body.get("force"):
+            return " (into whatever was running: confirmed without READY)"
+        if getattr(self, "x16_nocheck", ""):
+            return " (no READY check with %s: typed into whatever runs)" % self.x16_nocheck
+        return ""
+
     def op_x16_put(self, body):
         name = body["name"]
         d = body.get("path", "")
@@ -1116,18 +1297,46 @@ class Jobs:
             return self.finish(False, r or "m65d unreachable")
         if not body.get("run"):
             return self.finish(True, r[3:])
-        if "1" in self.coreinfo.caps.get("x16prg", []):
-            r2 = self.ctl("x16prg %s run" % name)
-            return self.finish(r2.startswith("ok"), "%s; %s" % (r[3:], r2))
         if self.coreinfo.core != "x16":
             return self.finish(True, r[3:] + "; not started: the X16 core is not running")
-        self.progress("waiting for READY, then LOAD and RUN")
-        time.sleep(2.5)
+        # the put restarted the X16 (cold start): wait for READY, then load and start it
+        self.progress("waiting for READY after the restart (x16state)")
+        st = self.wait_x16_input()
+        if st is None:                          # no check possible: the cold start's fixed wait
+            self.progress("waiting for READY, then LOAD and RUN")
+            time.sleep(2.5)
+        elif st != "input":
+            return self.finish(False, "%s; after the restart the X16 did not reach READY (x16state: %s). "
+                                      "Load and run it anyway?" % (r[3:], st),
+                               {"confirm": {"op": "x16_loadrun", "name": name, "force": True}})
+        self.loadrun(name, r[3:] + "; ", body)
+
+    def loadrun(self, name, prefix, body):
+        """LOAD"name",8,1 + RUN typed: the PRG from the X16's card (x16card put removed the upload copy)"""
         self.keys.release()
         r2 = self.ctl('type LOAD"%s",8,1\\n' % name)
         r3 = self.ctl("type RUN\\n")
         ok = r2.startswith("ok") and r3.startswith("ok")
-        self.finish(ok, r[3:] + ("; LOAD and RUN typed" if ok else "; typing failed: %s %s" % (r2, r3)))
+        self.finish(ok, prefix + ("LOAD and RUN typed%s" % self.x16_blind(body) if ok else
+                                  "typing failed: %s %s" % (r2, r3)))
+
+    def op_x16_loadrun(self, body):
+        if not self.need_ready_x16(body, "Type LOAD and RUN"):
+            return
+        self.loadrun(body["name"], "", body)
+
+    def op_x16_prg(self, body):
+        """x16prg (caps x16prg=1): the PRG straight into the X16's RAM and started; the card is not touched"""
+        name = body["name"]
+        if not self.need_ready_x16(body, "Load %s into memory and start it" % name):
+            return
+        self.progress("copying %s to the module" % name)
+        ok, out = self.copy(os.path.join(self.spool, name), "%s:%s/%s" % (self.target(), self.upload_dir(), name))
+        if not ok:
+            return self.finish(False, "scp: " + out[-200:])
+        self.keys.release()
+        r = self.ctl("x16prg %s run" % name)
+        self.finish(r.startswith("ok"), (r[3:] + self.x16_blind(body)) if r.startswith("ok") else (r or "m65d unreachable"))
 
     def op_x16_ls(self, body):
         d = body.get("path", "") or "/"
@@ -1143,21 +1352,29 @@ class Jobs:
     def op_x16_get(self, body):
         path = body.get("path") or body.get("name")
         r = self.ctl("x16card get %s" % path)
-        p = r.split()
-        if not r.startswith("ok") or len(p) < 2:
+        if not r.startswith("ok ") or len(r.split()) < 2:
             return self.finish(False, r or "m65d unreachable")
-        remote, name = p[1], os.path.basename(p[1])
-        if not safe_name(name):
-            return self.finish(False, "unexpected file name from m65d: %r" % name)
+        # "ok LOCALPATH SIZE MD5 [CARD NAME]": the local copy has a plain name (package 4: NNN_<name with
+        # every character outside [A-Za-z0-9._~-] as _>), the card's own name is the rest of the line
+        p = ["ok"] + r[3:].split(" ", 3)
+        remote = p[1]
+        card = p[4].strip() if len(p) > 4 else ""
+        if len(p) > 2 and not p[2].isdigit():
+            return self.finish(False, "unexpected x16card get reply: %s" % r[:120])
+        # the remote path is read by scp on the module: only plain names (asked in web_daemon_interface.md N7)
+        if not re.match(r"^/[A-Za-z0-9/_.-]*/[A-Za-z0-9_][A-Za-z0-9._~-]*$", remote) or ".." in remote:
+            return self.finish(False, "m65d's file name %r cannot be copied safely (needs a plain alias name, "
+                                      "web_daemon_interface.md N7)" % remote[:80])
+        name = local_name(card or os.path.basename(remote))
         ok, out = self.copy("%s:%s" % (self.target(), remote), os.path.join(self.out, name))
-        if ok and len(p) >= 4:
+        if ok and len(p) >= 4 and re.match(r"^[0-9a-f]{32}$", p[3]):
             import hashlib
             with open(os.path.join(self.out, name), "rb") as f:
                 ok = hashlib.md5(f.read()).hexdigest() == p[3]
             if not ok:
                 os.unlink(os.path.join(self.out, name))
                 out = "md5 mismatch"
-        self.finish(ok, ("%s ready" % name) if ok else "scp: " + out[-200:], {"download": name})
+        self.finish(ok, ("%s ready" % (card or name)) if ok else "scp: " + out[-200:], {"download": name})
 
     def op_x16_rm(self, body):
         path = body.get("path") or body.get("name")
@@ -1172,6 +1389,13 @@ class Jobs:
                        if ch == "\n" or 32 <= ord(ch) < 127)[:4000]
         if not text:
             return self.finish(False, "nothing to type (printable ASCII and line ends only)")
+        core = self.coreinfo.core
+        if core == "mega65" and not self.need_ready(body, "Type the text"):
+            return
+        if core == "x16" and not self.need_ready_x16(body, "Type the text"):
+            return
+        blind = (self.x16_blind(body) if core == "x16" else
+                 " (into whatever was running: confirmed without READY)" if body.get("force") else "")
         self.keys.release()
         n = 0
         for i in range(0, len(text), 80):
@@ -1181,7 +1405,7 @@ class Jobs:
                 return self.finish(False, "after %d characters: %s" % (n, r or "m65d unreachable"))
             n += len(text[i:i + 80])
             self.progress("%d of %d characters queued" % (n, len(text)))
-        self.finish(True, "%d characters typed" % n)
+        self.finish(True, "%d characters typed%s" % (n, blind))
 
 
 class Chargen:
@@ -1248,6 +1472,7 @@ class Keys:
         self.pc_ok = None       # m65d has `pckeys` (None: not known yet)
         self.fb_prev = []       # X16 without pckeys: the codes last sent through `keys`
         self.busy = None        # a tool owns the MEGA65 (file jobs): keys are not sent meanwhile
+        self.last_line = ""     # the last keys / pckeys line sent (/state keys_last: diagnosis)
         self.owner = None       # page session that holds keys
         self.seq = -1
         self.stamp = 0.0
@@ -1256,7 +1481,8 @@ class Keys:
     def apply(self, cols, restore, ded=0):
         if cols != self.cols or ded != self.ded:
             self.cols, self.ded = cols, ded
-            self.m65.send("keys " + " ".join("%02x" % c for c in cols) + " %02x" % ded)
+            self.last_line = "keys " + " ".join("%02x" % c for c in cols) + " %02x" % ded
+            self.m65.send(self.last_line)
         if restore != self.restore:
             self.restore = restore
             self.m65.send("restore %d" % restore)
@@ -1270,7 +1496,9 @@ class Keys:
     def pc_job(self, request, codes):
         """in the sender thread, in order: `pckeys`, or the fallback when m65d does not know it"""
         if self.pc_ok is not False:
-            r = request("pckeys " + ",".join(str(c) for c in codes) if codes else "pckeys", quiet=True)
+            line = "pckeys " + ",".join(str(c) for c in codes) if codes else "pckeys"
+            self.last_line = line
+            r = request(line, quiet=True)
             if r.startswith("ok"):
                 if not self.pc_ok:
                     log("keys: X16 through pckeys")
@@ -1285,6 +1513,7 @@ class Keys:
             log("keys: m65d has no pckeys (%s): X16 keys through the MEGA65 matrix" % r)
             self.pc_ok = False
         for line in self.fallback_lines(codes):
+            self.last_line = line
             request(line)
 
     @staticmethod
@@ -1723,9 +1952,11 @@ body:not([data-core=x16]) .x16only,body[data-core=x16] .m65only{display:none}
 <div style="margin-top:8px"><a class="dl" id="fshot" download>Screenshot (PNG, live size)</a><a class="dl" id="fclip" download>Sound clip (10 s WAV)</a></div>
 </div>
 <div id="help"><div class="x16only">X16 core: the PC keyboard is the X16's keyboard (keys as the X16 KERNAL maps them):<br>
-Pause/Break = RUN/STOP (Shift: RUN) &nbsp; Esc = ESC &nbsp; Scroll Lock = 40/80 DISPLAY &nbsp; Alt = the C= key (left graphic) &nbsp; Shift = right graphic<br>
+Pause/Break = RUN/STOP (Shift: RUN) &nbsp; Esc = ESC (it does not stop a program; Pause/Break or Ctrl+C does) &nbsp; Scroll Lock = 40/80 DISPLAY &nbsp; Alt = the C= key (left graphic) &nbsp; Shift = right graphic<br>
 Ctrl + 1-8 / Alt + 1-8 = colours, Ctrl + 9 / 0 = RVS ON / OFF &nbsp; F1 LIST, F2 SAVE, F3 LOAD, F4 40/80, F5 RUN, F6 MONITOR, F7 DIR, F8 DOS<br>
-Ctrl + Alt + Del = reset (the daemon's) &nbsp; RUN/STOP, 40/80, NMI and Reset are also buttons in the bar.<br></div>
+Ctrl + Alt + Del = reset (the daemon's) &nbsp; RUN/STOP, 40/80, NMI and Reset are also buttons in the bar.<br>
+<button id="bklog">X16 key log</button> <span class="na">(what the page sent last and the key numbers that reached the X16)</span>
+<pre id="klog" style="display:none;max-height:180px;overflow:auto;font-size:11px;margin:4px 0"></pre></div>
 <div class="m65only">Keys are positional, as on the USB keyboard at the machine:<br>
 Esc = RUN/STOP &nbsp; Page Up = RESTORE (hold 1 s: freezer) &nbsp; Page Down = &pound;<br>
 Backspace/Del = INST/DEL &nbsp; Insert = INST &nbsp; Home = CLR/HOME &nbsp; End = &uarr;<br>
@@ -1734,7 +1965,7 @@ Ctrl = CTRL &nbsp; Alt = ALT &nbsp; Right Alt or Win = MEGA &nbsp; Tab = TAB &nb
 The browser keeps a few combinations for itself (Ctrl+W, Ctrl+T, Ctrl+N, Alt+Tab).<br>
 Click the picture first so the page has the keyboard.<br>
 Mouse button: your mouse moves the machine's mouse (after that a click on the picture captures it again).<br>
-Esc or Ctrl+Alt+M lets it go; while it is captured Esc is not sent as RUN/STOP.  Touch screens (Mouse on):<br>
+Esc or Ctrl+Alt+M lets it go; while the mouse is captured, Esc is not sent to the machine.  Touch screens (Mouse on):<br>
 drag on the picture = move, tap = left button, two-finger tap = right button.</div>
 <script>
 const sid = Math.random().toString(36).slice(2);
@@ -2201,6 +2432,7 @@ function fselPaint(){
   fsel.append(el('b', fUp + ': '));
   if (isX16()) {
     if (!x16card('put')) { fsel.append(el('span', 'X16 card: not available on this daemon', 'na')); return; }
+    if (ext == 'prg' && hasCap('x16prg', '1')) fsel.append(btn('Run (into memory, card untouched)', () => job({op: 'x16_prg', name: fUp})));
     if (ext == 'prg') fsel.append(btn('Copy to the card and run', () => job({op: 'x16_put', name: fUp, run: true, path: fDir})));
     fsel.append(btn('Copy to the card', () => job({op: 'x16_put', name: fUp, path: fDir})), el('span', ' (a running X16 restarts)', 'na'));
   } else if (pageCore == 'mega65') {
@@ -2220,11 +2452,11 @@ let ftpOk = false;
 const FTPWARN = 'The SD card is reached through mega65_ftp: it switches the MEGA65 to C64 mode for its helper ' +
   'program and resets the machine at the end. A program in the MEGA65\'s memory is lost. Go on?';
 function sdJob(body){ if (!ftpOk && !confirm(FTPWARN)) return; ftpOk = true; job(body); }
-function retryOffer(retry){                    // mega65_ftp refused: a program is in memory
+function retryOffer(retry, only){              // mega65_ftp refused: a program is in memory
   const d = el('div');
-  d.append(el('span', 'Clear the memory and retry: '),
-    btn('NEW and retry', () => { if (confirm('Type NEW at the READY prompt (the program in memory is lost) and retry?')) job(Object.assign({}, retry, {clear: 'new'})); }),
-    btn('Reset and retry', () => { if (confirm('Reset the MEGA65 (a running program ends), wait for READY and retry? Not while the MEGA65 flash utility runs!')) job(Object.assign({}, retry, {clear: 'reset'})); }));
+  d.append(el('span', 'Clear the memory and retry: '));
+  if (only != 'reset') d.append(btn('NEW and retry', () => { if (confirm('Type NEW at the READY prompt (the program in memory is lost) and retry?')) job(Object.assign({}, retry, {clear: 'new'})); }));
+  if (only != 'new') d.append(btn('Reset and retry', () => { if (confirm('Reset the MEGA65 (a running program ends), wait for READY and retry? Not while the MEGA65 flash utility runs!')) job(Object.assign({}, retry, {clear: 'reset'})); }));
   fjob.append(d);
 }
 async function job(body){
@@ -2239,7 +2471,8 @@ async function job(body){
     if (j.state == 'running') { fjobSay('running', (j.msg || j.op) + ' (' + (j.secs || 0) + ' s)'); return; }
     clearInterval(jobWait); fjobSay(j.state, j.msg);
     const res = j.result || {};
-    if (res.retry) retryOffer(res.retry);
+    if (res.retry) retryOffer(res.retry, res.only);
+    if (res.confirm && confirm(j.msg)) job(res.confirm);   // not at READY: the user decides
     if (res.entries) listPaint(j.op, res);
     if (res.download && j.state == 'done') { const a = el('a'); a.href = '/download?name=' + encodeURIComponent(res.download); a.download = res.download; document.body.appendChild(a); a.click(); a.remove(); }
     if (j.state == 'done' && (j.op == 'x16_rm' || j.op == 'x16_put') && x16card('ls')) setTimeout(() => job({op: 'x16_ls', path: fDir}), 300);
@@ -2256,7 +2489,8 @@ function listPaint(op, res){
   for (const e of res.entries) {
     const tr = el('tr'), td = el('td', '', 'n'), full = x16 ? (fDir.replace(/\/$/, '') + '/' + e.name) : e.name;
     if (e.dir && x16) { const a = el('a', e.name + '/'); a.onclick = () => job({op: 'x16_ls', path: full}); td.append(a); }
-    else td.append(el('span', e.name + (e.dir ? '/' : '') + (e.long && e.long != e.name ? '  (' + e.long + ')' : '')));
+    else td.append(el('span', e.name + (e.dir ? '/' : '') + (e.long && e.long != e.name ? '  (' + e.long + ')' : '')
+                       + (e.short && e.short != e.name ? '  [' + e.short + ']' : '')));   // as the card lists it, unchanged
     tr.append(td, el('td', e.dir ? '' : String(e.size)));
     const acts = el('td');
     if (!e.dir) {
@@ -2268,6 +2502,14 @@ function listPaint(op, res){
   }
 }
 function filesCoreDir(){ const sp = fcard.querySelector('span'); if (sp && isX16()) sp.textContent = ' ' + fDir; }
+document.getElementById('bklog').onclick = async () => {
+  const pre = document.getElementById('klog'); pre.style.display = 'block';
+  let j; try { j = await (await fetch('/keylog')).json(); } catch (e) { pre.textContent = 'server not reachable'; return; }
+  const log = j.x16keylog || [], t1 = log.length ? log[log.length - 1].t : 0;   // times relative to the newest entry
+  pre.textContent = 'page sent last: ' + (j.keys_last || '-') + '\n' + (j.note ? j.note + '\n' : '') +
+    log.map(e => (e.t - t1).toFixed(2).padStart(7) + ' s  key ' + String(e.key).padStart(3) +
+                                  (e.up ? ' up  ' : ' down') + '  ' + e.src).join('\n');
+};
 document.getElementById('ftype').onclick = () => { const t = document.getElementById('ftext').value; if (t) job({op: 'type', text: t}); };
 let lastseq = -1, stalled = 0;
 function startStream(){ scr.src = '/stream?' + Date.now(); }
@@ -2336,10 +2578,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 st["err"] = "capture off (--no-capture)"
             ci = self.coreinfo
             ci.asked = time.time()
+            ci.fresh(2.0)
             st.update(core=ci.core, switching=ci.switching, ports=ci.ports, slot1=ci.slot1, mouse_cmds=self.mouse.cmds,
                       size=cap.live[0] if cap.proc is not None else "", fps=cap.live[1] if cap.proc is not None else 0,
                       profile="%s@%s" % (cap.size, cap.fps), caps=ci.caps, tools=self.jobs.tools(),
-                      job=self.jobs.state(), busy=self.keys.busy or "",
+                      job=self.jobs.state(), busy=self.keys.busy or "", keys_last=self.keys.last_line,
                       keypath=("pckeys" if self.keys.pc_ok else "keys (fallback: some X16 keys missing)"
                                if self.keys.pc_ok is False else "") if ci.core == "x16" else "keys")
             self.reply(200, json.dumps(st))
@@ -2351,6 +2594,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(200, cs, "application/octet-stream")
         elif path == "/job":
             self.reply(200, json.dumps(self.jobs.state()))
+        elif path == "/keylog":                 # diagnosis: what the viewer sent last, what reached the X16
+            out = {"keys_last": self.keys.last_line, "x16keylog": None, "note": ""}
+            ci = self.coreinfo
+            if "1" not in ci.caps.get("x16keylog", []):
+                out["note"] = "this m65d has no x16keylog"
+            elif ci.core != "x16":
+                out["note"] = "the X16 core is not running"
+            else:
+                r = ask(self.m65.host, self.m65.port, "x16keylog")
+                try:
+                    out["x16keylog"] = json.loads(r[3:]) if r.startswith("ok") else None
+                except ValueError:
+                    out["note"] = "unexpected x16keylog reply: %s" % r[:120]
+                if out["x16keylog"] is None and not out["note"]:
+                    out["note"] = r[:120] or "m65d unreachable"
+            self.reply(200, json.dumps(out))
         elif path == "/download":
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             name = q.get("name", [""])[0]
@@ -2401,6 +2660,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not (16 <= w <= 1920 and 16 <= h <= 1200):
                 self.reply(400, json.dumps({"error": "size out of range"}))
                 return
+        self.coreinfo.fresh(2.0)                # the capture profile of the core that runs NOW
         f = self.cap.fresh()
         if f is None:
             paused = max(0.0, self.cap.pause_until - time.time())
@@ -2471,6 +2731,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             log("listener -1")
 
     def stream(self):
+        self.coreinfo.fresh(2.0)
         cap = self.cap
         self.send_response(200)
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")

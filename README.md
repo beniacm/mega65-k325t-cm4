@@ -228,8 +228,10 @@ transfers, for the MEGA65 core and the X16 core. It needs only the Python standa
 `ffmpeg` and `arecord`. File transfers also need the mega65-tools (`m65`, `mega65_ftp`) and `scp`.
 
 - **The page follows the running core.** The server asks m65d `core`, `inputs` and `caps` every 2 s
-  while a page is open or the capture runs. Title, buttons, help, on-screen keyboard and mouse line
-  change with the core.
+  while a page is open or the capture runs, and every 10 s otherwise. Before `/state`, `/frame.*`
+  and `/stream` answer, it asks again if the last answer is older than 2 s, so a core loaded behind
+  the viewer's back (JTAG, a hotkey at the module) is seen by the next request. Title, buttons,
+  help, on-screen keyboard and mouse line change with the core.
   - "MEGA65" / slot-1 buttons switch the core (each asks first).
   - "Linux picture" sends `view toggle`; "Key map on HDMI" sends `kbdmap toggle`. Both work only in
     cores that show the Linux picture.
@@ -251,7 +253,8 @@ transfers, for the MEGA65 core and the X16 core. It needs only the Python standa
     (Page Up = RESTORE, Right Alt or Win = MEGA, Pause = HELP, Caps Lock latches CAPS LOCK).
   - X16: the PC keys themselves, in press order (`pckeys 42,2`; the X16 keyboard is a PC
     keyboard).
-    - Pause/Break = RUN/STOP, Esc = ESC, Scroll Lock = 40/80.
+    - Pause/Break = RUN/STOP (Ctrl+C stops a program too); Esc = ESC, which does not stop a program;
+      Scroll Lock = 40/80.
     - Bar buttons: RUN/STOP (Shift+click: RUN), 40/80, NMI (greyed out until the bitstream has
       it) and Reset.
     - An m65d without `pckeys` gets `keys` with the keys that survive the MEGA65 matrix
@@ -298,9 +301,28 @@ transfers, for the MEGA65 core and the X16 core. It needs only the Python standa
     - If a program is in memory, `mega65_ftp` refuses to start. That check also protects a
       running flash utility, so the server never passes `-F`. The page offers "NEW and retry" or
       "Reset and retry" instead.
+    - If it still refuses after a reset because the card starts a program by itself (AUTOBOOT,
+      e.g. a menu system), the page names that cause: leave the program, then NEW and retry.
     - While a tool owns the monitor, the page's keys and mouse wait.
+    - Before anything is typed into the MEGA65 (Run, C64-mode Run, paste text, NEW), the server
+      reads its text screen through the monitor (VIC-IV registers, then screen RAM). If the last
+      line with text is not READY. (a program runs, or the screen cannot be read), the page asks
+      first. A job confirmed that way says it typed "into whatever was running".
   - X16: the card through m65d's `x16card` commands, with files copied by scp into the module's
     upload directory: copy, copy and run, list, get, delete. A write restarts a running X16.
+    - "Run (into memory)" loads a PRG straight into RAM with `x16prg` (when caps say `x16prg=1`).
+      The card is not touched.
+    - READY check: before anything is typed, the server asks m65d `x16state`. It must say `input`
+      (the screen editor waits for a line); otherwise the page asks first.
+    - After "Copy to the card and run" the server waits for `input` after the restart, then types
+      LOAD and RUN.
+    - An m65d without `x16state`, or an X16 bitstream without the RAM peek (`x16state unknown`), gets
+      the old blind typing, and the job message says so.
+    - Card names with blanks are sent only to an m65d with `x16cardpath=rest`.
+    - The X16 help has a "key log" button: the page's last key line, and the key numbers that
+      reached the X16 (`x16keylog`).
+  - Card names are shown as the card lists them: FAT short names like `911001~1.BIN`, long names,
+    lower case. Downloads get a plain local name.
   - Both cores: paste text to be typed (m65d `type`), a PNG screenshot at the live size, a 10 s
     sound clip.
 - **One owner of the dongle.** Only one program can open the capture device, so other tools take
