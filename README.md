@@ -212,7 +212,7 @@ Optional on the module: `apt install evtest ethtool xxd wget libdrm-tests`; cc65
 | `m65d.service`, `m65io.service`, `m65-bootreset.service` | systemd units (m65d runs SCHED_FIFO with the performance governor) |
 | `m65d.env.example` | every setting, commented; installed as `/root/m65/m65d.env` |
 | `deploy/setup_rockchip.sh` | `check`, `install`, `stage DIR` |
-| `linktest.py`, `input_selftest.py`, `input_bench.py`, `uinput_test.py`, `usbtest.sh` | link, input and USB tests (module) |
+| `linktest.py`, `input_selftest.py`, `input_bench.py`, `uinput_test.py`, `usbtest.sh` | link, input and USB tests (module).  `linktest.py` counts exactly only with m65d stopped (`systemctl stop m65d`): a running m65d rewrites the INPUT register itself, which shows as an occasional "ctrl round-trip" mismatch at any rate.  "magic/version errors" is the link figure. |
 | `cm3/`, `boot_dtb/`, `deploy/config.txt` | Radxa overlays; Luckfox boot image and config |
 
 Logs and stats are in RAM: `/run/m65/m65d.log`, `/run/m65/m65io.log` (the previous run as `.1`),
