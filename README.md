@@ -24,9 +24,9 @@ The combination running on the reference rig (Radxa CM3), tested together:
 
 | part | version |
 |---|---|
-| this repository | the commit that carries this table |
-| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` branch `radxacm3`, commit `c58ca80ab`, target `qmtech-k325t-cm4-radxacm3` (build "menu2": 7,830,480 bytes as `m65flash.py` counts) |
-| X16 core, flash slot 1 | `x16-k325t` commit `TODO-X16-COMMIT` (bitstream "t3f", X16 interface version 5) |
+| this repository | tag `rig-2026-12-05` |
+| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` tag `rig-2026-12-05` (built at commit `c58ca80ab`; documentation and comments on top), target `qmtech-k325t-cm4-radxacm3` (build "menu2": 7,830,480 bytes as `m65flash.py` counts) |
+| X16 core, flash slot 1 | `x16-k325t` tag `rig-2026-12-05` (bitstream "t3f": configuration data md5 d133fe5b9054024f4dd4d0c0528ff99b, X16 interface version 5) |
 | C64 core (optional, slot 1 instead of the X16) | `c64mega65-k325t-cm4` branch `qmtech-k325t-cm4`, commit `88c11ff`, `K325T/build.sh radxacm3` |
 | module OS | Radxa Debian 12 image `radxa-cm3-rpi-cm4-io_bookworm_kde_r2`, kernel 6.1.84-18-rk2410-nocsf |
 | daemons (md5 prefixes) | `m65d.py` c4f03987, `m65input.py` 7f0e8399, `m65io.c` 3d567120, `m65kbdmap.py` 0f767c84, `m65x16.py` 9b59f857, `m65x16card.py` decb1927, `x16/x16part.py` a354bfd8 |
@@ -43,6 +43,9 @@ The combination running on the reference rig (Radxa CM3), tested together:
 | MEGA65 host tools `m65`, `mega65_ftp`, `etherload` | [MEGA65/mega65-tools](https://github.com/MEGA65/mega65-tools), built by you |
 
 Card images, ROMs, bitstreams and NVRAM files are never committed (`.gitignore`).
+
+Licence: GPL-3.0 (`LICENSE`).  The PS/2 key table in `rockchip/m65x16.py` comes from the X16 SMC
+firmware (BSD-2-Clause, `LICENSES/x16-smc-BSD-2-Clause.txt`).
 
 ## Hardware
 
