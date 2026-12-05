@@ -16,6 +16,11 @@ Control: TCP port 4511, one text command per line, reply "ok ..."/"err ...":
     status                     bridge status + m65io counters
     temps                      Rockchip thermal zones + FPGA die temperature (XADC)
     reset                      pulse the CPU reset (200 ms)
+    utilmenu                   MEGA65 boot utility menu (CONFIGURE, FDISK+FORMAT, KEYBOARD TEST): hold
+                               ALT, pulse the CPU reset, release ALT after UTILMENU_HOLD s.  HYPPO
+                               (bitstream with the OpenROM image, K325T_CHIPRAM_PRELOAD = openrom)
+                               opens the menu, or -- once a ROM was started since configuration --
+                               reloads flash slot 0 and opens it there; the menu waits until ALT is up
     hold_reset 0|1
     type <text>                type text via the keyboard matrix (\\n = RETURN); letters unshifted
                                (uppercase on the C64/C65 BASIC screen); on the Amiga core every
@@ -31,24 +36,34 @@ Control: TCP port 4511, one text command per line, reply "ok ..."/"err ...":
                                dy>0 = up; btn b0 L b1 R b2 M)
     mouse off                  no mouse (POTs read $FF)
     pots <p1x> <p1y> <p2x> <p2y>   raw SID POT values in hex (paddles); "pots off" = back to mouse
-    amiga [status|import]      the Amiga core's Linux shell (bitstreams with a host master: the
+    amiga [status|import|screen]   the Amiga core's Linux shell (bitstreams with a host master: the
                                M2M menu runs here instead of QNICE); import = copy the Kickstart
                                files (*.rom), aexp_screen.cfg and the ADFs from card.img's /amiga
-                               to the module's Amiga directory (never overwriting)
+                               to the module's Amiga directory (never overwriting); screen = the
+                               shell's own text cells as JSON on one line (rows, highlighted and
+                               greyed rows, the overlay window): a menu check without HDMI capture
     restore 0|1  capslock 0|1
     sd [auto|image]            MEGA65 SD cards: show / choose.  auto (default): a card in the J12 Pmod
-                               (SD bus 1) is what HYPPO boots when it answers, else bus 0 = card.img;
-                               image: the Pmod card is cut off, card.img only (takes effect at the
+                               (SD bus 1) is what HYPPO boots when it answers, else bus 0 (m65io's card /
+                               image); image: the Pmod card is cut off, bus 0 only (takes effect at the
                                next reset).  Old names: phys = auto, emu = image.  M65_SD=auto|image
                                in m65d.env sets it at start.  The reply shows the mode, the Pmod's card
                                detect and the bus the MEGA65 uses ($D680 bit 7)
     ethremote [on|off]         the MEGA65's DIP switch 2 (Ethernet remote control: etherload,
-                               mega65_ftp -e; then SHIFT+POUND on the MEGA65); default off,
-                               M65_ETHREMOTE=on in m65d.env turns it on at start
+                               mega65_ftp -e, M65Connect over LAN; then SHIFT+POUND on the
+                               MEGA65); default off, M65_ETHREMOTE=on in m65d.env turns it on at start
     rtc                        set the MEGA65's clock now (also on core start and hourly)
     poweroff                   shut the Rockchip down safely (USB keyboard: Ctrl+Alt+End)
     view linux|mega65|toggle   HDMI picture + keyboard: Linux (linux_fb) or the MEGA65 (Ctrl+Alt+Insert);
                                refused (err) on cores without the Linux picture (C64, Amiga, VIXEN-32)
+    kbdmap [on|off|toggle|pc|mega65]   the USB keyboard map on the HDMI output: m65kbdmap.py draws it
+                               into the Linux picture, the keyboard stays with the core.  Two pictures:
+                               pc (a PC keyboard, each key showing the MEGA65 key it sends) and mega65
+                               (the MEGA65 keyboard with the PC keys for each key); on = the default one
+                               (M65_KBDMAP_VIEW=pc|mega65 in m65d.env, default pc), pc / mega65 = that one
+                               (switches while up).  toggle = Ctrl+Alt+K: on, then the other picture, then
+                               off; the next key (not a modifier) closes it at any time.  Refused (err) on
+                               cores without the Linux picture and while the keyboard is with Linux
     inputs                     live USB input state: joystick bits per port, POTs, keys, devices
     joyswap                    swap joystick ports 1 <-> 2 (pads and mouse; USB keyboard: Ctrl+Alt+J)
     latency [reset]            USB input event (kernel timestamp) -> INPUT register written:
@@ -184,6 +199,19 @@ class Bridge:
 
 # ---------------------------------------------------------------- daemon
 DEFAULT_HZ = 10000000       # until m65io has published its rate (m65d may start first)
+# The INPUT register (keyboard matrix, joysticks, ctrl) lives in the FPGA and starts at zero after
+# every configuration.  The state is written on change, after a reconfiguration seen through
+# m65io's bridge_down counter, and at least this often (a reload of the same core, e.g. HYPPO's
+# reload of slot 0 for the utility menu, changes no core id; HYPPO waits for the first frame,
+# $FFD71FE bit 0, before its ALT check)
+INPUT_KEEPALIVE = 0.25
+UTILMENU_HOLD = 6.0         # utilmenu: ALT held this long (reset + a reload of slot 0 + HYPPO)
+# kbdmap: the renderer (a child process: m65d itself runs SCHED_FIFO and must not draw) and its target
+KBDMAP_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "m65kbdmap.py")
+KBDMAP_FB = "/dev/fb0"
+KBDMAP_EXTRA = []           # extra renderer arguments (tests: a plain file as the framebuffer)
+KBDMAP_TIMEOUT = 10.0       # no "shown" from the renderer by then: given up
+KBDMAP_VIEWS = ("pc", "mega65")     # the renderer's pictures (m65kbdmap.py --views), default first
 
 
 class Daemon:
@@ -197,9 +225,10 @@ class Daemon:
         # INPUT ctrl b6: hide the J12 Pmod SD card (SD bus 1); b7: Ethernet remote control (DIP 2)
         self.ctrl = ((CTRL_SD_HIDE if os.environ.get("M65_SD", "auto").strip().lower() in ("image", "emu") else 0) |
                      (CTRL_ETHREMOTE if os.environ.get("M65_ETHREMOTE", "off").strip().lower() in ("on", "1", "yes") else 0))
+        self.key_ctrl = 0               # scripted dedicated cursor up / left (queue_keys)
+        self.keys_ctrl = 0              # the same two bits, held by the `keys` command (10th value)
         self.ja = self.jb = 0
         self.cols = [0] * 9
-        self.keys_ctrl = 0              # dedicated cursor up / left held by `keys` (10th value)
         self.input_dirty = True
         self.pots_override = None
         self.keyq = []          # list of (duration s, cols)
@@ -218,6 +247,8 @@ class Daemon:
         self.rtc_repeat = False
         self.last_down = None
         self.sent = None
+        self.sent_at = 0.0      # time of the last INPUT frame (keepalive)
+        self.util_alt_until = 0.0   # utilmenu: ALT held in the matrix until then
         self.lat = []           # (device kind, event -> SPI write seconds), last 4000
         self.lx = None          # the Amiga core's Linux shell (lxshell/shell.py), when attached
         self.lx_retry = 0.0
@@ -236,8 +267,11 @@ class Daemon:
         if self.input_dirty:
             pcols = self.inp.matrix()
             pj1, pj2 = self.inp.joysticks()
-            ctrl = self.ctrl | self.keys_ctrl | self.inp.ctrl_bits()
+            ctrl = self.ctrl | self.key_ctrl | getattr(self, "keys_ctrl", 0) | self.inp.ctrl_bits()
             cols = [a | b for a, b in zip(self.cols, pcols)]
+            if self.util_alt_until:
+                c, r = KEYPOS["ALT"]
+                cols[c] |= 1 << r
             if self.lx is not None:
                 # the Amiga menu owns the keyboard while it is open; the open key never reaches
                 # the core (mouse and joysticks: unchanged, the core's CSR gates port 2)
@@ -246,9 +280,10 @@ class Daemon:
             state = (ctrl, self.ja | pj1, self.jb | pj2, tuple(cols),
                      self.pots_override or self.inp.pots())
             pend = self.inp.take_pending()
-            if state != self.sent:
+            if state != self.sent or (self.core == 1 and time.time() - self.sent_at >= INPUT_KEEPALIVE):
                 self.br.set_input(state[0], state[1], state[2], list(state[3]), state[4])
                 self.sent = state
+                self.sent_at = time.time()
                 if pend:      # USB event (kernel timestamp) -> INPUT register written
                     self.lat.append((pend[1], time.monotonic() - pend[0]))
                     del self.lat[:-4000]
@@ -269,6 +304,11 @@ class Daemon:
 
     def queue_keys(self, combos, hold=0.06, gap=0.04):
         for combo in combos:
+            if combo == "UP" or combo == "LEFT":
+                # the MEGA65 keyboard's own cursor up / left keys (INPUT ctrl b4 / b5), as a real
+                # USB key gives them to cores that read them (C64, Amiga, VIXEN-32)
+                self.keyq += [(hold, [0] * 9, 0x10 if combo == "UP" else 0x20), (gap, [0] * 9)]
+                continue
             mods = [k for k in combo if k in MODIFIERS]
             cols, mcols = [0] * 9, [0] * 9
             for c, r in combo:
@@ -285,7 +325,9 @@ class Daemon:
 
     def run_keys(self, now):
         if self.keyq and now >= self.key_until:
-            dur, cols = self.keyq.pop(0)
+            item = self.keyq.pop(0)
+            dur, cols = item[0], item[1]
+            self.key_ctrl = item[2] if len(item) > 2 else 0
             self.cols = cols
             self.input_dirty = True
             self.key_until = now + dur
@@ -326,8 +368,14 @@ class Daemon:
         return " ".join(out)
 
     # ---- cores (flash slots: 0 = MEGA65 at 0x000000, 1 = C64 or Amiga at 0x800000)
+    key_ctrl = 0     # class default too: test fixtures build a Daemon with __new__
+    kbdmap_proc = None          # the keyboard map's renderer while the map is up (class defaults too)
+    kbdmap_shown = False        # ... and it has drawn: the HDMI output shows the Linux picture
+    kbdmap_order = ()           # the views in Ctrl+Alt+K order (the one opened first, then the other)
+    kbdmap_view = None          # the view shown
+
     CORE_IDS = {"mega65": 1, "c64": 2, "amiga": 3}
-    CORE_NAMES = {1: "mega65", 2: "c64", 3: "amiga"}
+    CORE_NAMES = {1: "mega65", 2: "c64", 3: "amiga", 4: "vixen32"}
     # cores whose bitstream shows the Rockchip's picture (linux_fb behind the VIDEO register 0x70).
     # The bridge reports no such capability: STATUS 59 echoes the VIDEO register in every build,
     # and STATUS 60..71 carry other diagnostics in other cores (the Amiga's VIDEO register even
@@ -493,6 +541,7 @@ class Daemon:
         return ok
 
     def poweroff(self):
+        self.kbdmap_close("power off")
         if self.inp.linux_focus:                # the halt message is on the MEGA65 picture
             self.view("mega65")
         plug = self.request_plug()
@@ -538,6 +587,7 @@ class Daemon:
         if cur == 1 or addr == 0:
             print("m65d: core %s -> %s (flash 0x%06x)" % (names.get(cur, cur), target, addr), flush=True)
         self.via_mega65 = None
+        self.kbdmap_close("core switch")
         if self.inp.linux_focus:                # the reload resets the picture to the core's
             self.inp.set_linux_focus(False)
         self.lx_drop("core switch", flush=True)  # the Amiga's shell: before its bridge goes away
@@ -596,6 +646,11 @@ class Daemon:
             print("m65d: core switch via the MEGA65: %s, retrying" % e, flush=True)
 
     def system_action(self, act):
+        if act in ("kbdmap", "kbdmap off"):     # Ctrl+Alt+K / the key that closes the map
+            r = self.kbdmap("toggle" if act == "kbdmap" else "off")
+            print("m65d: " + r, flush=True)
+            return
+        self.kbdmap_close("hotkey " + act)      # any other hotkey: the map goes first
         if act == "poweroff":
             self.poweroff()
             return
@@ -627,6 +682,7 @@ class Daemon:
             target = "mega65" if self.inp.linux_focus else "linux"
         if target not in ("linux", "mega65"):
             return "err view linux|mega65|toggle|rise|fall|diag"
+        self.kbdmap_close("view " + target)
         if target == "linux":
             core = self.br.core_id()
             core = self.core if core is None else core
@@ -647,6 +703,124 @@ class Daemon:
         self.br.set_video((1 if target == "linux" else 0) | getattr(self, "vid_edge", 0))
         self.inp.set_linux_focus(target == "linux")
         return "ok view " + target
+
+    # ---- the keyboard map on the HDMI output: m65kbdmap.py (a child process) draws it into the
+    # framebuffer and says "shown"; then the Linux picture is switched on, the keyboard stays with
+    # the core.  Closing: the core's picture first, then stdin to the renderer is closed (it puts
+    # the framebuffer and the console mode back and exits; it also does that if m65d goes away).
+    def kbdmap(self, arg):
+        views = list(KBDMAP_VIEWS)
+        if arg in ("", "toggle"):              # Ctrl+Alt+K: on, the other picture, off
+            if not self.kbdmap_proc:
+                arg = "on"
+            elif self.kbdmap_view == self.kbdmap_order[0] and len(self.kbdmap_order) > 1:
+                arg = self.kbdmap_order[1]
+            else:
+                arg = "off"
+        if arg == "off":
+            return self.kbdmap_close("off")
+        if arg not in ["on"] + views:
+            return "err kbdmap [on|off|toggle|%s]" % "|".join(views)
+        if self.kbdmap_proc:
+            if arg == "on" or arg == self.kbdmap_view:
+                return "ok kbdmap already on (%s)" % self.kbdmap_view
+            try:                                # the renderer has both pictures: switch
+                self.kbdmap_proc.stdin.write(("view %s\n" % arg).encode())
+                self.kbdmap_proc.stdin.flush()
+            except OSError as e:
+                self.kbdmap_close("renderer gone: %s" % e)
+                return "err kbdmap: renderer gone"
+            self.kbdmap_view = arg
+            print("m65d: kbdmap view %s" % arg, flush=True)
+            return "ok kbdmap view %s" % arg
+        if arg == "on":
+            arg = os.environ.get("M65_KBDMAP_VIEW", views[0]).strip().lower()
+            arg = arg if arg in views else views[0]
+        order = [arg] + [v for v in views if v != arg]
+        if self.inp.linux_focus:
+            return "err the keyboard is with Linux (view linux): the map shows the core's keyboard"
+        core = self.br.core_id()
+        core = self.core if core is None else core
+        if core not in self.LINUX_PICTURE_CORES:
+            msg = "err no Linux picture in the %s core: no keyboard map on HDMI" % self.CORE_NAMES.get(core, core)
+            print("m65d: kbdmap refused: " + msg[4:], flush=True)
+            return msg
+        args = [sys.executable, "-B", KBDMAP_SCRIPT, "--fb", KBDMAP_FB, "--wait", "stdin",
+                "--core", str(core), "--slot1", self.slot1, "--views", ",".join(order)] + list(KBDMAP_EXTRA)
+        if self.inp.amiga:
+            args += ["--amiga-kbd", self.inp.amiga_kbd]
+
+        def child():                            # ordinary scheduling (m65d runs SCHED_FIFO)
+            try:
+                os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
+                os.nice(5)
+            except (AttributeError, OSError):
+                pass
+        try:
+            p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=child)
+        except OSError as e:
+            return "err kbdmap: %s" % e
+        os.set_blocking(p.stdout.fileno(), False)
+        self.kbdmap_proc, self.kbdmap_shown, self.kbdmap_t = p, False, time.time()
+        self.kbdmap_order, self.kbdmap_view = tuple(order), arg
+        self.inp.kbdmap = True                  # the next key closes it (m65input KBDMAP_ANY_KEY)
+        print("m65d: kbdmap drawing %s (pid %d)" % (arg, p.pid), flush=True)
+        return "ok kbdmap on (%s)" % arg
+
+    def kbdmap_step(self):
+        p = self.kbdmap_proc
+        if p is None:
+            return
+        try:
+            data = os.read(p.stdout.fileno(), 256)
+        except BlockingIOError:
+            data = None
+        except OSError:
+            data = b""
+        if data and b"shown" in data and not self.kbdmap_shown:
+            self.kbdmap_shown = True
+            self.br.set_video(1 | getattr(self, "vid_edge", 0))
+            print("m65d: kbdmap shown after %.0f ms" % ((time.time() - self.kbdmap_t) * 1000), flush=True)
+        if data == b"" or p.poll() is not None:
+            self.kbdmap_close("renderer ended")
+        elif not self.kbdmap_shown and time.time() - self.kbdmap_t > KBDMAP_TIMEOUT:
+            self.kbdmap_close("renderer timeout")
+
+    def kbdmap_close(self, why):
+        p = self.kbdmap_proc
+        if p is None:
+            return "ok kbdmap off"
+        self.kbdmap_proc, self.kbdmap_view = None, None
+        self.inp.kbdmap = False
+        if self.kbdmap_shown and not self.inp.linux_focus:
+            self.br.set_video(getattr(self, "vid_edge", 0))     # the core's picture again
+        self.kbdmap_shown = False
+        try:
+            p.stdin.close()                     # the renderer restores the framebuffer and exits
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+        try:
+            p.stdout.close()
+        except OSError:
+            pass
+        if p.returncode != 0:
+            # killed or failed: the console may still be in graphics mode (fbcon not drawing)
+            try:
+                import fcntl
+                fd = os.open("/dev/tty0", os.O_RDWR | os.O_NOCTTY)
+                try:
+                    fcntl.ioctl(fd, 0x4B3A, 0)  # KDSETMODE KD_TEXT
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+        print("m65d: kbdmap off (%s, renderer exit %s)" % (why, p.returncode), flush=True)
+        return "ok kbdmap off"
 
     # ---- the Amiga core's Linux shell (host-master bitstreams; QNICE bitstreams: nothing changes)
     def lx_check(self, core, reconfigured):
@@ -706,7 +880,7 @@ class Daemon:
             return 1.0
         try:
             cols = [a | b for a, b in zip(self.cols, self.inp.matrix())]
-            ctrl = self.ctrl | self.keys_ctrl | self.inp.ctrl_bits()
+            ctrl = self.ctrl | getattr(self, "keys_ctrl", 0) | self.inp.ctrl_bits()
             self.lx.keys(cols, ctrl, time.monotonic())
             wait = self.lx.poll(time.monotonic())
             mode = self.lx.keyboard_mode()          # the menu's Keyboard radio -> m65input's map
@@ -732,9 +906,22 @@ class Daemon:
             if self.lx is None:
                 return "ok lxshell=off (core %s)" % self.CORE_NAMES.get(self.core, self.core)
             x = self.lx
-            return "ok lxshell=on task=%s menu=%s kbd_to_core=%s adf=%s rtc=%s bus=%s" % (
-                x.task_kind, x.menu_open, x.kbd_to_core, x.adf, x.rtc_on(),
-                ",".join("%s=%d" % kv for kv in x.bus.stats.items()))
+            mach = getattr(x, "values", None) is not None and x.values.get("shell:machine")
+            return ("ok lxshell=on task=%s menu=%s kbd_to_core=%s adf=%s rtc=%s machine=%s kick=%s cfm=%s bus=%s"
+                    % (x.task_kind, x.menu_open, x.kbd_to_core, x.adf, x.rtc_on(), mach or "-",
+                       getattr(x, "kick_loaded", None), "".join("%04x" % w for w in getattr(x, "cfm", None) or []),
+                       ",".join("%s=%d" % kv for kv in x.bus.stats.items())))
+        if arg == "screen":
+            if self.lx is None:
+                return "err lxshell=off"
+            import json as _json
+            from lxcore.display import glyph, SA_DIM
+            sc = self.lx.scr
+            rows = ["".join(glyph(sc.ch[y * sc.dx + x]) for x in range(sc.dx)) for y in range(sc.dy)]
+            inv = [y for y in range(sc.dy) if any(sc.at[y * sc.dx + x] & 0x80 for x in range(1, sc.dx - 1))]
+            dim = [y for y in range(sc.dy) if any(sc.at[y * sc.dx + x] == SA_DIM for x in range(1, sc.dx - 1))]
+            return "ok " + _json.dumps({"menu": self.lx.menu_open, "window": getattr(self.lx, "window_now", None),
+                                        "inv": inv, "dim": dim, "rows": rows}, separators=(",", ":"))
         if arg == "import":
             from lxcore import fatimg
             dst = self.args.amiga_dir
@@ -756,7 +943,7 @@ class Daemon:
             finally:
                 img.close()
             return "ok imported %d file(s): %s" % (len(done), " ".join(done) or "-")
-        return "err amiga [status|import]"
+        return "err amiga [status|import|screen]"
 
     # ---- control commands
     def command(self, line):
@@ -779,6 +966,8 @@ class Daemon:
             # view linux|mega65|toggle: HDMI picture + keyboard focus (also Ctrl+Alt+Insert)
             # view rise|fall: BT1120 capture edge; view diag: linux_fb receiver state
             return self.view(a[0] if a else "toggle")
+        if cmd == "kbdmap":
+            return self.kbdmap(rest.strip().lower())
         if cmd == "rtc":
             self.rtc_schedule()
             return "ok RTC set at the next full second"
@@ -806,6 +995,15 @@ class Daemon:
             self.input_dirty = True
             self.reset_until = time.time() + 0.2
             return "ok"
+        if cmd == "utilmenu":
+            if self.core != 1:
+                return "err the MEGA65 core is not running"
+            self.util_alt_until = time.time() + UTILMENU_HOLD
+            self.ctrl |= 1                    # ALT goes out with the reset pulse, in one frame
+            self.input_dirty = True
+            self.reset_until = time.time() + 0.2
+            print("m65d: utilmenu: ALT held for %.0f s, CPU reset" % UTILMENU_HOLD, flush=True)
+            return "ok ALT held for %.0f s, reset; the menu waits until ALT is released" % UTILMENU_HOLD
         if cmd == "keylog":
             # last USB keyboard events "code:value" (1 press, 0 release, 2 repeat) + matrix
             return "ok %s | matrix %s" % (" ".join(self.inp.keylog),
@@ -873,7 +1071,10 @@ class Daemon:
             return "ok"
         if cmd == "key":
             hold = int(a[1]) / 1000.0 if len(a) > 1 else 0.06
-            self.queue_keys([key_combo(a[0])], hold=hold)
+            if a[0].upper() in ("UP", "LEFT") and not self.inp.matrix_cursor:
+                self.queue_keys([a[0].upper()], hold=hold)   # the dedicated key
+            else:
+                self.queue_keys([key_combo(a[0])], hold=hold)
             return "ok"
         if cmd in ("type", "typecase"):
             text = rest.replace("\\n", "\n")
@@ -922,12 +1123,18 @@ class Daemon:
             self.input_dirty = True
             self.reset_until = 0.0
         self.run_keys(now)
+        if self.util_alt_until and now >= self.util_alt_until:
+            self.util_alt_until = 0.0
+            self.input_dirty = True
+        if self.core == 1 and now - self.sent_at >= INPUT_KEEPALIVE:
+            self.input_dirty = True               # MEGA65 keepalive (push_input sends it)
         if self.resend_at and now >= self.resend_at:     # new core is up: resend inputs
             self.sent = None
             self.input_dirty = True
             self.resend_at = 0.0
         while self.inp.actions:
             self.system_action(self.inp.actions.pop(0))
+        self.kbdmap_step()
         if now >= self.next_core_check:        # which core runs: cursor key encoding
             self.next_core_check = now + 0.25
             c = self.br.core_id()
@@ -937,12 +1144,17 @@ class Daemon:
                 self.rtc_schedule(2.0)
                 self.rtc_repeat = True
             reconf = down is not None and self.last_down is not None and down > self.last_down
+            if reconf:                                # the FPGA's INPUT register is zero again
+                self.sent = None
+                self.input_dirty = True
             self.follow_rate(down)
             if down is not None:
                 self.last_down = down
             self.lx_check(c, reconf)
             self.via_mega65_step(c, now)
             if c is not None and c != self.core:
+                if self.core is not None:
+                    self.kbdmap_close("core change")
                 self.core = c
                 if c == 1:
                     # picture = keyboard focus: the VIDEO register survives an m65d restart or a
@@ -959,7 +1171,8 @@ class Daemon:
                     self.CORE_NAMES.get(c, c),
                     "as dedicated keys + RSHIFT/cursor matrix" if self.inp.matrix_cursor
                     else "as dedicated keys only",
-                    ", Amiga key map + mouse" if self.inp.amiga else ""), flush=True)
+                    ", Amiga key map + mouse" if self.inp.amiga else
+                    ", Amiga mouse" if self.inp.qmouse else ""), flush=True)
         if self.rtc_due and time.time() >= self.rtc_due:
             self.rtc_write()
         changed, wait = self.inp.maintain(time.monotonic())   # hot-plug, mouse rate limit

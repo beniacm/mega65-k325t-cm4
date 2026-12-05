@@ -24,6 +24,7 @@ System keys (never passed to the core), Ctrl + Alt + ...:
     J = swap joystick ports 1 <-> 2 (pads and mouse)
     Insert = HDMI picture + keyboard: Linux (the Rockchip's own display, linux_fb) <-> MEGA65
     End = shut the Rockchip down safely; the MEGA65 screen says when it is safe to switch off
+    K = the keyboard map (PC key -> MEGA65 key) on the HDMI output; any other key closes it
 Mouse: Commodore 1351 in proportional mode on port 2 (all mice summed): the SID POTX/POTY
     values carry the position mod 64 (bits 6..1), left button = fire, right button = up.
     MOUSE_SCALE divides PC mouse counts (modern mice report far more counts than a 1351).
@@ -255,12 +256,19 @@ MOD_HOLD = 0.10
 CTRL_KEYS, ALT_KEYS = {29, 97}, {56, 100}
 SYSTEM_KEYS = {111: "reset", 59: "core mega65", 60: "core slot1", 88: "core toggle",  # Del F1 F2 F12
                36: "joyswap", 107: "poweroff",                                     # J (local), End
-               110: "view toggle"}                                                  # Insert
+               110: "view toggle",                                                  # Insert
+               37: "kbdmap"}                                                        # K: key map on HDMI
 # (The view hotkey is not an F key: with the keyboard released to Linux, Ctrl+Alt+Fn also
 #  switches the Linux console's virtual terminals.)
 # With the keyboard released to Linux only these stay MEGA65 hotkeys (Linux sees every key too:
 # m65d voids Ctrl+Alt+Insert in the console keymap; Ctrl+Alt+End means nothing there)
 LINUX_FOCUS_KEYS = {110, 107}                                                       # Insert, End
+# The keyboard map on the HDMI output (m65d kbdmap, Ctrl+Alt+K; m65kbdmap.py draws it through the
+# Linux picture): the keyboard stays with the core.  The next key that is not a modifier closes the
+# map and is not sent (nor its autorepeat and release); modifiers go to the core as usual, and the
+# Ctrl+Alt hotkeys work (m65d closes the map first).
+KBDMAP_ANY_KEY = True
+KBDMAP_KEEP = CTRL_KEYS | ALT_KEYS | {42, 54, 125, 126}                             # modifiers
 
 
 # Gamepad buttons
@@ -399,12 +407,19 @@ class InputHub:
         self.amiga_kbd = "amiga"            # its keyboard mode (m65d from the shell): "amiga" =
                                             # positional (AMIGA_KEYMAP), "mega65" = AMIGA_M65_KEYMAP
         self.latched = {}                   # keycode -> (names, drops the PC Shift), MEGA65 mode
+        self.qmouse = False                 # Amiga-style mouse (counters, port 1): Amiga, VIXEN-32
         self.actions = []                   # system-key actions for m65d (reset / core switch)
         self.linux_focus = False            # keyboards released to Linux (view linux)
+        self.kbdmap = False                 # m65d: the keyboard map is on the HDMI output
+        self.swallow = set()                # the key that closed the map (until released)
         self.lead = {}                      # keycode -> press time (modifier-first combos)
         self.keylog = []                    # last key events (m65ctl keylog)
         self.held = {}                      # keycode -> release time (released early, held)
         self.sys_held = set()               # system keys swallowed while held
+        self.mod_block = False              # a Ctrl+Alt hotkey fired: CTRL / ALT stay out of the
+                                            # matrix until both are physically released, so
+                                            # Ctrl+Alt+Del is a plain reset (no ALT = utility menu,
+                                            # no CTRL = boot hold in the MEGA65's HYPPO)
         self.pending = None                 # (timestamp, kind) of the oldest event not yet sent
         self.watch = inotify_dev_input()
         self.next_scan = 0.0                # periodic fallback rescan
@@ -630,6 +645,13 @@ class InputHub:
             # Page Up, no CAPS LOCK); only the modifiers are watched for the hotkeys
             if code in CTRL_KEYS or code in ALT_KEYS:
                 (dev.keys.add if val else dev.keys.discard)(code)
+        elif code in self.swallow:              # the key that closed the keyboard map: not sent
+            if val == 0:
+                self.swallow.discard(code)
+        elif self.kbdmap and KBDMAP_ANY_KEY and val == 1 and code not in KBDMAP_KEEP \
+                and not self._sys_combo(code, val):
+            self.actions.append("kbdmap off")
+            self.swallow.add(code)
         elif code == KEY_CAPSLOCK:
             if val == 1 and (not self.amiga or self.amiga_kbd == "mega65"):
                 self.caps = not self.caps       # latching key, like the real one
@@ -637,6 +659,7 @@ class InputHub:
             self.restore = val != 0 and not self.amiga
         elif self._sys_combo(code, val):
             if val == 1:
+                self.mod_block = True
                 if SYSTEM_KEYS[code] == "joyswap":
                     self.swap_ports()
                 else:
@@ -723,6 +746,11 @@ class InputHub:
         # with the keyboard released to Linux the MEGA65 sees no keyboard keys at all
         # (the modifiers are still tracked, only for the view hotkey)
         down = set() if self.linux_focus else set(self.kbd_keys) | set(self.held)
+        if self.mod_block:
+            if not self.kbd_keys & (CTRL_KEYS | ALT_KEYS):
+                self.mod_block = False          # both released: back to normal
+            else:
+                down -= CTRL_KEYS | ALT_KEYS
         for code in list(self.latched):
             if code not in down:
                 del self.latched[code]
@@ -777,20 +805,25 @@ class InputHub:
             mode, "positional" if mode == "amiga" else "MEGA65 legends"))
 
     def set_core(self, core_id):
-        """the running core (rk_bridge core id): 2 C64 and 3 Amiga read the cursor up/left keys
-        as dedicated keys only; 3 = Amiga: AMIGA_KEYMAP + quadrature mouse"""
-        self.matrix_cursor = core_id not in (2, 3)
+        """the running core (rk_bridge core id): 2 C64, 3 Amiga and 4 VIXEN-32 (M2M) read the
+        cursor up/left keys as dedicated keys only; 3 = Amiga: AMIGA_KEYMAP + quadrature mouse;
+        4 = VIXEN-32: the MEGA65 key map + the Amiga mouse (counters, port 1; VIXEN-32 decodes
+        an Amiga mouse on its port 1)"""
+        self.matrix_cursor = core_id not in (2, 3, 4)
         amiga = core_id == 3
+        qmouse = core_id in (3, 4)
         if amiga != self.amiga:
             self.amiga = amiga
             self.caps = self.restore = False
+        if qmouse != self.qmouse:
+            self.qmouse = qmouse
             for a in (self.ax, self.ay):
                 a.rate, a.burst, a.backlog = ((AMIGA_MOUSE_RATE, AMIGA_MOUSE_BURST, AMIGA_MOUSE_BACKLOG)
-                                              if amiga else (MOUSE_RATE, MOUSE_BURST, MOUSE_BACKLOG))
+                                              if qmouse else (MOUSE_RATE, MOUSE_BURST, MOUSE_BACKLOG))
 
     def _mouse_port(self):
-        # C64: 1351 on port 2; Amiga: mouse on port 1, joystick on port 2 (like an A500)
-        if self.amiga:
+        # C64: 1351 on port 2; Amiga / VIXEN-32: mouse on port 1, joystick on port 2 (like an A500)
+        if self.qmouse:
             return 2 if self.joy_swap else 1
         return 1 if self.joy_swap else 2
 
@@ -800,7 +833,7 @@ class InputHub:
         j = {1: 0, 2: 0}
         for p in self.pads:
             j[(3 - p.port) if self.joy_swap else p.port] |= p.joy()
-        if self.amiga:                      # Amiga: buttons travel with the counters (pots())
+        if self.qmouse:                     # Amiga mouse: buttons travel with the counters (pots())
             return j[1], j[2]
         btn = set().union(*(m.buttons for m in self.mice)) if self.mice else set()
         mb = (0x10 if BTN_LEFT in btn or self.script_buttons & 1 else 0) | \
@@ -820,8 +853,9 @@ class InputHub:
         """SID values (pot1 x, pot1 y, pot2 x, pot2 y); $FF = nothing connected.
         1351 proportional mode: bits 6..1 = position mod 64, bit 0 = noise (0 here).
         Amiga core: X position, Y position (increasing = down), buttons active low (b0 left,
-        b1 right, b2 middle), $01 = mouse on port 2 / $00 = port 1 (AExp K325T amiga_mouse.vhd)."""
-        if self.amiga:
+        b1 right, b2 middle), $01 = mouse on port 2 / $00 = port 1 (AExp K325T amiga_mouse.vhd);
+        the same for VIXEN-32 (core id 4)."""
+        if self.qmouse:
             btn = set().union(*(m.buttons for m in self.mice)) if self.mice else set()
             b = ((1 if BTN_LEFT in btn or self.script_buttons & 1 else 0) |
                  (2 if BTN_RIGHT in btn or self.script_buttons & 2 else 0) |

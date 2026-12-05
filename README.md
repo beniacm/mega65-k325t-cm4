@@ -219,6 +219,21 @@ Scripted input (control port): `type`, `typecase`, `key`, `keys`, `joy`, `restor
 `keys c0 .. c8 [dd]` holds a raw matrix state (hex columns, ORed with the USB keyboard); the optional
 tenth value holds the dedicated cursor keys (`10` = up, `20` = left).
 
+`m65ctl utilmenu` opens the MEGA65's boot utility menu (CONFIGURE, FDISK+FORMAT, KEYBOARD TEST): m65d
+holds ALT in the matrix for 6 s around a CPU reset (bitstreams with the OpenROM preload; once a ROM
+has run, HYPPO reloads flash slot 0 and opens the menu there).  On the MEGA65 core m65d rewrites the
+INPUT register at least every 0.25 s and after every reconfiguration, so a reload of the same core
+keeps the held keys.  After a Ctrl+Alt hotkey CTRL and ALT stay out of the matrix until both are
+released: Ctrl+Alt+Del is a plain reset (no ALT = utility menu, no CTRL = HYPPO's boot hold).
+
+**Keyboard map on HDMI** (Ctrl+Alt+K, `m65ctl kbdmap [on|off|toggle|pc|mega65]`):
+`rockchip/m65kbdmap.py` (a child process of m65d) draws which PC key sends which MEGA65 key into the
+Linux picture; the keyboard stays with the core.  Two pictures: a PC keyboard with the MEGA65 key on
+each key, and the MEGA65 keyboard with its PC keys (`M65_KBDMAP_VIEW=pc|mega65` in m65d.env picks the
+first); Ctrl+Alt+K steps on, other picture, off, and any other key closes it without reaching the
+core.  The map is derived by running m65input's own key handling on every key code, never copied.
+Refused on cores without the Linux picture and while the keyboard is with Linux.
+
 ### The machines in a browser (`scripts/m65web.py`)
 
 For the PC that has the HDMI capture dongle:
@@ -1040,6 +1055,9 @@ the Amiga core: `M65_SLOT1=amiga|c64` in `/root/m65/m65d.env` tells m65d which (
 `m65ctl core slot1`); both bitstreams are kept in `/root/m65/bit/`.  On the Radxa CM3 board slot 1
 holds the Amiga core since 2026-11-11 (`M65_SLOT1=amiga`); back to the C64:
 `m65flash.py write 1 /root/m65/bit/c64_k325t_cm4_radxacm3.bit` and `M65_SLOT1=c64`.
+`m65ctl amiga status|import|screen`: the Linux shell's state (with machine, Kickstart and the menu's
+CFM words), the Kickstart/ADF import, and `screen` = the shell's own text cells as one JSON line
+(rows, highlighted and greyed rows, the overlay window) for menu checks without HDMI capture.
 
 Card: **`/amiga/kick.rom`** = your Kickstart 1.3 (262,144 bytes, raw, no byte swap; not in git),
 ADF images in `/amiga`, settings in `/amiga/aexp-V1.cfg`.  Help opens the menu, "ADF:" + Space
