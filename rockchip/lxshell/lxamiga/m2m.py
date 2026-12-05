@@ -123,6 +123,15 @@ SHELL_SECTION = [
 ]
 SHELL_MAIN_LINES = 2                # main-menu lines the section adds (line + headline)
 
+# the machine and Kickstart choices (lxamiga.machine), two main-menu lines inserted before the core's
+# "RAM: %s" submenu (the one with the memory radio); radio items without a settings key: the shell
+# stores the choices itself ("shell:machine", "shell:kickstart")
+MACHINE_HELP = [' A machine sets the', ' chipset, CPU, memory,',
+                ' IDE and Kickstart, and', ' restarts the Amiga.', ' Greyed lines do not',
+                ' belong to it. Custom:', ' every line is free.']
+MACHINE_MAIN_LINES = 2
+KICK_NOTES = 2                      # text lines under the ROM list (what Auto chose, what is missing)
+
 
 def item_from_raw(text, raw, cfm_bit, help_index, key):
     """one config.vhd menu line (OPTM_ITEMS text + OPTM_GROUPS word) as a generic Item"""
@@ -135,8 +144,43 @@ def item_from_raw(text, raw, cfm_bit, help_index, key):
     return it
 
 
-def menu_from_m2m(data, shell_section=True, screen_dx=45):
-    """the .menu file (menu_gen.py, from config.vhd) + the shell section -> MenuModel"""
+def machine_items(groups, roms, width):
+    """the Machine and Kickstart submenus (Items; it.shell / it.choice mark them for the shell)"""
+    from lxamiga import machine as mc
+    desc = [{'type': 'submenu', 'text': ' Machine: %s', 'shell': 'machine_hdr'},
+            {'type': 'headline', 'text': ' Machine'},
+            {'type': 'line'}]
+    for mid, text in mc.MACHINES:
+        desc.append({'type': 'radio', 'text': ' ' + text, 'group': 'shell:machine', 'key': None,
+                     'shell': 'machine', 'choice': mid})
+    desc.append({'type': 'line'})
+    desc += [{'type': 'text', 'text': t} for t in MACHINE_HELP]
+    desc += [{'type': 'line'}, {'type': 'end', 'text': ' Back to main menu'}]
+    desc += [{'type': 'submenu', 'text': ' Kickstart: %s', 'shell': 'kick_hdr'},
+             {'type': 'headline', 'text': ' Kickstart ROM'},
+             {'type': 'line'},
+             {'type': 'radio', 'text': ' Auto (by machine)', 'group': 'shell:kick', 'key': None,
+              'shell': 'kick', 'choice': mc.AUTO}]
+    for r in roms[:mc.MAX_ROMS]:
+        desc.append({'type': 'radio', 'text': r.label(width), 'group': 'shell:kick', 'key': None,
+                     'shell': 'kick', 'choice': r.name})
+    if len(roms) > mc.MAX_ROMS:
+        desc.append({'type': 'text', 'text': ' (+%d more files)' % (len(roms) - mc.MAX_ROMS)})
+    desc.append({'type': 'line'})
+    desc += [{'type': 'text', 'text': '', 'shell': 'kick_note'} for _ in range(KICK_NOTES)]
+    desc += [{'type': 'line'}, {'type': 'end', 'text': ' Back to main menu'}]
+    items = items_from_description(desc, groups)
+    for it, d in zip(items, desc):
+        it.cfm_bit = None
+        it.shell = d.get('shell')
+        it.choice = d.get('choice')
+    return items
+
+
+def menu_from_m2m(data, shell_section=True, screen_dx=45, roms=None):
+    """the .menu file (menu_gen.py, from config.vhd) + the shell section -> MenuModel.
+    roms (a list of lxamiga.machine.Rom, may be empty): with it, the Machine and Kickstart submenus
+    too (before the core's memory submenu); None = the menu as before them"""
     core_groups = {v: k for k, v in data['core_groups'].items()}
 
     def key(raw, text):
@@ -164,6 +208,13 @@ def menu_from_m2m(data, shell_section=True, screen_dx=45):
         items[at:at] = shell
     extra = SHELL_MAIN_LINES if shell_section else 0
     dx = data['optm_dx'] + 2
+    mem = core_groups and {v: k for k, v in core_groups.items()}.get('MEM')
+    if shell_section and roms is not None and mem is not None:
+        first = next((i for i, it in enumerate(items) if it.cfm_bit is not None and it.g == mem), None)
+        opener = next((i for i in range(first, -1, -1) if items[i].submenu), None) if first else None
+        if opener is not None:
+            items[opener:opener] = machine_items(groups, roms, dx - 2)
+            extra += MACHINE_MAIN_LINES
     m = MenuModel(items, dx, data['optm_dy'] + extra + 2, screen_dx - dx, 0,
                   {'file': data['strings']['crtrom']}, data['help'], screen_dx)
     m.data = data

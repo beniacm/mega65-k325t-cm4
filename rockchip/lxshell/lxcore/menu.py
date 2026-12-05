@@ -25,7 +25,7 @@ A menu is a list of Items.  Two sources:
   * a core adapter converting its own format (lxamiga.m2m: the .menu file from config.vhd).
 """
 
-from lxcore.display import (DX, SA_STD, SA_STD_INV, SA_TTLE, NC_VE_LEFT, NC_SH, NC_VE_RIGHT,
+from lxcore.display import (DX, SA_STD, SA_STD_INV, SA_TTLE, SA_DIM, NC_VE_LEFT, NC_SH, NC_VE_RIGHT,
                             SEL_MULTI, SEL_SINGLE)
 from lxcore.keys import KEY, KEY_UP, KEY_DOWN, KEY_RETURN, KEY_SPACE, KEY_RUNSTOP, KEY_HELP
 
@@ -143,6 +143,9 @@ class Menu:
         # (n, summary) -> the text shown for submenu n's "%s": the adapter may show what is in effect
         # when the chosen item is not (None = the chosen item, as M2M does)
         self.summary_hook = None
+        # greyed-out items (the adapter's choice, e.g. memory sizes a machine does not have): drawn
+        # dimmed, the cursor skips them, they cannot be chosen.  Empty = M2M's menu exactly.
+        self.disabled = set()
 
     # _OPTM_STRUCT: per item its (sub)menu number and whether it is visible at the current level
     def struct(self):
@@ -238,6 +241,9 @@ class Menu:
                 rep = self.replacement(n)
                 if rep is not None:
                     s.printxy(self.rpl_s(it.text, rep, d.dx - 2), d.x + 1, d.y + 1 + row)
+        for n, row in rows.items():                 # greyed-out items
+            if n in self.disabled:
+                s.attr_span(d.x + 1, d.y + 1 + row, d.dx - 2, SA_DIM)
         for n, row in rows.items():                 # selection markers and separator lines
             it = d.items[n]
             if self.stdsel[n]:
@@ -282,6 +288,8 @@ class Menu:
         return cleared
 
     def selectable(self, n):
+        if n in self.disabled:
+            return False
         it = self.d.items[n]
         return it.submenu or it.g != 0
 
@@ -289,7 +297,9 @@ class Menu:
     # Returns the index the menu was closed on.
     def run(self, cur, on_select):
         d = self.d
-        size = d.size
+        vis = self.struct()[1]
+        if vis[cur] and not self.selectable(cur):   # the start item was greyed out meanwhile
+            cur = self._next_selectable(cur, 1, vis)
         old = cur
         while True:
             vis = self.struct()[1]
@@ -299,12 +309,7 @@ class Menu:
             self.cur = cur
             k = yield KEY
             if k == KEY_UP or k == KEY_DOWN:
-                step = -1 if k == KEY_UP else 1
-                n = cur
-                while True:
-                    n = (n + step) % size
-                    if vis[n] and self.selectable(n):
-                        break
+                n = self._next_selectable(cur, -1 if k == KEY_UP else 1, vis)
                 self.select(old, False)
                 cur = old = n
                 continue
@@ -339,7 +344,8 @@ class Menu:
             else:
                 for n2, o in enumerate(d.items):
                     if o.word == it.word and n2 != cur:
-                        self.marker(n2, ' ')        # (fatal in the firmware if not on this level)
+                        if vis[n2]:                 # (fatal in the firmware if not on this level)
+                            self.marker(n2, ' ')
                         self.stdsel[n2] = False
                 self.marker(cur, chr(SEL_MULTI))
                 self.stdsel[cur] = True
@@ -347,6 +353,14 @@ class Menu:
             yield from on_select(cur, it.word, r9, k)
             if it.word == CLOSE:
                 return cur
+
+    def _next_selectable(self, cur, step, vis):
+        n = cur
+        for _ in range(self.d.size):
+            n = (n + step) % self.d.size
+            if vis[n] and self.selectable(n):
+                return n
+        return cur
 
     def _level_change(self, it, cur):
         if it is None or it.g == CLOSE:        # leave the submenu
@@ -357,7 +371,7 @@ class Menu:
             self.level = ids[cur]
             self.mainsel = cur
             n = cur + 1
-            while n < self.d.size and self.d.items[n].g == 0:
+            while n < self.d.size and (self.d.items[n].g == 0 or n in self.disabled):
                 n += 1
             if n >= self.d.size:
                 raise RuntimeError('submenu without a selectable item')

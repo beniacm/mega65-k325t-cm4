@@ -104,6 +104,7 @@ def main():
         d.input_dirty, d.pots_override, d.sent, d.lat = True, None, None, []
         d.lx, d.lx_retry, d.lx_kbd, d.core = None, 0.0, None, 3
         d.lx_core, d.lx_probed, d.lx_settle = None, False, 0.0
+        d.util_alt_until, d.sent_at, d.keys_ctrl = 0.0, 0.0, 0     # m65d attributes since 2026-12-04
 
         def spin(seconds):
             end = time.monotonic() + seconds
@@ -133,6 +134,16 @@ def main():
         d.input_dirty = True
         spin(0.2)
         assert d.lx.menu_open and m.csr & 4
+        # "amiga screen": the shell's own cells, one JSON line (the board check without HDMI capture)
+        import json
+        scr = d.amiga('screen')
+        assert scr.startswith('ok {') and '\n' not in scr, scr[:80]
+        js = json.loads(scr[3:])
+        assert js['menu'] and js['window'] == [20, 0, 25, 30], js['window']
+        assert any('Machine: Custom' in row for row in js['rows']) and len(js['inv']) == 1, js
+        assert 'ADF' in js['rows'][js['inv'][0]] and js['dim'] == [], js
+        st_ = d.amiga('status')
+        assert ' machine=- kick=kick.rom cfm=' in st_, st_
         d.inp.cols[1] = 1 << 2                          # "A" while the menu is open: not forwarded
         d.input_dirty = True
         spin(0.1)
@@ -291,12 +302,13 @@ def slot1_via_mega65(m):
             assert len(mons) == 2 and iprogs == [0]
             # C64 -> MEGA65: one IPROG to 0; MEGA65 -> Amiga: the reconfig, no IPROG
             cur[0] = 2
-            assert d.switch_core('mega65') == 'ok switching to mega65' and iprogs == [0, 0]
+            # (switch_core_now: switch_core queues a request while the previous switch runs)
+            assert d.switch_core_now('mega65') == 'ok switching to mega65' and iprogs == [0, 0]
             cur[0] = 1
-            assert d.switch_core('amiga') == 'ok switching to amiga' and len(mons) == 4 and iprogs == [0, 0]
+            assert d.switch_core_now('amiga') == 'ok switching to amiga' and len(mons) == 4 and iprogs == [0, 0]
             # the MEGA65 never comes: given up after 30 s, one line
             cur[0] = 2
-            d.switch_core('amiga')
+            d.switch_core_now('amiga')
             d.via_mega65_step(2, time.time() + 31)
             assert d.via_mega65 is None
         assert 'via the MEGA65 (flash 0x000000, then 0x800000)' in out.getvalue(), out.getvalue()
@@ -406,6 +418,7 @@ def daemon(m, version, tmp):
     d.input_dirty, d.pots_override, d.sent, d.lat = True, None, None, []
     d.lx, d.lx_retry, d.lx_kbd, d.core = None, 0.0, None, None
     d.lx_core, d.lx_probed, d.lx_settle = None, False, 0.0
+    d.util_alt_until, d.sent_at, d.keys_ctrl = 0.0, 0.0, 0
     return d
 
 

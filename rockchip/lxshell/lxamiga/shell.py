@@ -23,11 +23,12 @@ import zlib
 from lxcore import settings as st
 from lxcore.browser import Browser
 from lxcore.display import FC_HE_LEFT, FC_HE_RIGHT, LD_PROGRESS
-from lxcore.keys import KEY, KEY_SPACE, KEY_HELP, KEY_RUNSTOP
+from lxcore.keys import KEY, KEY_SPACE, KEY_HELP, KEY_RUNSTOP, KEY_RETURN
 from lxcore.menu import Menu, CLOSE
 from lxcore.pages import show_pages, message
 from lxcore.runner import Runner
 from lxamiga import m2m as hb
+from lxamiga import machine as mc
 
 TRACK = 5632
 ADF_MIN, ADF_MAX = 160 * TRACK, 166 * TRACK
@@ -95,6 +96,8 @@ class AmigaShell(Runner):
         self.scr_cand, self.scr_cnt, self.scr_applied = None, 0, None
         self.values = {}                # the stored settings (amiga.settings), by name
         self.saved_values = None
+        self.roms = []                  # the Kickstart files of the Amiga directory (machine.Rom)
+        self.kick_loaded = None         # file name of the Kickstart in the core (None: not known)
         self.next_bg = self.next_scr = self.next_rtc = 0.0
         self.preset_dir = PRESET_DIR
         self.screen_src = None          # where the screen offsets came from (logged when it changes)
@@ -136,11 +139,31 @@ class AmigaShell(Runner):
                 continue
             if zlib.crc32(raw) & 0xFFFFFFFF == self.menu_id:
                 self.log('lxshell: menu data %s (id %08X)' % (p, self.menu_id))
+                self.roms = mc.scan_roms(self.dir)
                 return hb.menu_from_m2m(json.loads(raw.decode('ascii')),
-                                        getattr(self, 'shell_section', True), self.scr.dx), None
+                                        getattr(self, 'shell_section', True), self.scr.dx,
+                                        self.roms), None
         return None, 'no menu data for this core (id %08X)' % self.menu_id
 
-    def kickstart(self):
+    def kickstart(self, sel=None):
+        """(data, info) of the Kickstart to load, or (None, message).  The file: the machine /
+        Kickstart choice (lxamiga.machine; a settings file without them = what kick.rom is today);
+        no ROM file at all = today's lookup (kick.rom, then the card image) with its messages"""
+        self.roms = mc.scan_roms(self.dir)
+        m, k = mc.effective(self.values, self.dir)
+        chip = mc.chipset_text(self.mdef, sel) if self.mdef and sel else None
+        rom, note = mc.resolve(m, k, self.roms, chip)
+        if rom is not None:
+            p = self.path(rom.name)
+            try:
+                with open(p, 'rb') as f:
+                    data = f.read((1 << 20) + 1)
+            except OSError as e:
+                data = None
+                self.log('lxshell: %s: %s' % (p, e))
+            if data is not None and len(data) in KICK_SIZES:
+                self.kick_loaded = rom.name
+                return data, '%s %s%s' % (p, rom.version(), ' (%s)' % note if note else '')
         p = self.path('kick.rom')
         try:
             with open(p, 'rb') as f:
@@ -158,6 +181,7 @@ class AmigaShell(Runner):
         if len(data) not in KICK_SIZES:
             return None, 'Kickstart of the wrong size:\\n %s\\n %d bytes (256 or 512 KB expected).' % (
                 fit(src), len(data))
+        self.kick_loaded = 'kick.rom' if src == p else 'card image'
         return data, src
 
     def load_values(self):
@@ -177,7 +201,7 @@ class AmigaShell(Runner):
         try:
             os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
             with open(self.state_path, 'w') as f:
-                json.dump({'adf': self.adf}, f)
+                json.dump({'adf': self.adf, 'kick': self.kick_loaded}, f)
         except OSError as e:
             self.log('lxshell: %s: %s' % (self.state_path, e))
 
@@ -233,10 +257,16 @@ class AmigaShell(Runner):
         if self.mdef:
             self.values, how = self.load_values()
             sel = st.selection_from_values(self.mdef, self.values)
+            machine = mc.effective(self.values, self.dir)[0]
+            fixed = mc.constrain(self.mdef, sel, machine)
             words = hb.cfm_words(self.mdef, sel)
-            self.log('lxshell: ' + how)
+            self.log('lxshell: ' + how + ', machine %s' % machine)
+            if fixed:
+                self.log('lxshell: lines the %s does not have, set to its defaults: %s'
+                         % (mc.MACHINE_TEXT[machine], ' '.join(fixed)))
         else:
             words = b.cfm_defaults()
+            sel = None
             self.values = {}
             self.log('lxshell: no menu data: the core starts with its factory defaults')
         b.cfm_write(words)
@@ -259,7 +289,7 @@ class AmigaShell(Runner):
         # Kickstart: wait for it with the core held
         shown = False
         while True:
-            data, info = self.kickstart()
+            data, info = self.kickstart(sel)
             if data is not None:
                 break
             if not shown:
@@ -328,6 +358,13 @@ class AmigaShell(Runner):
             self.values = v or {}
         self.load_screen_offsets(apply_now=False)
         state = self.read_state()
+        self.roms = mc.scan_roms(self.dir)
+        self.kick_loaded = state.get('kick')
+        if self.kick_loaded is None and self.mdef:   # a shell from before: what the settings say
+            sel = hb.selection_from_cfm(self.mdef, self.cfm, self.values)
+            rom = mc.resolve(*mc.effective(self.values, self.dir), self.roms,
+                             mc.chipset_text(self.mdef, sel))[0]
+            self.kick_loaded = rom.name if rom else None
         req, parse = b.rd_many([0x7000, 0x7010], hb.DEV_ADF, CSR_WIN)
         if req == REQ_OK and parse == PT_OK and state.get('adf') and os.path.exists(state['adf']):
             self.open_adf(state['adf'])
@@ -356,17 +393,15 @@ class AmigaShell(Runner):
         else:
             self.open_key = (67, 67, False)
 
-    def new_menu(self):
-        m = Menu(self.mdef, self.scr)
-        m.summary_hook = self.summary_in_effect
-        return m
-
     def summary_in_effect(self, n, text):
         """the RAM submenu's summary shows the memory radio's choice ("512K+512K Slow"); with the
         AGA chipset the core ignores that choice: AGA runs with 2 MB chip RAM (the cache's) and no
         slow RAM (mega65.vhd: main_mem_chip2m, main_mem_slow), so the summary says so.  Only the
         text shown changes: the menu file, the stored choice and the CFM bits stay as they are."""
         d = self.mdef
+        shell = getattr(d.items[n], 'shell', None)
+        if shell == 'kick_hdr':
+            return self.kick_summary()
         c = d.data['c_menu']
         aga, mem = c.get('CHIPSET_AGA'), d.data['core_groups'].get('MEM')
         if aga is None or mem is None or not self.menu.stdsel[self.item_of_line(aga)]:
@@ -409,6 +444,7 @@ class AmigaShell(Runner):
             self.hide()
             yield from self.close_menu()
             return
+        self.refresh_roms()
         m = self.menu
         # RP_OPTM_START: keyboard to the menu, mouse port stays (JOY_1_AT_OSD), joystick 2 off
         g = self.mdef.data['general']
@@ -419,6 +455,7 @@ class AmigaShell(Runner):
         self.kbd_to_core = False
         self.menu_open = True
         m.stdsel = hb.selection_from_cfm(self.mdef, self.cfm, self.values)
+        self.machine_to_menu()
         adf_n = self.adf_index()
         m.stdsel[adf_n] = self.adf is not None
         m.labels[adf_n] = os.path.basename(self.adf) if self.adf else None
@@ -465,12 +502,22 @@ class AmigaShell(Runner):
             yield from self.mount_dialog(n)
         if it.g == CLOSE:
             return
+        if it.shell == 'machine':
+            yield from self.choose_machine(n)
+            return
+        if it.shell == 'kick':
+            yield from self.choose_kick(n)
+            return
         if it.shell:
             self.values[it.key] = int(m.stdsel[n])
             if it.shell == 'rtc' and m.stdsel[n]:
                 self.rtc_write()
             return
-        yield from self.apply_cfm()
+        rom = self.auto_rom_change() if d.core_groups.get(it.g) == 'CHIPSET' else None
+        if rom is not None:                     # Custom + Auto: the chipset line chose another ROM
+            yield from self.apply_machine(rom, n)
+        else:
+            yield from self.apply_cfm()
         name = d.core_groups.get(it.g)
         if name == 'FILTER':
             self.load_filter()
@@ -531,7 +578,8 @@ class AmigaShell(Runner):
         merged = dict(self.values)
         merged.update(v)
         self.values = merged
-        if v == before:
+        old = self.saved_values or {}
+        if v == before and all(merged.get(k) == old.get(k) for k in (mc.K_MACHINE, mc.K_KICK)):
             return
         try:
             os.makedirs(self.dir, exist_ok=True)
@@ -540,6 +588,218 @@ class AmigaShell(Runner):
             self.log('lxshell: settings saved')
         except OSError as e:
             self.log('lxshell: saving the settings failed: %s' % e)
+
+    # ------------------------------------------------------------------ machine and Kickstart
+    def refresh_roms(self):
+        """the Kickstart files again (one may have been added or removed): a changed list rebuilds
+        the menu (its Kickstart submenu lists them)"""
+        if not self.mdef:
+            return
+        roms = mc.scan_roms(self.dir)
+        if [(r.name, r.vr) for r in roms] == getattr(self, 'menu_roms', None):
+            return
+        mdef, err = self.load_menu()
+        if mdef:
+            self.mdef = mdef
+            self.menu = self.new_menu()
+
+    def new_menu(self):
+        m = Menu(self.mdef, self.scr)
+        m.summary_hook = self.summary_in_effect
+        self.menu_roms = [(r.name, r.vr) for r in self.roms]
+        return m
+
+    def shell_item(self, kind, choice):
+        return next((n for n, it in enumerate(self.mdef.items)
+                     if getattr(it, 'shell', None) == kind and it.choice == choice), None)
+
+    def machine_to_menu(self):
+        """machine / Kickstart radios, greyed lines and the Kickstart notes from the stored choice"""
+        m, d = self.menu, self.mdef
+        mach, kick = mc.effective(self.values, self.dir)
+        for n, it in enumerate(d.items):
+            kind = getattr(it, 'shell', None)
+            if kind == 'machine':
+                m.stdsel[n] = it.choice == mach
+            elif kind == 'kick':
+                m.stdsel[n] = it.choice == kick
+        m.disabled = mc.disabled(d, mach)
+        self.update_kick_notes()
+
+    def kick_resolved(self):
+        mach, kick = mc.effective(self.values, self.dir)
+        return mc.resolve(mach, kick, self.roms, mc.chipset_text(self.mdef, self.menu.stdsel))
+
+    def kick_summary(self):
+        """the main line "Kickstart: %s": the version, or "Auto <version>"; "!" = not what was asked"""
+        rom, note = self.kick_resolved()
+        if rom is None:
+            return 'none!'
+        if mc.effective(self.values, self.dir)[1] == mc.AUTO:
+            return 'Auto %s%s' % (rom.short() if rom.vr else rom.stem, '!' if note else '')
+        return 'missing!' if note else rom.version() if rom.vr else rom.stem
+
+    def update_kick_notes(self):
+        d = self.mdef
+        w = d.dx - 2
+
+        def fit(t):
+            return t if len(t) <= w else t[:w - 1] + '~'
+        rom, note = self.kick_resolved()
+        if rom is None:
+            lines = [' No Kickstart file!', ' (kick*.rom 256/512 KB)']
+        else:
+            lines = [fit(' Uses ' + rom.name), fit(' (%s)' % note) if note else '']
+        notes = [it for it in d.items if getattr(it, 'shell', None) == 'kick_note']
+        for it, t in zip(notes, lines):
+            it.text = t
+
+    def read_rom(self, rom):
+        try:
+            with open(self.path(rom.name), 'rb') as f:
+                data = f.read((1 << 20) + 1)
+        except OSError as e:
+            self.log('lxshell: %s: %s' % (self.path(rom.name), e))
+            return None
+        return data if len(data) in KICK_SIZES else None
+
+    def confirm(self, lines):
+        """a full-screen question; RETURN = yes, Run/Stop (or Space / Help) = no; back to the menu"""
+        self.hide()
+        message(self.scr, '\\n ' + '\\n '.join(lines) + '\\n')
+        self.show_full()
+        while True:
+            k = yield KEY
+            if k == KEY_RETURN:
+                ok = True
+                break
+            if k in (KEY_RUNSTOP, KEY_SPACE, KEY_HELP):
+                ok = False
+                break
+        self.hide()
+        self.menu.show()
+        self.show_menu_window()
+        return ok
+
+    RESTART_LINES = ['The Amiga restarts (cold boot): what is',
+                     'not saved in it is lost.  A floppy stays',
+                     'in the drive.']
+
+    def choose_machine(self, n):
+        """a machine: its lines and Kickstart in one step, after a confirmation; Custom: nothing
+        changes in the Amiga, every line becomes free (the Kickstart in effect is kept)"""
+        m, d = self.menu, self.mdef
+        new = d.items[n].choice
+        mach, kick = mc.effective(self.values, self.dir)
+        if new == mc.CUSTOM:
+            self.values[mc.K_MACHINE] = mc.CUSTOM
+            if kick == mc.AUTO:                 # pin what runs: Custom's Auto follows the chipset
+                rom = self.kick_resolved()[0]
+                kick = rom.name if rom else mc.AUTO
+            self.values[mc.K_KICK] = kick
+            self.machine_to_menu()
+            m.show()
+            return
+        sel = mc.apply_defaults(d, list(m.stdsel), new)
+        rom, note = mc.resolve(new, mc.AUTO, self.roms, mc.chipset_text(d, sel))
+        lines = ['Switch to the %s?' % mc.MACHINE_TEXT[new], '']
+        lines += mc.describe(d, sel)
+        if rom is None:
+            lines += ['Kickstart: no kick*.rom file: the', '           Kickstart is not changed.']
+        else:
+            lines.append(('Kickstart: %s %s' % (rom.version(), rom.name))[:43])
+            if note:
+                lines.append(('           (%s found)' % note)[:43])
+        lines += [''] + self.RESTART_LINES + ['', 'RETURN = switch     Run/Stop = cancel']
+        ok = yield from self.confirm(lines)
+        if not ok:
+            self.machine_to_menu()              # the radio back to the machine in effect
+            m.show()
+            return
+        for k, it in enumerate(d.items):
+            if it.cfm_bit is not None:
+                m.stdsel[k] = sel[k]
+        self.values[mc.K_MACHINE] = new
+        self.values[mc.K_KICK] = mc.AUTO
+        self.machine_to_menu()
+        m.show()
+        if rom is None:
+            yield from self.apply_cfm()
+        else:
+            yield from self.apply_machine(rom, n)
+        self.log('lxshell: machine %s, Kickstart %s%s' % (
+            new, rom.name if rom else '-', ' (%s)' % note if note else ''))
+
+    def choose_kick(self, n):
+        m, d = self.menu, self.mdef
+        new = d.items[n].choice
+        mach, kick = mc.effective(self.values, self.dir)
+        rom, note = mc.resolve(mach, new, self.roms, mc.chipset_text(d, m.stdsel))
+        if rom is not None and rom.name != self.kick_loaded:
+            lines = ['Load Kickstart %s?' % rom.version(), '', ('File: %s' % rom.name)[:43]]
+            if new == mc.AUTO:
+                lines.append(('(Auto for the %s%s)' % (
+                    mc.MACHINE_TEXT[mc.auto_machine(mach, mc.chipset_text(d, m.stdsel))],
+                    ': ' + note if note else ''))[:43])
+            lines += [''] + self.RESTART_LINES + ['', 'RETURN = load       Run/Stop = cancel']
+            ok = yield from self.confirm(lines)
+            if not ok:
+                self.machine_to_menu()
+                m.show()
+                return
+        self.values[mc.K_MACHINE] = mach
+        self.values[mc.K_KICK] = new
+        self.machine_to_menu()
+        m.show()
+        if rom is not None and rom.name != self.kick_loaded:
+            yield from self.apply_machine(rom, n)
+            self.log('lxshell: Kickstart %s (%s)%s' % (rom.name, new, ' (%s)' % note if note else ''))
+
+    def auto_rom_change(self):
+        """Custom + Auto: the ROM the chipset line now stands for, if another one is loaded"""
+        mach, kick = mc.effective(self.values, self.dir)
+        if mach != mc.CUSTOM or kick != mc.AUTO or self.kick_loaded is None:
+            return None
+        rom = self.kick_resolved()[0]
+        return rom if rom is not None and rom.name != self.kick_loaded else None
+
+    def apply_machine(self, rom, n=None):
+        """hold, the changed CFM windows + the Kickstart, release: one cold boot (apply_cfm's rule
+        for machine lines, with the ROM written while the core is held, as at the start)"""
+        b, d, m = self.bus, self.mdef, self.menu
+        data = self.read_rom(rom)
+        if data is None:
+            self.log('lxshell: %s unreadable: the Kickstart is not changed' % rom.name)
+            yield from self.apply_cfm()
+            return
+        if n is not None:
+            try:
+                self.scr.printxy('<Loading Kickstart>', d.x + 1, d.y + 1 + m.row_of(n))
+            except ValueError:
+                pass
+            self.scr.flush(self.port)
+        new = hb.cfm_words(d, m.stdsel, self.cfm)
+        changed = [w for w in range(16) if new[w] != self.cfm[w]]
+        self.log('lxshell: machine change: hold, write%s Kickstart %s, release (one cold boot)'
+                 % (' CFM +' if changed else '', rom.name))
+        self.holding = True
+        csr = b.rd(hb.CSR)
+        b.wr(hb.CSR, csr | hb.CSR_RESET)
+        if changed:
+            b.cfm_write(new, changed)
+        t0 = self.mono()
+        for _ in b.write_bytes_iter(hb.DEV_KICK, 0, data):
+            yield None
+        b.sync()
+        b.wr(hb.CSR, csr & ~hb.CSR_RESET)
+        b.sync()
+        self.holding = False
+        self.cfm = new
+        self.kick_loaded = rom.name
+        self.write_state()
+        self.update_open_key()
+        self.log('lxshell: Kickstart %s (%d KB) in %.2f s' % (rom.name, len(data) >> 10, self.mono() - t0))
+        m.show()
 
     # ------------------------------------------------------------------ floppy
     def mount_dialog(self, n):

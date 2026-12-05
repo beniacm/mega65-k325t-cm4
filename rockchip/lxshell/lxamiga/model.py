@@ -266,6 +266,8 @@ class ModelMaster:
             if a < len(self.kick):
                 self.kick[a] = v & 0xFF
                 self.kick_writes += 1
+                if not self.held() and (not self.events or self.events[-1][0] != 'kick_while_running'):
+                    self.events.append(('kick_while_running', a))
         elif d == 0x103:
             if w == 0xFFFF:
                 self._adf_csr_write(o, v)

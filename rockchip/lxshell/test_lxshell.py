@@ -197,7 +197,7 @@ def test_menu_draw_and_close():
         r = started(Rig(tmp))
         r.key(r.HELP)
         assert r.m.csr & hb.CSR_OSM
-        assert r.m.osm_xy == (20 << 8) and r.m.osm_dxdy == (25 << 8 | 28)
+        assert r.m.osm_xy == (20 << 8) and r.m.osm_dxdy == (25 << 8 | 30)    # 24 core lines + Linux Module (2) + Machine, Kickstart (2) + frame
         assert not r.m.csr & hb.CSR_KBD and r.m.csr & hb.CSR_JOY1 and not r.m.csr & hb.CSR_JOY2
         assert r.sh.filter_input([0xFF] * 9, 0x30) == ([0] * 9, 0)
         rows = r.screen()
