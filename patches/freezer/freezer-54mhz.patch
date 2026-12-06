@@ -1,0 +1,79 @@
+--- a/freezer_common.c
++++ b/freezer_common.c
+@@ -178,6 +178,18 @@
+   COPY_AND_RETURN_ROM("UNKNOWN    ")
+ }
+ 
++/*
++ * QMTech K325T core with the 54 MHz CPU mode: $D7E2 reads %0101001T (T = turbo: the CPU clock is
++ * 54 MHz instead of 40.5 MHz).  Every other core reads $FF
++ * there (reserved), so the 54 MHz setting appears only on that core.  $D7E2 lies in the
++ * $D710-$D7FF block that a freeze saves and an unfreeze writes back, so the frozen value is the
++ * frozen program's turbo state; on any other core writing it back has no effect.
++ */
++unsigned char turbo54_capable(void)
++{
++  return (lpeek(0xffd37e2L) & 0xfe) == 0x52;
++}
++
+ unsigned char detect_cpu_speed(void)
+ {
+   // Technically this is more correct, involving the 2 MHz flag:
+@@ -189,10 +201,11 @@
+   //          (freeze_peek(0xffd0030L) & 0x01)))
+   //    return 40;
+ 
+-  if (freeze_peek(0xffd367dL) & 0x10)
+-    return 40;
+-  if (freeze_peek(0xffd3054L) & 0x40)
++  if ((freeze_peek(0xffd367dL) & 0x10) || (freeze_peek(0xffd3054L) & 0x40)) {
++    if (turbo54_capable() && freeze_peek(0xffd37e2L) == 0x53)
++      return 54;
+     return 40;
++  }
+   if (freeze_peek(0xffd3031L) & 0x40)
+     return 3;
+   if (freeze_peek(0xffd0030L) & 0x01)
+--- a/freezer.c
++++ b/freezer.c
+@@ -183,9 +183,20 @@
+     freeze_poke(0xffd3031L, freeze_peek(0xffd3031L) | 0x40);
+     freeze_poke(0xffd3054L, freeze_peek(0xffd3054L) | 0x40);
+     // freeze_poke(0xffd367dL, freeze_peek(0xffd367dL) | 0x10);
++    if (turbo54_capable())
++      freeze_poke(0xffd37e2L, 0x52);   // 40 MHz, turbo off
+     break;
+   case 40:
++    if (turbo54_capable()) {
++      // K325T 54 MHz core: 54 MHz = the 40 MHz setting plus the turbo bit ($D7E2 bit 0)
++      freeze_poke(0xffd37e2L, 0x53);
++      break;
++    }
++    // otherwise on to 1 MHz, as before
++  case 54:
+   default:
++    if (turbo54_capable())
++      freeze_poke(0xffd37e2L, 0x52);   // turbo off
+     // Make it 1MHz: !2MHZ && !FAST && !VFAST
+     freeze_poke(0xffd0030L, 0);
+     freeze_poke(0xffd3031L, freeze_peek(0xffd3031L) & 0xbf);
+@@ -415,6 +426,9 @@
+     case 40:
+       lcopy((unsigned long)" 40", (unsigned long)&freeze_menu[CPU_FREQ_OFFSET], 3);
+       break;
++    case 54:
++      lcopy((unsigned long)" 54", (unsigned long)&freeze_menu[CPU_FREQ_OFFSET], 3);
++      break;
+     default:
+       lcopy((unsigned long)"???", (unsigned long)&freeze_menu[CPU_FREQ_OFFSET], 3);
+       break;
+--- a/freezer_common.h
++++ b/freezer_common.h
+@@ -30,6 +30,7 @@
+ void set_palette(void);
+ char *detect_rom(void);
+ unsigned char detect_cpu_speed(void);
++unsigned char turbo54_capable(void);
+ uint8_t nybl_to_screen(uint8_t v);
+ unsigned char petscii_to_screen(unsigned char petscii);
+ void screen_of_death(char *msg);
