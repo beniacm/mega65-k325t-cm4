@@ -25,7 +25,8 @@ The combination running on the reference rig (Radxa CM3), tested together:
 | part | version |
 |---|---|
 | this repository | tag `rig-2026-12-05` |
-| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` tag `rig-2026-12-05` (built at commit `c58ca80ab`; documentation and comments on top), target `qmtech-k325t-cm4-radxacm3` (build "menu2": 7,830,480 bytes as `m65flash.py` counts) |
+| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` built at commit `25f4cc1b5` (documentation and comments on top), target `qmtech-k325t-cm4-radxacm3` with the 54 MHz CPU mode (configuration data 7,733,216 bytes as `m65flash.py` counts, md5 569f7562bd4b5b24932e1d56e3f4d319) |
+| MEGA65 freezer | `FREEZER.M65` with the 54 MHz entry, `patches/freezer/` (md5 e13de3bdda774c422dcc94b6aaf8cf4a) |
 | X16 core, flash slot 1 | `x16-k325t` tag `rig-2026-12-05` (bitstream "t3f": configuration data md5 d133fe5b9054024f4dd4d0c0528ff99b, X16 interface version 5) |
 | C64 core (optional, slot 1 instead of the X16) | `c64mega65-k325t-cm4` branch `qmtech-k325t-cm4`, commit `88c11ff`, `K325T/build.sh radxacm3` |
 | module OS | Radxa Debian 12 image `radxa-cm3-rpi-cm4-io_bookworm_kde_r2`, kernel 6.1.84-18-rk2410-nocsf |
@@ -144,10 +145,17 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
    ```
    Check out the commits of the known-good set.  `mega65-core/` and `x16-k325t/` are separate
    repositories inside this one's directory (git-ignored here).
-2. **Bitstreams.**  MEGA65: `scripts/build.sh qmtech-k325t-cm4-radxacm3` →
-   `mega65-core/bin/qmtech-k325t-cm4-radxacm3.bit`; also `make freezer_files` in `mega65-core` for the
-   card's system files (`mega65-core/sdcard-files/*.M65`).  X16: as described in the x16-k325t
-   repository.  Optional C64: `K325T/build.sh radxacm3` in `c64mega65-k325t-cm4`.
+2. **Bitstreams.**  MEGA65 (slot 0 build, 54 MHz CPU mode):
+   ```
+   K325T_CPU_HZ=54000000 K325T_CLKSW=1 K325T_IMPL=extratiming K325T_PLACE=ExtraPostPlacementOpt \
+     K325T_THREADS=4 scripts/build.sh qmtech-k325t-cm4-radxacm3
+   ```
+   → `mega65-core/bin/qmtech-k325t-cm4-radxacm3.bit`; without the variables the build has the 40.5 MHz
+   clock only.  Check the timing summary: the 54 MHz clock (`cpu54`) has little slack; if a build
+   misses it, try another `K325T_PLACE` (the core fork's README).  Also `make freezer_files` in
+   `mega65-core` for the card's system files (`mega65-core/sdcard-files/*.M65`), then replace
+   `sdcard-files/FREEZER.M65` with the patched one (`patches/freezer/README.md`).  X16: as described
+   in the x16-k325t repository.  Optional C64: `K325T/build.sh radxacm3` in `c64mega65-k325t-cm4`.
 3. **Module OS.**  Radxa's Debian 12 image `radxa-cm3-rpi-cm4-io_bookworm_kde_r2` (check it against
    Radxa's `r2.sha512sum`), written to the eMMC with rkdeveloptool, the module in maskrom on the
    carrier's mini-USB port (USB 2207:350a):
@@ -524,7 +532,9 @@ The [mega65-tools](https://github.com/MEGA65/mega65-tools) reach the board like 
 ### MEGA65 (`mega65-core-k325t-cm4`)
 
 Targets `qmtech-k325t-cm4-radxacm3` (Radxa) and `qmtech-k325t-cm4` (Luckfox); board id `$62`, 40.5 MHz
-CPU.  HYPPO on this target boots from the card only (no flash menu, no onboarding); the bitstream
+CPU; the Radxa slot 0 build also runs the CPU at 54 MHz on request (`POKE $D7E2,1`, `$FFD71F1` bit 1
+or the freezer's CPU (F)REQ entry `54MHZ`; reset returns to 40.5 MHz; details, differences and test
+coverage in the core fork's README).  HYPPO on this target boots from the card only (no flash menu, no onboarding); the bitstream
 pre-loads OpenROM for the boot utility menu (`K325T_CHIPRAM_PRELOAD = openrom`, the default).
 Board-specific parts:
 - **Attic RAM** in the DDR3: 8 MB after every reset (as a real MEGA65's HyperRAM), 64 MB after
@@ -543,6 +553,7 @@ Board-specific parts:
   | XCTL 5 / 6 | RRB list mode v1 (per-row object lists) / v2+ (global object table, collisions) |
   | XCTL 7 | fast token path (with bit 4) |
   | XCTL2 0 | 4 px painting (with XCTL 4 and 7) |
+  | XCTL2 1 | CPU at 54 MHz (the same bit as `$D7E2` bit 0; slot 0 build) |
 
   Details: `docs/rrb_list_mode.md`, `docs/rrb_gotox_hw.md`.  Tests: `scripts/chipram_test.py`,
   `scripts/colourram_test.py`, `scripts/rasterdma_test.py`, `scripts/rrb_list_test.py`,
@@ -624,6 +635,7 @@ build, load and run on the MEGA65 via `m65run`, K = `m65doc`), cc65 2.19 built b
 | `scripts/c64_run.sh`, `scripts/mkd64.py`, `scripts/crt_banksum.py` | C64 core |
 | `scripts/b65_run.sh`, `scripts/bas65_run.sh` | B65 BASIC ([b65-basic](https://github.com/beniacm/b65-basic)); BASIC 65 programs from text files |
 | `scripts/sdlinktest.py`, `scripts/eth_test.py`, `scripts/attic_test.py`, `scripts/attic_bench.py`, `scripts/chipram_test.py`, `scripts/colourram_test.py`, `scripts/rasterdma_test.py`, `scripts/rrb_list_test.py`, `scripts/rrb_stress.py`, `scripts/rrb_diag.py` | board tests |
+| `patches/freezer/` | MEGA65 freezer with the 54 MHz entry: patch and build note |
 
 The PC scripts take the module's address from `M65_HOST` (default 192.168.1.143).
 
