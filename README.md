@@ -409,6 +409,8 @@ transfers, for the MEGA65 core and the X16 core. It needs only the Python standa
     keep working; `?size=native` for the live size, `?size=WxH` to scale.
   - Also `/audio.wav?s=N`, `/stream` and `/state` (JSON: core, live size, job, ...).
   - The capture starts on demand and is released 5 s after the last use.
+  - A capture that runs but delivers no frame for 6 s is stopped and opened again (seen after a
+    USB error of the dongle); `/state` counts these as `stalls`.
   - `POST /pause?s=N` releases the devices for N seconds, for a test that needs the raw device.
 - **Security: no authentication.** Bind it to a LAN address only, never to a public interface.
   - Anyone who can reach the port can:

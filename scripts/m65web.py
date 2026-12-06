@@ -1642,8 +1642,12 @@ class Capture:
         self.last_leave = 0.0
         self.err = ""
         self.start_seq = 0
+        self.last_frame_t = 0.0         # time of the last frame (or of the start): the stall watchdog
+        self.stalls = 0                 # captures restarted because no frame arrived
         self.disabled = False           # --no-capture: never open the dongle
         threading.Thread(target=self.manage, daemon=True).start()
+
+    STALL_S = 6.0           # a running capture without a frame for this long is restarted
 
     def wanted(self):
         return (not self.disabled and time.time() >= self.pause_until
@@ -1681,10 +1685,18 @@ class Capture:
                 want, running = self.wanted(), self.proc is not None
                 if getattr(self, "stopping", False):
                     continue
+                stalled = running and want and time.time() - self.last_frame_t > self.STALL_S
             if want and not running:
                 self.start()
             elif running and not want:
                 self.stop()
+            elif stalled:
+                # the capture process runs but delivers nothing (seen after a USB error of the dongle:
+                # ffmpeg blocked in the driver and ignored SIGTERM).  stop() ends in SIGKILL.
+                with self.cv:
+                    self.stalls += 1
+                log("capture stalled (no frame for %.0f s): restarting" % self.STALL_S)
+                self.stop()             # the next round opens it again
 
     def start(self):
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "v4l2"]
@@ -1708,6 +1720,7 @@ class Capture:
         with self.cv:
             self.proc = p
             self.start_seq = self.seq
+            self.last_frame_t = time.time()
             self.live = (self.size, self.fps)
         log("capture started %s@%s (pid %d)" % (self.size, self.fps, p.pid))
         threading.Thread(target=self.reader, args=(p,), daemon=True).start()
@@ -1747,6 +1760,7 @@ class Capture:
                     if self.proc is not p:
                         break               # stopped (a profile change): no late frames of the old size
                     self.frame = buf[a:b + 2]
+                    self.last_frame_t = time.time()
                     self.seq += 1
                     self.cv.notify_all()
                 buf = buf[b + 2:]
@@ -2571,6 +2585,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/state":
             with cap.cv:
                 st = {"running": cap.proc is not None, "seq": cap.seq, "viewers": cap.viewers,
+                      "stalls": cap.stalls,
                       "audio": self.au.proc is not None, "listeners": self.au.listeners,
                       "paused": max(0.0, cap.pause_until - time.time()), "err": cap.err,
                       "m65err": self.m65.last_err or self.mouse.last_err}
