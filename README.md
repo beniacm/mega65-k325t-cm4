@@ -24,10 +24,10 @@ The combination running on the reference rig (Radxa CM3), tested together:
 
 | part | version |
 |---|---|
-| this repository | tag `rig-2026-12-05` |
-| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` built at commit `25f4cc1b5` (documentation and comments on top), target `qmtech-k325t-cm4-radxacm3` with the 54 MHz CPU mode (configuration data 7,733,216 bytes as `m65flash.py` counts, md5 569f7562bd4b5b24932e1d56e3f4d319) |
+| this repository | tag `rig-2026-12-06` |
+| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` tag `rig-2026-12-06` (built at commit `25f4cc1b5`; documentation and comments on top), target `qmtech-k325t-cm4-radxacm3` with the 54 MHz CPU mode (configuration data 7,733,216 bytes as `m65flash.py` counts, md5 569f7562bd4b5b24932e1d56e3f4d319) |
 | MEGA65 freezer | `FREEZER.M65` with the 54 MHz entry, `patches/freezer/` (md5 e13de3bdda774c422dcc94b6aaf8cf4a) |
-| X16 core, flash slot 1 | `x16-k325t` tag `rig-2026-12-05` (bitstream "t3f": configuration data md5 d133fe5b9054024f4dd4d0c0528ff99b, X16 interface version 5) |
+| X16 core, flash slot 1 | `x16-k325t` tag `rig-2026-12-06` (bitstream "t3h": configuration data md5 3e502ab9d2c4ac002ad200c8d0a4f286, X16 interface version 5) |
 | C64 core (optional, slot 1 instead of the X16) | `c64mega65-k325t-cm4` branch `qmtech-k325t-cm4`, commit `88c11ff`, `K325T/build.sh radxacm3` |
 | module OS | Radxa Debian 12 image `radxa-cm3-rpi-cm4-io_bookworm_kde_r2`, kernel 6.1.84-18-rk2410-nocsf |
 | daemons (md5 prefixes) | `m65d.py` c4f03987, `m65input.py` 7f0e8399, `m65io.c` 3d567120, `m65kbdmap.py` 0f767c84, `m65x16.py` 9b59f857, `m65x16card.py` decb1927, `x16/x16part.py` a354bfd8 |
@@ -178,8 +178,8 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
    safe; it never touches card images, ROMs, NVRAM, bitstreams or an existing m65d.env.
 5. **First bitstream over JTAG** (volatile): `scripts/jtag/setup_jtag_udev.sh` once, then
    `scripts/program.sh mega65-core/bin/qmtech-k325t-cm4-radxacm3.bit`.
-6. **Flash** (module), from the MEGA65 core: the X16 core has no flash pass-through, so slot 1 is
-   written while the MEGA65 (or C64) core runs.  Copy the bitstreams to `/root/m65/bit/` first.
+6. **Flash** (module), while the MEGA65 or the X16 core runs (both pass the flash through; X16
+   builds before "t3g" did not).  Copy the bitstreams to `/root/m65/bit/` first.
    ```
    python3 /root/m65/m65flash.py backup /root/m65/backup/flash_orig.bin
    python3 /root/m65/m65flash.py write 0 /root/m65/bit/qmtech-k325t-cm4-radxacm3.bit
@@ -586,7 +586,7 @@ Core id 5; flash slot 1 with `M65_SLOT1=x16`.  m65d loads the ROM (`M65_X16_ROM`
 keeps its 64-byte NVRAM in `M65_X16_NVRAM` (written at most every 10 s, only when changed), and
 shuts the module down on the machine's power-off request (`M65_X16_POWEROFF=poweroff`).  USB keys
 go to the core as PC key numbers, pads as SNES pads, the mouse as PS/2 packets.  The card is the
-X16 partition above.  The X16 bitstream has no flash pass-through: write flash from the MEGA65.
+X16 partition above.  `m65flash.py` works while this core runs.
 
 ## Flash slots and core switching
 
@@ -654,7 +654,7 @@ The PC scripts take the module's address from `M65_HOST` (default 192.168.1.143)
 - The carrier's USB-A ports need the mini-USB cable unplugged; adb does not work on the Radxa in this
   carrier (use ssh).
 - No battery clock: until NTP is synchronised after boot the MEGA65 shows `NO-RTC-2000`.
-- The X16 core cannot write the flash; the C64 and Amiga bitstreams have no Linux picture.
+- The C64 and Amiga bitstreams have no Linux picture.
 - J12 Pmod card: the bus switch and fallback work; a real card on J12 has not come up yet.
 - The Luckfox has not been re-installed with the current set-up script, and its bitstreams have not
   been rebuilt with the current cores.
