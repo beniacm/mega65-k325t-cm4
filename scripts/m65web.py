@@ -1061,15 +1061,44 @@ class Jobs:
         self.mouse.release()
         self.keys.busy = self.mouse.busy = self.chargen.busy = argv[0]
         log("tool:", " ".join(argv))
+        self.cancelled = False
         try:
-            r = subprocess.run(argv, capture_output=True, timeout=self.TOOL_TIMEOUT, stdin=subprocess.DEVNULL,
-                               cwd=self.spool)
-        except (OSError, subprocess.TimeoutExpired) as e:
+            p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                 cwd=self.spool)
+            self.proc = p
+            try:
+                out, _ = p.communicate(timeout=self.TOOL_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.communicate()
+                return False, "%s gave no result within %d s and was stopped" % (os.path.basename(argv[0]),
+                                                                                    self.TOOL_TIMEOUT)
+        except OSError as e:
             return False, str(e)
         finally:
+            self.proc = None
             self.keys.busy = self.mouse.busy = self.chargen.busy = None     # the monitor is free again
-        out = (r.stdout + r.stderr).decode("latin-1", "replace")
-        return r.returncode == 0, out
+        if self.cancelled:
+            return False, "stopped by Reset"
+        return p.returncode == 0, out.decode("latin-1", "replace")
+
+    def cancel(self):
+        """Reset pressed while a host tool owns the MEGA65: stop the tool (its job ends with an error)
+        -> True when one was running"""
+        p = getattr(self, "proc", None)
+        if p is None:
+            return False
+        self.cancelled = True
+        log("tool stopped by Reset (pid %d)" % p.pid)
+        try:
+            p.terminate()
+            try:
+                p.wait(2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        except OSError:
+            pass
+        return True
 
     def dev(self):
         return "tcp#%s:%d" % (self.host, self.mon_port)
@@ -1102,6 +1131,32 @@ class Jobs:
         except OSError:
             pass
 
+    MENU_MARK = "EXIT TO BASIC 65"      # a line of the MEGA65 menu system (the card's AUTOBOOT)
+
+    def after_reset(self):
+        """wait until the reset MEGA65 shows READY.  A card that boots the MEGA65 menu system shows its
+        menu instead: leave it with "/" (its own EXIT TO BASIC 65), wait for READY and type NEW, so
+        the card tool finds the memory free.  Any other program is left alone (the tool then refuses)."""
+        t0 = time.time()
+        left = False
+        while time.time() - t0 < self.RESET_WAIT + 14.0:
+            time.sleep(1.0)
+            lines = self.screen()
+            if lines is None:
+                continue
+            last = next((l.strip() for l in reversed(lines) if l.strip()), "")
+            if last == "READY." and time.time() - t0 >= 2.0:
+                if left:
+                    self.progress("typing NEW (the menu system's loader is cleared)")
+                    self.ctl("type NEW\\n")
+                    time.sleep(1.0)
+                return
+            if not left and any(self.MENU_MARK in l.upper() for l in lines):
+                self.progress("the card booted the MEGA65 menu system: leaving it to BASIC (/)")
+                time.sleep(1.0)
+                self.ctl("type /")
+                left = True
+
     def ftp_job(self, body, *cmds):
         """mega65_ftp with the page's choice for a program in memory: body["clear"] = "new" (type NEW at
         the READY prompt first) or "reset" (m65d reset, wait for READY).  mega65_ftp's -F (overwrite
@@ -1116,10 +1171,10 @@ class Jobs:
             self.ctl("type NEW\\n")
             time.sleep(1.0)
         elif clear == "reset":
-            self.progress("resetting the MEGA65, waiting %.0f s for READY" % self.RESET_WAIT)
+            self.progress("resetting the MEGA65, waiting for READY")
             self.keys.release()
             self.ctl("reset")
-            time.sleep(self.RESET_WAIT)
+            self.after_reset()
         ok, out = self.ftp(*cmds)
         if self.REFUSED in out:
             self.monitor("t0")          # mega65_ftp left the CPU in trace mode (t1) when it refused
@@ -2814,8 +2869,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(200 if ok else 409, json.dumps({"ok": ok, "msg": msg}))
         elif u.path == "/cmd":
             c = body.get("cmd")
-            if self.keys.busy and c != "capslock":
-                self.reply(409, json.dumps({"reply": "busy: %s owns the MEGA65" % os.path.basename(self.keys.busy)}))
+            if self.keys.busy and c == "reset":
+                self.jobs.cancel()              # a stuck card tool must not lock the machine: Reset wins
+                time.sleep(0.5)
+            elif self.keys.busy and c != "capslock":
+                self.reply(409, json.dumps({"reply": "busy: %s owns the MEGA65 (Reset stops it)"
+                                                     % os.path.basename(self.keys.busy)}))
                 return
             sync = {"core": None, "view": "view toggle", "kbdmap": "kbdmap toggle"}
             if c in sync:

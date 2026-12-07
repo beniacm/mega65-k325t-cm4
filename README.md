@@ -419,6 +419,9 @@ transfers, for the MEGA65 core and the X16 core. It needs only the Python standa
   - The capture starts on demand and is released 5 s after the last use.
   - A capture that runs but delivers no frame for 6 s is stopped and opened again (seen after a
     USB error of the dongle); `/state` counts these as `stalls`.
+- **Card jobs and Reset.** Reset is never blocked: while a card tool owns the MEGA65 it stops the
+  tool first (the job ends with "stopped by Reset").  A card job that resets the machine waits for
+  READY; if the card boots the MEGA65 menu system it leaves the menu with `/` and types NEW first.
   - `POST /pause?s=N` releases the devices for N seconds, for a test that needs the raw device.
 - **Security: no authentication.** Bind it to a LAN address only, never to a public interface.
   - Anyone who can reach the port can:
