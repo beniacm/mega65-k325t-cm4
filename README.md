@@ -280,6 +280,7 @@ Optional on the module: `apt install evtest ethtool xxd wget libdrm-tests`; cc65
 | `m65kbdmap.py` | the keyboard map picture (Ctrl+Alt+K); `--out FILE.png` works on a PC |
 | `cm3/pads.py` | read-only state of the nine BT.656 pads (function, direction, bias); used by `check` |
 | `m65x16.py`, `m65x16card.py`, `x16/x16part.py` | X16 core: bridge mailbox, card file operations, partition tool |
+| `m65zxn.py`, `zxnkeys.py`, `m65zxncard.py` | Next-compatible core: m65d's commands and frames, PS/2 key / mouse / pad translation, card image file operations |
 | `lxshell/` | the Amiga core's menu, run on the module for Linux-menu bitstreams |
 | `m65flash.py` | configuration flash: `id`, `read`, `backup`, `write`, `verify`, `boot` |
 | `m65jtag.py`, `m65cores.py`, `cores.conf.example` | JTAG cores: SRAM loader for the cable on the module's USB port; the core registry (`/root/m65/cores.conf`) |
@@ -310,7 +311,7 @@ Stream a log to the PC to keep it: `ssh root@<module> tail -F /run/m65/m65d.log 
 | `utilmenu` | MEGA65 boot utility menu (CONFIGURE, FDISK+FORMAT, KEYBOARD TEST): ALT held 6 s around a reset |
 | `type <text>`, `typecase <text>` | type text (`\n` = RETURN); `typecase` types capitals with SHIFT |
 | `key <NAME> [ms]`, `keys c0 .. c8 [dd]` | tap a key; hold a raw matrix state (9 hex columns, optional 10th: `10` up, `20` left) |
-| `pckeys <code,...>` | X16: the PC keys held, Linux key codes in press order |
+| `pckeys <code,...>` | X16 and the Next-compatible core: the PC keys held, Linux key codes in press order |
 | `joy <a> <b>`, `joyswap` | joystick bits (b0 up b1 down b2 left b3 right b4 fire); swap ports |
 | `mouse <dx> <dy> [btn]`, `mouse off`, `pots ...` | mouse (1351, Amiga mouse or X16 PS/2); raw POT values |
 | `restore 0\|1`, `capslock 0\|1` | RESTORE, CAPS LOCK |
@@ -324,6 +325,8 @@ Stream a log to the PC to keep it: `ssh root@<module> tail -F /run/m65/m65d.log 
 | `x16card ls\|df\|get\|put\|rm\|mkdir ...` | files on the X16's card |
 | `x16prg NAME [run]` | a PRG from `/run/m65/upload` straight into the X16's RAM |
 | `x16peek ADDR [N]`, `x16state`, `x16keylog` | X16 low RAM; machine state (`input`, `running`, `halted`, `reset`, `norom`, `unknown`); last 32 key numbers |
+| `zxn status\|nmi\|drive\|soft_reset\|hard_reset\|5060\|turbo\|scandoubler\|scanlines\|expbus_on\|expbus_off\|kbd_reset` | Next-compatible core: its STATUS decoded; its buttons and function keys |
+| `zxncard ls\|df\|get\|put\|rm\|mkdir ...` | files on the Next-compatible core's card image (a write restarts a running core) |
 | `caps` | what this m65d supports (read by the viewer), and `hdmi=own\|fpga` |
 
 ## Keyboard, gamepads, mouse
@@ -545,6 +548,10 @@ The X16 core gets its own card: MBR entry `M65_X16_PART` of the same card, serve
 (type `da`, which HYPPO, the freezer and the X16's DOS ignore), else `M65_X16_IMAGE`, else none.
 The MEGA65's card is never served to the X16.
 
+The Next-compatible core (id 6) gets the image file `M65_ZXN_IMAGE` (default
+`/root/m65/zxnext/card.img`), read / write.  Any other core id m65io does not know gets no card: one
+log line per bitstream start and the stats' `nocard_starts` / `nocard_rd` / `nocard_wr`.
+
 Card layout on the reference rig (29.1 GiB card):
 
 | MBR entry | type | sectors | content |
@@ -717,6 +724,19 @@ game's data from your own copy of the MS-DOS version (`make TARGET=m65 blob` tur
   mode on where the core has it (VERSION `$03`) and runs X16-timed on older builds; RUN/STOP leaves
   the game (the machine restarts).
 
+### Next-compatible (`zxnext-k325t`, local)
+
+The official ZX Spectrum Next FPGA sources (core 3.02.04) with board files; core id 6, a JTAG core
+(it does not fit in flash beside the MEGA65 and the X16).  Not published, and nothing of the
+distribution (firmware, NextZXOS, ROMs) is in any repository.  USB keys go to the core's own PS/2
+keyboard decoder as set-2 bytes (its default keymap: Shift = CAPS SHIFT, Ctrl = SYMBOL SHIFT, Esc =
+BREAK, F4 reset, F9 / Left Win NMI, F10 / Right Win drive); Page Up and Caps Lock are keys there, never
+the MEGA65's RESTORE.  The mouse goes as PS/2 movement, pads as MD pads (two ports).  The card is an
+image file (above), built on the PC by the core repository's `tools/zxn_card.py` (FAT32, contiguous
+files, without TBBLUE.TBU: the firmware's updater would write a flash that is not the core's);
+`m65ctl zxncard ...` reads and writes files in it (holding the core in reset).  Capture: 720x576 at
+50 Hz, 720x480 at 60 Hz (the viewer follows the core's 50/60 bit).
+
 ## Flash slots and core switching
 
 | slot | address | content |
@@ -764,6 +784,9 @@ need that cable: `m65jtag.py` drives only Xilinx (03fd) cables, not Digilent one
 - Tests without hardware: `rockchip/test_m65jtag.py` (loader against a TAP model, registry),
   `rockchip/test_m65d_jtag.py` (m65d with a fake loader; the flash-core switching compared with the
   m65d before JTAG cores), `scripts/test_m65web_cores.py` (viewer).
+- Next-compatible core: `rockchip/test_m65io_cards.sh` (m65io's card per core id), `rockchip/test_m65zxn.py`
+  (m65d + m65input with a fake bridge and keyboard), `rockchip/test_zxnkeys.py`,
+  `rockchip/test_m65zxncard.py`, `scripts/test_m65web_zxn.py` (viewer); each with failing controls.
 
 ## Power-off
 
