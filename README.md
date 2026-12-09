@@ -24,13 +24,13 @@ The combination running on the reference rig (Radxa CM3), tested together:
 
 | part | version |
 |---|---|
-| this repository | tag `rig-2026-12-06` |
-| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` tag `rig-2026-12-06` (built at commit `25f4cc1b5`; documentation and comments on top), target `qmtech-k325t-cm4-radxacm3` with the 54 MHz CPU mode (configuration data 7,733,216 bytes as `m65flash.py` counts, md5 569f7562bd4b5b24932e1d56e3f4d319) |
+| this repository | tag `rig-2026-12-09` |
+| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` tag `rig-2026-12-09` (built at commit `e885bf3f3`; documentation on top), target `qmtech-k325t-cm4-radxacm3` with the 54 MHz CPU mode and without the module picture (configuration data 7,283,252 bytes as `m65flash.py` counts, md5 5237d38eaaa010c16e8a27d713164bb7) |
 | MEGA65 freezer | `FREEZER.M65` with the 54 MHz entry, `patches/freezer/` (md5 e13de3bdda774c422dcc94b6aaf8cf4a) |
-| X16 core, flash slot 1 | `x16-k325t` tag `rig-2026-12-06` (bitstream "t3h": configuration data md5 3e502ab9d2c4ac002ad200c8d0a4f286, X16 interface version 5) |
+| X16 core, flash slot 1 | `x16-k325t` tag `rig-2026-12-09` (bitstream "t4b": 1 MB banked RAM, no module picture; configuration data md5 d5f293f85196e603fff9ada848a8cd85, X16 interface version 6) |
 | C64 core (optional, slot 1 instead of the X16) | `c64mega65-k325t-cm4` branch `qmtech-k325t-cm4`, commit `88c11ff`, `K325T/build.sh radxacm3` |
 | module OS | Radxa Debian 12 image `radxa-cm3-rpi-cm4-io_bookworm_kde_r2`, kernel 6.1.84-18-rk2410-nocsf |
-| daemons (md5 prefixes) | `m65d.py` c4f03987, `m65input.py` 7f0e8399, `m65io.c` 3d567120, `m65kbdmap.py` 0f767c84, `m65x16.py` 9b59f857, `m65x16card.py` decb1927, `x16/x16part.py` a354bfd8 |
+| daemons (md5 prefixes) | `m65d.py` 61f5b13f, `m65input.py` 7f0e8399, `m65io.c` 3d567120, `m65kbdmap.py` 9081578f, `m65x16.py` 9b59f857, `m65x16card.py` decb1927, `x16/x16part.py` a354bfd8 |
 
 ## Not in this repository
 
@@ -150,11 +150,13 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
    repositories inside this one's directory (git-ignored here).
 2. **Bitstreams.**  MEGA65 (slot 0 build, 54 MHz CPU mode):
    ```
-   K325T_CPU_HZ=54000000 K325T_CLKSW=1 K325T_IMPL=extratiming K325T_PLACE=ExtraPostPlacementOpt \
+   K325T_CPU_HZ=54000000 K325T_CLKSW=1 K325T_IMPL=extratiming K325T_PLACE=EarlyBlockPlacement \
      K325T_THREADS=4 scripts/build.sh qmtech-k325t-cm4-radxacm3
    ```
    → `mega65-core/bin/qmtech-k325t-cm4-radxacm3.bit`; without the variables the build has the 40.5 MHz
-   clock only.  Check the timing summary: the 54 MHz clock (`cpu54`) has little slack; if a build
+   clock only.  The Radxa build has no module picture (`K325T_LINUXFB=1` puts it back, for
+   `M65_HDMI=fpga`); the core fork's README gives the pinned command that reproduces the flashed
+   bitstream bit for bit.  Check the timing summary: the 54 MHz clock (`cpu54`) has little slack; if a build
    misses it, try another `K325T_PLACE` (the core fork's README).  Also `make freezer_files` in
    `mega65-core` for the card's system files (`mega65-core/sdcard-files/*.M65`), then replace
    `sdcard-files/FREEZER.M65` with the patched one (`patches/freezer/README.md`).  X16: as described
