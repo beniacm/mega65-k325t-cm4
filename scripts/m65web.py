@@ -1062,7 +1062,9 @@ class Jobs:
     PROTECTED = re.compile(r"(?i)^(MEGA65\.(ROM|D81)|.*\.(M65|COR|BIT))$")
     OPS = {"m65_run": "mega65", "sd_put": "mega65", "sd_ls": "mega65", "sd_get": "mega65", "sd_del": "mega65",
            "sd_mount": "mega65", "x16_put": "x16card", "x16_ls": "x16card", "x16_get": "x16card",
-           "x16_rm": "x16card", "type": "", "x16_loadrun": "", "x16_prg": "x16prg"}
+           "x16_rm": "x16card", "type": "", "x16_loadrun": "", "x16_prg": "x16prg",
+           "zxn_put": "zxncard", "zxn_ls": "zxncard", "zxn_get": "zxncard", "zxn_rm": "zxncard",
+           "zxn_mkdir": "zxncard"}
 
     def start(self, body):
         op = body.get("op")
@@ -1079,9 +1081,9 @@ class Jobs:
             return False, "bad clear option"
         if "force" in body and body["force"] is not True:
             return False, "bad force option"
-        if " " in body.get("path", "") and "rest" not in self.coreinfo.caps.get("x16cardpath", []):
+        if op.startswith("x16") and " " in body.get("path", "") and "rest" not in self.coreinfo.caps.get("x16cardpath", []):
             return False, "this m65d cannot take card names with blanks (no x16cardpath=rest in caps)"
-        if op in ("m65_run", "sd_put", "x16_put", "x16_prg") and not os.path.isfile(os.path.join(self.spool, body.get("name", ""))):
+        if op in ("m65_run", "sd_put", "x16_put", "x16_prg", "zxn_put") and not os.path.isfile(os.path.join(self.spool, body.get("name", ""))):
             return False, "no such upload"
         if op in ("sd_put", "sd_del") and self.PROTECTED.match(body.get("name", "")):
             return False, "a MEGA65 system file: not from the browser (use the machine's own tools)"
@@ -1094,6 +1096,13 @@ class Jobs:
                 return False, "the MEGA65 core is not running (now: %s)" % self.coreinfo.core
         if need == "x16prg" and "1" not in self.coreinfo.caps.get("x16prg", []):
             return False, "not available on this daemon / bitstream (x16prg)"
+        if need == "zxncard":
+            self.coreinfo.fresh(2.0)                # the core of this moment (a switch behind the page's back)
+            if self.coreinfo.fam != "zxn":
+                return False, "the Next-compatible core is not running"
+            want = op[4:]
+            if want not in self.coreinfo.caps.get("zxncard", []):
+                return False, "not available on this daemon (m65d has no zxncard %s)" % want
         if need == "x16card":
             have = self.coreinfo.caps.get("x16card", [])
             want = {"x16_put": "put", "x16_ls": "ls", "x16_get": "get", "x16_rm": "rm"}[op]
@@ -1499,9 +1508,35 @@ class Jobs:
         r = self.ctl("x16prg %s run" % name)
         self.finish(r.startswith("ok"), (r[3:] + self.x16_blind(body)) if r.startswith("ok") else (r or "m65d unreachable"))
 
-    def op_x16_ls(self, body):
+    # the Next's card (m65d zxncard: the X16 card tool's replies, a write holds the core in reset)
+    def op_zxn_put(self, body):
+        name = body["name"]
+        d = body.get("path", "")
+        self.progress("copying %s to the module" % name)
+        ok, out = self.copy(os.path.join(self.spool, name), "%s:%s/%s" % (self.target(), self.upload_dir(), name))
+        if not ok:
+            return self.finish(False, "scp: " + out[-200:])
+        self.progress("writing %s to the Next card (the Next is held in reset, then restarts)" % name)
+        r = self.ctl("zxncard put %s%s" % (name, (" " + d) if d.strip("/") else ""))
+        self.finish(r.startswith("ok"), r[3:] if r.startswith("ok") else (r or "m65d unreachable"))
+
+    def op_zxn_ls(self, body):
+        self.op_x16_ls(body, "zxncard")
+
+    def op_zxn_get(self, body):
+        self.op_x16_get(body, "zxncard")
+
+    def op_zxn_rm(self, body):
+        self.op_x16_rm(body, "zxncard")
+
+    def op_zxn_mkdir(self, body):
+        path = body.get("path") or ""
+        r = self.ctl("zxncard mkdir %s" % path)
+        self.finish(r.startswith("ok"), r[3:] if r.startswith("ok") else (r or "m65d unreachable"))
+
+    def op_x16_ls(self, body, tool="x16card"):
         d = body.get("path", "") or "/"
-        r = self.ctl("x16card ls %s" % d)
+        r = self.ctl("%s ls %s" % (tool, d))
         if not r.startswith("ok"):
             return self.finish(False, r or "m65d unreachable")
         try:
@@ -1510,9 +1545,9 @@ class Jobs:
             return self.finish(False, "unexpected reply: %s" % r[:200])
         self.finish(True, "%d entries" % len(res.get("entries", [])), res)
 
-    def op_x16_get(self, body):
+    def op_x16_get(self, body, tool="x16card"):
         path = body.get("path") or body.get("name")
-        r = self.ctl("x16card get %s" % path)
+        r = self.ctl("%s get %s" % (tool, path))
         if not r.startswith("ok ") or len(r.split()) < 2:
             return self.finish(False, r or "m65d unreachable")
         # "ok LOCALPATH SIZE MD5 [CARD NAME]": the local copy has a plain name (package 4: NNN_<name with
@@ -1521,7 +1556,7 @@ class Jobs:
         remote = p[1]
         card = p[4].strip() if len(p) > 4 else ""
         if len(p) > 2 and not p[2].isdigit():
-            return self.finish(False, "unexpected x16card get reply: %s" % r[:120])
+            return self.finish(False, "unexpected %s get reply: %s" % (tool, r[:120]))
         # the remote path is read by scp on the module: only plain names (asked in web_daemon_interface.md N7)
         if not re.match(r"^/[A-Za-z0-9/_.-]*/[A-Za-z0-9_][A-Za-z0-9._~-]*$", remote) or ".." in remote:
             return self.finish(False, "m65d's file name %r cannot be copied safely (needs a plain alias name, "
@@ -1537,9 +1572,9 @@ class Jobs:
                 out = "md5 mismatch"
         self.finish(ok, ("%s ready" % (card or name)) if ok else "scp: " + out[-200:], {"download": name})
 
-    def op_x16_rm(self, body):
+    def op_x16_rm(self, body, tool="x16card"):
         path = body.get("path") or body.get("name")
-        r = self.ctl("x16card rm %s" % path)
+        r = self.ctl("%s rm %s" % (tool, path))
         self.finish(r.startswith("ok"), r[3:] if r.startswith("ok") else (r or "m65d unreachable"))
 
     def op_type(self, body):
@@ -2037,6 +2072,8 @@ body{display:flex;flex-direction:column}
 .grp{display:contents}
 body:not([data-core=x16]) .x16only,body[data-core=x16] .m65only{display:none}
 body:not([data-fam=zxn]) .zxnonly,body[data-fam=zxn] .m65only{display:none}
+/* RESTORE / Reset: the MEGA65 and the C64 core; Freezer / Utilities: the MEGA65 only (data-cid = core id) */
+body:not([data-cid="1"]):not([data-cid="2"]) .m65c64,body:not([data-cid="1"]) .m65core{display:none}
 #st{margin-left:auto;white-space:nowrap}
 #wrap{flex:1;min-height:0;display:flex;justify-content:center;align-items:center}
 #scr{height:100%;aspect-ratio:4/3;max-width:100%;object-fit:fill;image-rendering:auto;background:#111}
@@ -2093,10 +2130,10 @@ body:not([data-fam=zxn]) .zxnonly,body[data-fam=zxn] .m65only{display:none}
 <div id="bar">
  <button id="bfs">Full screen</button>
  <span class="grp m65only">
- <button id="bres">RESTORE</button>
- <button id="bfrz">Freezer</button>
- <button id="brst">Reset</button>
- <button id="butl">Utilities</button>
+ <button id="bres" class="m65c64">RESTORE</button>
+ <button id="bfrz" class="m65core">Freezer</button>
+ <button id="brst" class="m65c64">Reset</button>
+ <button id="butl" class="m65core">Utilities</button>
  </span><span class="grp x16only">
  <button id="xstop" title="RUN/STOP (the PC's Pause / Break key); Shift + click: RUN">RUN/STOP</button>
  <button id="x4080" title="40/80 DISPLAY (the PC's Scroll Lock key): 80x60 &lt;-&gt; 40x30 text">40/80</button>
@@ -2557,12 +2594,13 @@ function applyCore(){
     if (down.size) allup();                    // keys held for the old core go up
     pageCore = c; document.body.dataset.core = c;
     pageFam = S.fam || (c == 'x16' ? 'x16' : 'm65'); document.body.dataset.fam = pageFam;
-    document.title = CORENAME[c] || coreTitle(c) || 'MEGA65';
+    document.body.dataset.cid = coreId(c);
+    document.title = coreName(c) || 'MEGA65';
     kbdFamily(pageFam == 'zxn' ? 'zxn' : c == 'x16' ? 'x16' : 'm65');
     filesCore();
   }
   const s1 = S.slot1 || '';
-  bcs.textContent = CORENAME[s1] || 'Slot 1';
+  bcs.textContent = coreName(s1) || 'Slot 1';
   bcm.classList.toggle('on', c == 'mega65'); bcs.classList.toggle('on', !!c && c != 'mega65');
   coreButtons();
   if (hasCap('hdmi', 'own')) {
@@ -2585,6 +2623,11 @@ function applyCore(){
 // core's button loads its bitstream over the cable on the module (the status line follows the load)
 let coreSig = '', lastAt = null;
 function coreTitle(c){ const k = S.cores && S.cores.cores ? S.cores.cores.find(x => x.name == c) : null; return k ? k.title : ''; }
+// a core's title / id: the registry's (m65d `cores`); CORENAME / CORE_ID only for an m65d without it
+function coreName(c){ const k = S.cores && S.cores.cores ? S.cores.cores.find(x => x.name == c) : null;
+  return k ? k.title : (S.cores && S.cores.cores ? '' : CORENAME[c] || ''); }
+function coreId(c){ const k = S.cores && S.cores.cores ? S.cores.cores.find(x => x.name == c) : null;
+  return k ? String(k.id) : (CORE_ID[c] || ''); }
 // which registry cores get a button of their own and which go into the "Other cores" list: m65d's
 // `main` flag (cores.conf @main / @list); an m65d without it: flash cores buttons, JTAG cores the list
 function coreSplit(list, run){
@@ -2691,17 +2734,25 @@ document.getElementById('fclose').onclick = () => filesShow(false);
 function el(tag, text, cls){ const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
 function btn(text, f){ const b = el('button', text); b.onclick = f; return b; }
 function x16card(op){ return hasCap('x16card', op); }
+function zxncard(op){ return hasCap('zxncard', op); }
+const isZxn = () => pageFam == 'zxn';
+const ZXNCARD_NOTE = ' (a write holds the Next in reset and restarts it)';
 function m65tools(t){ return !!(S.tools && S.tools[t]); }
 function filesCore(){
-  document.getElementById('fcore').textContent = CORENAME[pageCore] ? '(' + CORENAME[pageCore] + ')' : '';
+  document.getElementById('fcore').textContent = coreName(pageCore) ? '(' + coreName(pageCore) + ')' : '';
   fcard.textContent = ''; flist.textContent = '';
   if (isX16()) {
     if (x16card('ls')) fcard.append(btn('List the X16 card', () => job({op: 'x16_ls', path: fDir})), el('span', ' ' + fDir));
     else fcard.append(el('span', 'X16 card: not available on this daemon (m65d has no x16card yet)', 'na'));
+  } else if (isZxn()) {
+    if (zxncard('ls')) fcard.append(btn('List the Next card', () => job({op: 'zxn_ls', path: fDir})), el('span', ' ' + fDir),
+      zxncard('mkdir') ? btn('New folder', () => { const n = prompt('New folder in ' + fDir + ':'); if (n) job({op: 'zxn_mkdir', path: fDir.replace(/\/$/, '') + '/' + n}); }) : '',
+      el('span', ZXNCARD_NOTE, 'na'));
+    else fcard.append(el('span', 'Next card: not available on this daemon (m65d has no zxncard)', 'na'));
   } else if (pageCore == 'mega65') {
     if (m65tools('ftp')) fcard.append(btn('List the SD card', () => sdJob({op: 'sd_ls'})), el('span', ' (mega65_ftp: the MEGA65 resets afterwards)', 'na'));
     else fcard.append(el('span', 'SD card: mega65_ftp is not installed on this server', 'na'));
-  } else fcard.append(el('span', 'Files: MEGA65 and X16 cores only', 'na'));
+  } else fcard.append(el('span', 'Files: MEGA65, X16 and Next cores only', 'na'));
   fselPaint();
   document.getElementById('fshot').href = '/frame.png?size=native&download=1';
   document.getElementById('fclip').href = '/audio.wav?s=10';
@@ -2732,6 +2783,9 @@ function fselPaint(){
     if (ext == 'prg' && hasCap('x16prg', '1')) fsel.append(btn('Run (into memory, card untouched)', () => job({op: 'x16_prg', name: fUp})));
     if (ext == 'prg') fsel.append(btn('Copy to the card and run', () => job({op: 'x16_put', name: fUp, run: true, path: fDir})));
     fsel.append(btn('Copy to the card', () => job({op: 'x16_put', name: fUp, path: fDir})), el('span', ' (a running X16 restarts)', 'na'));
+  } else if (isZxn()) {
+    if (!zxncard('put')) { fsel.append(el('span', 'Next card: not available on this daemon', 'na')); return; }
+    fsel.append(btn('Copy to the card', () => job({op: 'zxn_put', name: fUp, path: fDir})), el('span', ZXNCARD_NOTE, 'na'));
   } else if (pageCore == 'mega65') {
     if (ext == 'prg') {
       if (m65tools('m65')) fsel.append(btn('Run', () => job({op: 'm65_run', name: fUp})), btn('Run in C64 mode', () => job({op: 'm65_run', name: fUp, mode: 'c64'})));
@@ -2741,7 +2795,7 @@ function fselPaint(){
       fsel.append(btn('Copy to the SD card', () => sdJob({op: 'sd_put', name: fUp})));
       if (ext == 'd81') fsel.append(btn('Copy and mount', () => sdJob({op: 'sd_put', name: fUp, mount: true})));
     }
-  } else fsel.append(el('span', 'switch to the MEGA65 or X16 core first', 'na'));
+  } else fsel.append(el('span', 'switch to the MEGA65, X16 or Next core first', 'na'));
 }
 function fjobSay(state, msg){ fjob.textContent = msg; fjob.className = state == 'error' ? 'err' : ''; }
 // mega65_ftp takes the MEGA65 over (C64 mode for its helper, a reset at the end): asked once per page
@@ -2773,32 +2827,34 @@ async function job(body){
     if (res.entries) listPaint(j.op, res);
     if (res.download && j.state == 'done') { const a = el('a'); a.href = '/download?name=' + encodeURIComponent(res.download); a.download = res.download; document.body.appendChild(a); a.click(); a.remove(); }
     if (j.state == 'done' && (j.op == 'x16_rm' || j.op == 'x16_put') && x16card('ls')) setTimeout(() => job({op: 'x16_ls', path: fDir}), 300);
+    if (j.state == 'done' && ['zxn_rm', 'zxn_put', 'zxn_mkdir'].includes(j.op) && zxncard('ls')) setTimeout(() => job({op: 'zxn_ls', path: fDir}), 300);
   }, 500);
 }
 function listPaint(op, res){
   flist.textContent = '';
-  const x16 = op == 'x16_ls';
+  // the X16's and the Next's cards: folders, the same look; p = the job prefix (x16_ / zxn_)
+  const x16 = op == 'x16_ls' || op == 'zxn_ls', p = op == 'zxn_ls' ? 'zxn_' : 'x16_';
   if (x16) { fDir = res.dir || '/'; filesCoreDir(); }
   if (x16 && fDir != '/') {
-    const tr = el('tr'), td = el('td', '', 'n'), a = el('a', '.. (up)'); a.onclick = () => job({op: 'x16_ls', path: fDir.replace(/\/[^/]+\/?$/, '') || '/'});
+    const tr = el('tr'), td = el('td', '', 'n'), a = el('a', '.. (up)'); a.onclick = () => job({op: p + 'ls', path: fDir.replace(/\/[^/]+\/?$/, '') || '/'});
     td.append(a); tr.append(td); flist.append(tr);
   }
   for (const e of res.entries) {
     const tr = el('tr'), td = el('td', '', 'n'), full = x16 ? (fDir.replace(/\/$/, '') + '/' + e.name) : e.name;
-    if (e.dir && x16) { const a = el('a', e.name + '/'); a.onclick = () => job({op: 'x16_ls', path: full}); td.append(a); }
+    if (e.dir && x16) { const a = el('a', e.name + '/'); a.onclick = () => job({op: p + 'ls', path: full}); td.append(a); }
     else td.append(el('span', e.name + (e.dir ? '/' : '') + (e.long && e.long != e.name ? '  (' + e.long + ')' : '')
                        + (e.short && e.short != e.name ? '  [' + e.short + ']' : '')));   // as the card lists it, unchanged
     tr.append(td, el('td', e.dir ? '' : String(e.size)));
     const acts = el('td');
     if (!e.dir) {
-      acts.append(btn('Get', () => x16 ? job({op: 'x16_get', path: full}) : sdJob({op: 'sd_get', name: e.name})));
-      acts.append(btn('Delete', () => { if (confirm('Delete ' + full + ' from the card?')) (x16 ? job : sdJob)(x16 ? {op: 'x16_rm', path: full} : {op: 'sd_del', name: e.name}); }));
+      acts.append(btn('Get', () => x16 ? job({op: p + 'get', path: full}) : sdJob({op: 'sd_get', name: e.name})));
+      acts.append(btn('Delete', () => { if (confirm('Delete ' + full + ' from the card?' + (p == 'zxn_' ? ZXNCARD_NOTE : ''))) (x16 ? job : sdJob)(x16 ? {op: p + 'rm', path: full} : {op: 'sd_del', name: e.name}); }));
       if (!x16 && /\.d81$/i.test(e.name)) acts.append(btn('Mount', () => sdJob({op: 'sd_mount', name: e.name})));
     }
     tr.append(acts); flist.append(tr);
   }
 }
-function filesCoreDir(){ const sp = fcard.querySelector('span'); if (sp && isX16()) sp.textContent = ' ' + fDir; }
+function filesCoreDir(){ const sp = fcard.querySelector('span'); if (sp && (isX16() || isZxn())) sp.textContent = ' ' + fDir; }
 document.getElementById('bklog').onclick = async () => {
   const pre = document.getElementById('klog'); pre.style.display = 'block';
   let j; try { j = await (await fetch('/keylog')).json(); } catch (e) { pre.textContent = 'server not reachable'; return; }
