@@ -53,6 +53,7 @@ firmware (BSD-2-Clause, `LICENSES/x16-smc-BSD-2-Clause.txt`).
 - QMTech XC7K325T CM4 carrier (XC7K325T-FFG676, 256 MB DDR3, 16 MB S25FL128L configuration flash)
 - Radxa CM3 (RK3566) in the CM4 socket, eMMC; or a Luckfox Core3566
 - Sipeed DVI Pmod on J11: the HDMI output (576p50)
+- Optional: a second display on the Radxa's own HDMI port for the Linux console ("HDMI outputs")
 - Xilinx JTAG cable for the first bitstream (Platform Cable USB; Digilent cables work with Vivado too)
 - USB keyboard, optional USB gamepads and mouse on the carrier's USB-A ports
 - A Linux PC on the same LAN; optional: an HDMI capture dongle (MS2130 type, UVC + USB audio) for the
@@ -64,7 +65,7 @@ the module's single USB pair between the PC and the carrier's hub).  Use ssh whi
 | connector | use |
 |---|---|
 | J11 (bank 15) | Sipeed DVI Pmod: TMDS 576p50, green and clock pairs inverted in RTL (board P/N swap) |
-| CM4 socket | SPI link to the module (Radxa: BCM8-11; Luckfox: BCM18-21) and the module's picture (below) |
+| CM4 socket | SPI link to the module (Radxa: BCM8-11; Luckfox: BCM18-21) and, in the FPGA-picture mode, the module's picture ("HDMI outputs") |
 | J12 (bank 14) | optional microSD Pmod (Sipeed TF card, Digilent order) = the MEGA65's SD bus 1 |
 | J13 (bank 14) | optional Sipeed DS2x2 Pmod: pad 1 → port 2, pad 2 → port 1 |
 | SW3 / SW2 | CPU reset / RESTORE |
@@ -104,7 +105,9 @@ the module's single USB pair between the PC and the carrier's hub).  Use ssh whi
 | 27 | D15 | GPIO0_B7 | free | GPIO3_C4 | free |
 
 - SPI: Radxa `spi3` M0, Luckfox `spi3` M1; both appear as `/dev/spidev3.0`.
-- Picture: Radxa 8-bit BT.656 (`rockchip/cm3/`), Luckfox 16-bit BT1120 (`rockchip/boot_dtb/`).
+- Picture (FPGA-picture mode only, "HDMI outputs"): Radxa 8-bit BT.656 (`rockchip/cm3/`), Luckfox 16-bit
+  BT1120 (`rockchip/boot_dtb/`).  With the Radxa's own HDMI port in use the nine video pads are plain
+  GPIO inputs: the module drives none of those FPGA pins.
 - All pads are 3.3 V.  BCM14/15 are the module's debug console; the FPGA never drives them.
 - **Each module needs its own bitstreams** (`radxacm3` builds for the Radxa): a bitstream for the
   other module drives SPI MISO on a line that is a module output.
@@ -113,7 +116,7 @@ the module's single USB pair between the PC and the carrier's hub).  Use ssh whi
 
 | cmd | frame | meaning |
 |---|---|---|
-| `01` | cmd, dummy, status bytes | 'M' 'e' ver flags seq lba[4] rxcnt[2] txfree[2] sdcmds lastcmd ctrl ...; byte 52 = core id (1 MEGA65, 2 C64, 3 Amiga, 4 VIXEN-32, 5 X16) |
+| `01` | cmd, dummy, status bytes | 'M' 'e' ver flags seq lba[4] rxcnt[2] txfree[2] sdcmds lastcmd ctrl ...; byte 51 = core capabilities (b7 = 1 valid, b0 = 1 the Linux picture receiver; 0 in older bitstreams); byte 52 = core id (1 MEGA65, 2 C64, 3 Amiga, 4 VIXEN-32, 5 X16) |
 | `10` | cmd, 512 bytes | data for the pending SD read |
 | `11` | cmd, dummy, 512 bytes | captured SD write block |
 | `12` | cmd | write consumed: release card busy |
@@ -172,10 +175,12 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
    ```
    M65_SPI_RSD=5 M65IO_HZ=50000000 rockchip/deploy/setup_rockchip.sh install root@<module>
    ```
-   Add `M65_PLUG_HOST=<PC>:4530` for the smart-plug power-off (see "Power-off").  It installs the
-   overlays, packages, daemons, units, the IDE files and `/root/m65/m65d.env` (from
+   Add `M65_PLUG_HOST=<PC>:4530` for the smart-plug power-off (see "Power-off"), and `M65_HDMI=fpga`
+   for the one-HDMI setup ("HDMI outputs"; default: the module's own HDMI port shows Linux).  It
+   installs the overlays, packages, daemons, units, the IDE files and `/root/m65/m65d.env` (from
    `rockchip/m65d.env.example`, only if there is none).  Reboot the module.  Re-running `install` is
-   safe; it never touches card images, ROMs, NVRAM, bitstreams or an existing m65d.env.
+   safe; it never touches card images, ROMs, NVRAM or bitstreams, and in an existing m65d.env it
+   changes only the lines named here.
 5. **First bitstream over JTAG** (volatile): `scripts/jtag/setup_jtag_udev.sh` once, then
    `scripts/program.sh mega65-core/bin/qmtech-k325t-cm4-radxacm3.bit`.
 6. **Flash** (module), while the MEGA65 or the X16 core runs (both pass the flash through; X16
@@ -215,6 +220,7 @@ Optional on the module: `apt install evtest ethtool xxd wget libdrm-tests`; cc65
 | `m65d.py` | control daemon: USB input, scripted input, cores, picture, RTC, power-off, X16 ROM / NVRAM / card; control on TCP 4511 |
 | `m65input.py` | USB keyboards, pads and mice (evdev, hot-plug, exclusive grab); imported by m65d |
 | `m65kbdmap.py` | the keyboard map picture (Ctrl+Alt+K); `--out FILE.png` works on a PC |
+| `cm3/pads.py` | read-only state of the nine BT.656 pads (function, direction, bias); used by `check` |
 | `m65x16.py`, `m65x16card.py`, `x16/x16part.py` | X16 core: bridge mailbox, card file operations, partition tool |
 | `lxshell/` | the Amiga core's menu, run on the module for Linux-menu bitstreams |
 | `m65flash.py` | configuration flash: `id`, `read`, `backup`, `write`, `verify`, `boot` |
@@ -250,15 +256,15 @@ Stream a log to the PC to keep it: `ssh root@<module> tail -F /run/m65/m65d.log 
 | `restore 0\|1`, `capslock 0\|1` | RESTORE, CAPS LOCK |
 | `sd [auto\|image]` | MEGA65 SD buses: J12 card used when present, or bus 0 only; reply: mode, J12 card detect, bus in use |
 | `ethremote [on\|off]` | the MEGA65's DIP switch 2 (Ethernet remote control) |
-| `view linux\|mega65\|core\|toggle`, `view rise\|fall\|diag` | HDMI picture and keyboard: Linux or the core; capture edge; receiver state |
-| `kbdmap [on\|off\|toggle\|pc\|mega65]` | keyboard map on HDMI |
+| `view linux\|mega65\|core\|toggle`, `view rise\|fall\|diag` | keyboard and mouse to Linux or the core (FPGA-picture mode: the HDMI picture too); capture edge; receiver state |
+| `kbdmap [on\|off\|toggle\|pc\|mega65]` | keyboard map on the Linux screen |
 | `rtc`, `poweroff` | set the MEGA65 clock now; safe power-off |
 | `inputs`, `keylog`, `latency [reset]` | live USB input state; last key events; event → SPI latency |
 | `amiga [status\|import\|screen]` | Amiga Linux menu: state; import Kickstarts / ADFs from the card; menu text as JSON |
 | `x16card ls\|df\|get\|put\|rm\|mkdir ...` | files on the X16's card |
 | `x16prg NAME [run]` | a PRG from `/run/m65/upload` straight into the X16's RAM |
 | `x16peek ADDR [N]`, `x16state`, `x16keylog` | X16 low RAM; machine state (`input`, `running`, `halted`, `reset`, `norom`, `unknown`); last 32 key numbers |
-| `caps` | what this m65d supports (read by the viewer) |
+| `caps` | what this m65d supports (read by the viewer), and `hdmi=own\|fpga` |
 
 ## Keyboard, gamepads, mouse
 
@@ -283,8 +289,8 @@ Hotkeys (Ctrl+Alt+key; not passed to the core):
 |---|---|---|
 | Ctrl+Alt+F1 / F2 / F12 | `core mega65` / `core slot1` / `core toggle` | switch cores |
 | Ctrl+Alt+Del | `reset` | reset the running core |
-| Ctrl+Alt+Insert | `view toggle` | Linux picture and keyboard ⇄ the core |
-| Ctrl+Alt+K | `kbdmap toggle` | keyboard map on HDMI: one picture, the other, off |
+| Ctrl+Alt+Insert | `view toggle` | keyboard and mouse: Linux ⇄ the core (FPGA-picture mode: the picture too) |
+| Ctrl+Alt+K | `kbdmap toggle` | keyboard map on the Linux screen: one picture, the other, off |
 | Ctrl+Alt+J | `joyswap` | swap joystick ports |
 | Ctrl+Alt+End | `poweroff` | safe power-off |
 
@@ -320,7 +326,9 @@ transfers, for the MEGA65 core and the X16 core. It needs only the Python standa
   help, on-screen keyboard and mouse line change with the core.
   - "MEGA65" / slot-1 buttons switch the core (each asks first).
   - "Linux picture" sends `view toggle`; "Key map on HDMI" sends `kbdmap toggle`. Both work only in
-    cores that show the Linux picture.
+    cores that show the Linux picture. With the module's own HDMI port in use (caps `hdmi=own`) the
+    first button reads "USB keys: Linux" and moves only the module's USB keyboard and mouse (every
+    core); the key map button is hidden (the map is on the Linux screen, not in this capture).
   - While the FPGA reloads, m65d answers `core=None`: the page says "core switch in progress".
 - **Picture:**
   - Each core has its own capture profile, and a core change re-opens the dongle: a short gap, and
@@ -435,16 +443,35 @@ transfers, for the MEGA65 core and the X16 core. It needs only the Python standa
     - card paths are checked part by part;
     - only a fixed set of m65d commands is sent.
 
-## One HDMI output: the module's Linux picture
+## HDMI outputs
 
-The module's own display (console, `/dev/fb0`) can replace the core's picture on the carrier's HDMI
-output, and the USB keyboard follows it: Ctrl+Alt+Insert or `m65ctl view linux|core|toggle`.  The
-MEGA65 and X16 bitstreams have the receiver (`linux_fb`: the picture is kept in its own 720x576 RGB332
-block RAM buffer and switched in at the HDMI encoder; the core keeps running); the C64 and Amiga
-bitstreams do not, and m65d refuses the switch there.  The Radxa sends BT.656 576p50 on 9 lines
-(`rockchip/cm3/README.md`), the Luckfox BT1120 on 17 (`rockchip/boot_dtb/README.md`).  With the Linux
-picture shown the core gets no keyboard or mouse; pads stay with the core.  `m65ctl view diag` shows
-the receiver's lock, lines, pixels per line and clock.
+Where the module's own picture (Linux console, `/dev/fb0`) goes is chosen at install time
+(`M65_HDMI` in m65d.env, applied to the boot configuration by `setup_rockchip.sh install`; reboot
+after a change).  m65d follows what the module booted with (a DPI connector = FPGA picture, an HDMI
+connector = own port) and reports it in `caps` as `hdmi=own|fpga`; it logs a mismatch with m65d.env.
+
+- **Own HDMI port** (`M65_HDMI=own`, the Radxa default): the Radxa's HDMI port shows Linux; the
+  carrier's HDMI output always shows the core.  Nothing is sent to the FPGA: the BT.656 overlay is off
+  (kept as `/boot/dtbo/bt656-576p50.dtbo.disabled`) and its nine pads are GPIO inputs
+  (`rockchip/cm3/pads.py`).  Ctrl+Alt+Insert / `view` moves only the USB keyboard and mouse between
+  Linux and the core, on every core, and the focus stays where it is across a core switch.  The key
+  map (Ctrl+Alt+K) is drawn centred on the Linux screen and stays up while you type on the core.
+  With no display attached the connector reads `disconnected`; a display plugged in later is
+  detected by the kernel (if no console appears, reboot with it attached).
+- **FPGA picture** (`M65_HDMI=fpga`, the old one-HDMI setup; the Luckfox, which has no HDMI port,
+  always): the module's picture can replace the core's on the carrier's HDMI output, and the
+  keyboard follows it.  The receiver (`linux_fb`: a 720x576 RGB332 block RAM buffer switched in at
+  the HDMI encoder; the core keeps running) is in bitstreams that report it in STATUS byte 51 (b0),
+  and in older MEGA65 and X16 bitstreams (byte 51 = 0); m65d refuses the switch on the others.  The
+  Radxa sends BT.656 576p50 on 9 lines (`rockchip/cm3/README.md`), the Luckfox BT1120 on 17
+  (`rockchip/boot_dtb/README.md`).  With the Linux picture shown the core gets no keyboard or mouse;
+  pads stay with the core.  `m65ctl view diag` shows the receiver's lock, lines, pixels per line and
+  clock.  The module drives these lines in this mode: a bitstream without the receiver must keep
+  those FPGA pins as inputs (m65d logs a warning when it sees one).
+
+Switch (Radxa): `M65_HDMI=fpga rockchip/deploy/setup_rockchip.sh install root@<module>` (or `own`),
+reboot, then `check`.  install keeps a dated copy of `/boot/extlinux/extlinux.conf` before it
+regenerates it.
 
 ## SD card
 
@@ -566,7 +593,7 @@ Board-specific parts:
 - **RTC**: `soft_rtc.vhdl` at `$FFD7110-$FFD7116`, set by m65d from the module's NTP time (local time,
   `M65_TZ` at install, default Europe/Bratislava) when the core appears, hourly and on `m65ctl rtc`;
   only once NTP is synchronised.
-- **Linux picture** receiver (above).
+- **Linux picture** receiver ("HDMI outputs").
 
 ### C64 (`c64mega65-k325t-cm4`)
 
@@ -616,7 +643,7 @@ the PC to cut the smart plug.  Without plugd the screens say when it is safe to 
 
 ## Cross-development on the module
 
-On the Linux picture: vim with the ca65 IDE (`rockchip/ide/`: syntax, `m65new <name>` projects, F5 =
+On the Linux console (the module's HDMI port, or the Linux picture): vim with the ca65 IDE (`rockchip/ide/`: syntax, `m65new <name>` projects, F5 =
 build, load and run on the MEGA65 via `m65run`, K = `m65doc`), cc65 2.19 built by
 `rockchip/deploy/build_tools.sh`, and optionally llvm-mos in `/opt/llvm-mos` (`m65new -c <name>`;
 `rockchip/deploy/build_llvm_mos.sh` cross-builds its aarch64 compiler on the PC).
@@ -648,16 +675,19 @@ The PC scripts take the module's address from `M65_HOST` (default 192.168.1.143)
   paths, REU, Ethernet, RTC, list mode, ...), `sim/run_sd_pmod.sh`, `sim/run_viciv_lead.sh`;
   `sim/bt656/tb_bt656_video.v` (Icarus Verilog, run line in its header).
 - m65io against a bridge model: `rockchip/iotest/run_tests.py`, `rockchip/disktest/run.sh`.
+- m65d's picture modes: `rockchip/test_m65d_hdmi.py` (fake bridge, fake DRM connectors, the real
+  input hub and key map renderer).
 - Amiga menu and m65d: `rockchip/lxshell/test_lxcore.py`, `test_lxshell.py`, `test_machine.py`,
   `test_m65d_lx.py`; hard disk service: `rockchip/hdd/test_m65hdd.py`; IDE: `rockchip/ide/test_vim.py`.
 
 ## Known limits
 
-- One HDMI output: the Radxa's own HDMI is off while the BT.656 overlay is installed.
+- FPGA-picture mode: the Radxa's own HDMI is off while the BT.656 overlay is installed.  Own-HDMI
+  mode: the picture on the module's HDMI port with a display attached later than boot is untested.
 - The carrier's USB-A ports need the mini-USB cable unplugged; adb does not work on the Radxa in this
   carrier (use ssh).
 - No battery clock: until NTP is synchronised after boot the MEGA65 shows `NO-RTC-2000`.
-- The C64 and Amiga bitstreams have no Linux picture.
+- The C64 and Amiga bitstreams have no Linux picture receiver (FPGA-picture mode).
 - J12 Pmod card: the bus switch and fallback work; a real card on J12 has not come up yet.
 - The Luckfox has not been re-installed with the current set-up script, and its bitstreams have not
   been rebuilt with the current cores.

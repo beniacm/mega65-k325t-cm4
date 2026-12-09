@@ -25,12 +25,15 @@ usage:
   m65kbdmap.py [--m65dir /root/m65] [--core mega65|c64|amiga|vixen32|x16|1..5] [--amiga-kbd amiga|mega65]
                [--x16-rom FILE|none] [--x16-layout ABC/X16]
                (--out FILE.png|FILE.ppm [--sim] [--crop] | --fb /dev/fb0 [--wait stdin|SECONDS] | --dump)
+               [--hdmi fpga|own]
   --out      write the picture to a file (PNG, or PPM); --sim first passes it through a model of the
              HDMI path (RGB -> BT.601 YCbCr 4:2:2 -> the FPGA's bt656_video conversion -> RGB332);
              --crop writes only the part the core shows (X16: its 640x480 window)
   --fb       draw into the framebuffer: saves its contents, puts the foreground console into graphics
              mode (fbcon stops drawing), draws, prints "shown", waits (stdin closed or "close" line,
              or SECONDS, or SIGTERM/SIGINT/SIGHUP), then restores the contents and the console mode
+  --hdmi     own: the framebuffer is the module's own HDMI screen (m65d hdmi=own): the picture is
+             centred, the hotkey text says the keyboard moves, and no key closes the map
   --dump     JSON on stdout: the derived map, where each label is drawn, hotkeys, notes (tests)
 """
 import argparse
@@ -166,6 +169,8 @@ ACTION_TEXT = {"reset": "reset the core", "core mega65": "MEGA65 core", "core sl
                "core toggle": "MEGA65 <-> slot 1 core", "joyswap": "swap joystick ports 1 <-> 2",
                "poweroff": "power off safely", "view toggle": "Linux <-> MEGA65 picture",
                "kbdmap": "this keyboard map on / off"}
+# the module with its own HDMI port (--hdmi own): Linux is on that screen, the hotkey moves the keyboard
+ACTION_TEXT_OWN = {"view toggle": "keyboard: Linux <-> core"}
 # Core behaviour the daemon does not decide (static, keep short)
 CORE_NOTES = {1: ["RESTORE held about 1 s: the freezer"]}
 CORE_TITLE = {1: "MEGA65 core", 2: "C64 core", 3: "Amiga core", 4: "VIXEN-32 core", 5: "X16 core"}
@@ -798,7 +803,8 @@ def draw_hotkeys(cv, info, d, slot1, x0, y, width):
     hk = []
     for h in d["hotkeys"]:
         label = pc_key(h["code"])[0]
-        text = ACTION_TEXT_CORE.get(d["core"], {}).get(h["action"]) or ACTION_TEXT.get(h["action"], h["action"])
+        text = (d.get("own_hdmi") and ACTION_TEXT_OWN.get(h["action"])
+                or ACTION_TEXT_CORE.get(d["core"], {}).get(h["action"]) or ACTION_TEXT.get(h["action"], h["action"]))
         text = text.format(slot1={"c64": "C64", "amiga": "Amiga", "x16": "X16"}.get(slot1, slot1))
         if h["linux_view"]:
             text += " (also in Linux)"
@@ -865,10 +871,12 @@ def render(d, slot1="c64", chargen=None, view="pc", order=None):
         anyk = " or any other key (not sent)" if d.get("any_key_closes") else ""
         order = list(order or [view])
         if d.get("views") and len(order) > 1 and order[0] == view:
-            notes.append("Ctrl+Alt+%s: the %s picture;  %s: back to the MEGA65" % (
-                kb, VIEW_NAME[order[1]], "any other key (not sent)" if anyk else "Ctrl+Alt+%s again" % kb))
+            notes.append("Ctrl+Alt+%s: the %s picture;  %s: %s" % (
+                kb, VIEW_NAME[order[1]], "any other key (not sent)" if anyk else "Ctrl+Alt+%s again" % kb,
+                "map off" if d.get("own_hdmi") else "back to the MEGA65"))
         else:
-            notes.append("Back to the MEGA65: Ctrl+Alt+%s%s" % (kb, anyk))
+            notes.append("%s: Ctrl+Alt+%s%s" % ("Map off" if d.get("own_hdmi") else "Back to the MEGA65",
+                                               kb, anyk))
     for t in notes:
         if y + fh("b6") > H - MY:
             info["overflow"].append("notes")
@@ -1243,10 +1251,11 @@ def render_x16(d, slot1="x16", rom=None, view="pc", order=None):
         anyk = d.get("any_key_closes")
         order = list(order or [view])
         first = d.get("views") and len(order) > 1 and order[0] == view
+        back = "Map off" if d.get("own_hdmi") else "Back to the X16"
         if first:
-            t = "Back to the X16: any other key (not sent)" if anyk else "Back to the X16: Ctrl+Alt+%s twice" % kb
+            t = back + (": any other key (not sent)" if anyk else ": Ctrl+Alt+%s twice" % kb)
         else:
-            t = "Back to the X16: Ctrl+Alt+%s%s" % (kb, " or any other key (not sent)" if anyk else "")
+            t = "%s: Ctrl+Alt+%s%s" % (back, kb, " or any other key (not sent)" if anyk else "")
         cv.text(x0, y, t, LIGHT, "b6")
         info["notes"].append(t)
         y += fh("b6") + 1
@@ -1367,8 +1376,9 @@ class Framebuffer:
         self.f.seek(self.base)
         self.f.write(data)
 
-    def frame(self, px, w=W, h=H):
-        """the picture in the framebuffer's own pixel format (top-left; cropped / padded)"""
+    def frame(self, px, w=W, h=H, center=False):
+        """the picture in the framebuffer's own pixel format (top-left, or centred in a larger
+        framebuffer; cropped / padded)"""
         bypp = self.bpp // 8
         tab = []
         for c in range(256):
@@ -1380,12 +1390,15 @@ class Framebuffer:
         line = bytearray(self.stride)
         out = bytearray()
         cw = min(w, self.xres)
+        x0 = (self.xres - cw) // 2 * bypp if center else 0
+        y0 = max(0, self.yres - h) // 2 if center else 0
+        out += bytes(y0 * self.stride)
         planes = [px.translate(bytes(t[i] for t in tab)) for i in range(bypp)]
-        for y in range(min(h, self.yres)):
+        for y in range(min(h, self.yres - y0)):
             row = bytearray(cw * bypp)
             for i in range(bypp):
                 row[i::bypp] = planes[i][y * w:y * w + cw]
-            line[:len(row)] = row
+            line[x0:x0 + len(row)] = row
             out += line
         out += bytes(self.size - len(out))
         return bytes(out)
@@ -1412,12 +1425,12 @@ class Console:
                 pass
 
 
-def show_on_fb(pictures, path, wait, geom=None, console=True):
+def show_on_fb(pictures, path, wait, geom=None, console=True, center=False):
     """pictures: [(view, px), ...], the first is shown; a line "view NAME" on stdin shows another
     (answer "shown NAME"); "close" or the end of stdin ends it"""
     fb = Framebuffer(path, geom)
     saved = fb.read()
-    frames = {v: fb.frame(px) for v, px in pictures}
+    frames = {v: fb.frame(px, center=center) for v, px in pictures}
     data = frames[pictures[0][0]]
     con = Console() if console else None
     stop = []
@@ -1484,6 +1497,10 @@ def main():
     ap.add_argument("--fb-geom", help="WxHxBPP: --fb is a plain file (tests), no ioctl")
     ap.add_argument("--no-console", action="store_true", help="leave the console mode alone (tests)")
     ap.add_argument("--dump", action="store_true")
+    ap.add_argument("--hdmi", default="fpga", choices=("fpga", "own"),
+                    help="where the framebuffer is seen: fpga = the carrier's HDMI output through linux_fb "
+                    "(the map hides the core; the next key closes it), own = the module's own HDMI port "
+                    "(centred; the keyboard stays with the core, Ctrl+Alt+K closes it)")
     ap.add_argument("--time", action="store_true", help="print the time taken to stderr")
     a = ap.parse_args()
     t0 = time.monotonic()
@@ -1502,6 +1519,8 @@ def main():
         a.slot1 = a.slot1 if a.slot1 in ("c64", "amiga", "x16") else "c64"
     mi, md = load_daemon(a.m65dir)
     d = derive(mi, md.KEYPOS, md.MATRIX, core, a.amiga_kbd, md)
+    if a.hdmi == "own":
+        d["own_hdmi"], d["any_key_closes"] = True, False
     chargen = None
     if core == 1 and a.chargen != "none":
         if a.chargen == "monitor":
@@ -1542,7 +1561,7 @@ def main():
         rgb = to_rgb(px)
         (write_ppm if a.out.endswith(".ppm") else write_png)(a.out, rgb, win[2], win[3])
     if a.fb:
-        show_on_fb(pictures, a.fb, a.wait, a.fb_geom, not a.no_console)
+        show_on_fb(pictures, a.fb, a.wait, a.fb_geom, not a.no_console, center=a.hdmi == "own")
     if a.time:
         sys.stderr.write("m65kbdmap: derive %.0f ms, render %.0f ms, total %.0f ms\n"
                          % ((t1 - t0) * 1e3, (t2 - t1) * 1e3, (time.monotonic() - t0) * 1e3))

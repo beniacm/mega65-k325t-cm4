@@ -15,11 +15,21 @@
 # changes only the lines asked for:
 #   M65_PLUG_HOST=<host:port> install   the PC running scripts/plugd.py (safe power-off); empty: removed
 #   M65IO_HZ=<Hz> install               the bridge's requested SPI rate; empty: removed
+#   M65_HDMI=own|fpga install            where the module's picture goes (always written, see below)
 # Radxa CM3 options: M65_BT656=bt656-576i50 (interlaced picture overlay), M65_SPI_RSD=<ns> (SPI3 receive
 # sample delay: 5 for M65IO_HZ=50000000), M65_HDD=1 (Amiga hard disk SPI + m65hdd.service).
+# The module's picture (README "HDMI outputs"): M65_HDMI=own = the Radxa's own HDMI port shows Linux,
+# nothing goes to the FPGA (the BT.656 overlay is off); M65_HDMI=fpga = the picture goes to the FPGA
+# (BT.656 overlay; the Luckfox's BT1120 boot image), the carrier's HDMI output can show it.  install
+# takes M65_HDMI from its command line, else from the module's m65d.env, else the board's default
+# (Radxa own, Luckfox fpga; the Luckfox has no HDMI port: own is refused), applies it to the boot
+# configuration (extlinux.conf is regenerated with u-boot-update after a dated copy
+# extlinux.conf.<YYYYmmdd-HHMMSS>) and writes it into m65d.env; check verifies the booted state.
+# Reboot after a change.
 # The module is detected from /proc/device-tree/model:
 #  - Radxa CM3 (Debian 12): Radxa's SPI3 overlay and the BT.656 picture overlay (rockchip/cm3/, compiled
-#    with dtc on the PC) in /boot/dtbo; missing packages via apt (python3-spidev, python3-dev, gcc, kbd,
+#    with dtc on the PC) in /boot/dtbo (M65_HDMI=own: kept as <name>.dtbo.disabled, not loaded); missing
+#    packages via apt (python3-spidev, python3-dev, gcc, kbd,
 #    mtools, dosfstools); NetworkManager state and /tmp in RAM;
 #    image services a headless module does not need are disabled; heartbeat LEDs off.
 #  - Luckfox Core3566 (Debian 10): SPI3 via /boot/config.txt.  Its boot partition (BT1120 DTB) is not
@@ -105,6 +115,10 @@ RADXA_VIDEO_PINS="140 118 119 120 121 122 123 124 125"
 # Radxa CM3: the BT.656 overlay (rockchip/cm3/<name>.dts) and its byte clock (VOP dclk = 2x pixel clock)
 RADXA_VIDEO_OVL=${M65_BT656:-bt656-576p50}
 case "$RADXA_VIDEO_OVL" in bt656-576i50) RADXA_DCLK=27000000;; *) RADXA_DCLK=54000000;; esac
+# where the module's picture goes: own | fpga (unset: the module's m65d.env, else the board default)
+HDMI_SET=${M65_HDMI:+set}
+HDMI_ARG=${M65_HDMI:-}
+case "$HDMI_ARG" in ""|own|fpga) ;; *) echo "M65_HDMI=own|fpga"; exit 1;; esac
 # Ctrl+Alt+End power-off through plugd on the PC with the smart plug (optional): M65_PLUG_HOST=<host:port>
 # install writes it into m65d.env, M65_PLUG_HOST= (empty) removes it; unset = left as it is
 PLUG_SET=${M65_PLUG_HOST+set}
@@ -164,6 +178,13 @@ spi3_variant() {
   cmp -s "$f" "$DTBO_TMP/spi3-ns.dtbo" && echo "$ns" || echo unknown
 }
 
+# the picture mode for board $1 and the module's m65d.env setting $2: M65_HDMI given > m65d.env > default
+hdmi_want() {
+  local m=${HDMI_ARG:-$2}
+  [ -n "$m" ] || { [ "$1" = radxa-cm3 ] && m=own || m=fpga; }
+  echo "$m"
+}
+
 # luckfox | radxa-cm3 (anything that is not a Radxa CM3 keeps the Luckfox behaviour)
 board() {
   local m; m=$(rsh "tr -d '\\000' < /proc/device-tree/model") || { echo "cannot reach $HOST" >&2; exit 2; }
@@ -180,7 +201,11 @@ check() {
     echo OVL \$(grep -m1 fdtoverlays /boot/extlinux/extlinux.conf 2>/dev/null);
     echo SPI3OVL \$(base64 -w0 /boot/dtbo/$RADXA_SPI_OVL.dtbo 2>/dev/null);
     for f in /boot/dtbo/bt656*.dtbo; do [ -e \$f ] && echo DTBO \$(md5sum < \$f | cut -d' ' -f1) \$f; done;
+    for f in /boot/dtbo/bt656*.dtbo.disabled; do [ -e \$f ] && echo DTBOD \$(md5sum < \$f | cut -d' ' -f1) \$f; done;
     echo DPI \$(cat /sys/class/drm/card*-DPI-1/status 2>/dev/null);
+    echo HDMIC \$(ls -d /sys/class/drm/card*-HDMI-A-* 2>/dev/null | wc -l) \$(cat /sys/class/drm/card*-HDMI-A-*/status 2>/dev/null | head -1);
+    echo FB0 \$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null);
+    echo EHDMI \$(grep '^M65_HDMI=' $DEST/m65d.env 2>/dev/null | tail -1 | cut -d= -f2);
     echo VP \$(grep -A4 'Video Port2' /sys/kernel/debug/dri/0/summary 2>/dev/null | grep -o -e ACTIVE -e 'bus_format\[[0-9a-f]*\]' -e 'Display mode: [0-9a-z]*' | tr ' ' _);
     echo DCLK \$(awk '\$1==\"dclk_vop2\" {print \$5}' /sys/kernel/debug/clk/clk_summary 2>/dev/null);
     echo ENV \$(grep -m1 '^M65_PLUG_HOST=' $DEST/m65d.env 2>/dev/null);
@@ -246,6 +271,8 @@ check() {
   [ "$(echo "$out" | awk '/^GOV/{print $2}')" = performance ] && echo "ok    cpufreq governor performance" \
     || echo "WARN  cpufreq governor $(echo "$out" | awk '/^GOV/{print $2}') (m65d.service sets performance)"
   if [ $B = luckfox ]; then
+  case "$(echo "$out" | awk '/^EHDMI/{print $2}')" in own) echo "DIFF  m65d.env M65_HDMI=own: the Luckfox has no HDMI port (fpga)"; bad=1;;
+    fpga) echo "ok    $DEST/m65d.env M65_HDMI=fpga";; *) echo "DIFF  $DEST/m65d.env has no M65_HDMI (install writes fpga)"; bad=1;; esac
   case "$(echo "$out" | awk '/^BOOT/{print $2}')" in
     $BOOT_SHA) echo "ok    boot partition = boot_sd.img (BT1120 576p50 + sdmmc2 DTB)";;
     $BOOT720_SHA) echo "WARN  boot partition = boot_sd_720p.img (Linux picture cropped to its top-left 720x576)";;
@@ -274,29 +301,52 @@ check() {
       echo "DIFF  M65IO_HZ=$hz without an SPI3 sample delay (the Radxa needs M65_SPI_RSD=5 above 33 MHz)"; bad=1
     fi
     dt=$(echo "$out" | awk '$1=="DTBO" {print $3}' | tr '\n' ' ')
-    if [ "$(echo "$out" | awk -v f=/boot/dtbo/$RADXA_VIDEO_OVL.dtbo '$1=="DTBO" && $3==f {print $2}')" = "$(md5l "$DTBO_TMP/$RADXA_VIDEO_OVL.dtbo")" ] \
-       && [ "$dt" = "/boot/dtbo/$RADXA_VIDEO_OVL.dtbo " ]; then
-      echo "ok    /boot/dtbo/$RADXA_VIDEO_OVL.dtbo = rockchip/cm3/$RADXA_VIDEO_OVL.dts"
-    else echo "DIFF  BT.656 overlay files: '${dt:-none}' (want only /boot/dtbo/$RADXA_VIDEO_OVL.dtbo from the repo)"; bad=1; fi
-    case "$ovl" in *"/$RADXA_VIDEO_OVL.dtbo"*) echo "ok    overlay $RADXA_VIDEO_OVL in extlinux.conf";;
-      *) echo "DIFF  overlay $RADXA_VIDEO_OVL not in extlinux.conf (u-boot-update; no Linux picture)"; bad=1;; esac
-    local vp; vp=$(echo "$out" | sed -n 's/^VP *//p')
-    if [ "$(echo "$out" | awk '/^DPI/{print $2}')" = connected ] && [ "$(echo "$out" | awk '/^DCLK/{print $2}')" = $RADXA_DCLK ] \
-       && echo "$vp" | grep -q 'ACTIVE.*bus_format\[2006\].*Display_mode:_720x576'; then
-      echo "ok    DPI-1 connected, VP2 $(echo "$vp" | grep -o 'mode:_[0-9a-z]*' | cut -c7-) BT.656 (UYVY8_2X8), dclk_vop2 $RADXA_DCLK"
+    local ehd hd; ehd=$(echo "$out" | awk '/^EHDMI/{print $2}'); hd=$(hdmi_want radxa-cm3 "$ehd")
+    echo "info  module picture: $hd (M65_HDMI given: ${HDMI_ARG:-none}; m65d.env: ${ehd:-none}; default own)"
+    [ "$ehd" = "$hd" ] && echo "ok    $DEST/m65d.env M65_HDMI=$hd" \
+      || { echo "DIFF  $DEST/m65d.env M65_HDMI='$ehd' (want $hd; install writes it)"; bad=1; }
+    if [ "$hd" = fpga ]; then
+      if [ "$(echo "$out" | awk -v f=/boot/dtbo/$RADXA_VIDEO_OVL.dtbo '$1=="DTBO" && $3==f {print $2}')" = "$(md5l "$DTBO_TMP/$RADXA_VIDEO_OVL.dtbo")" ] \
+         && [ "$dt" = "/boot/dtbo/$RADXA_VIDEO_OVL.dtbo " ]; then
+        echo "ok    /boot/dtbo/$RADXA_VIDEO_OVL.dtbo = rockchip/cm3/$RADXA_VIDEO_OVL.dts"
+      else echo "DIFF  BT.656 overlay files: '${dt:-none}' (want only /boot/dtbo/$RADXA_VIDEO_OVL.dtbo from the repo)"; bad=1; fi
+      case "$ovl" in *"/$RADXA_VIDEO_OVL.dtbo"*) echo "ok    overlay $RADXA_VIDEO_OVL in extlinux.conf";;
+        *) echo "DIFF  overlay $RADXA_VIDEO_OVL not in extlinux.conf (u-boot-update; no Linux picture)"; bad=1;; esac
+      local vp; vp=$(echo "$out" | sed -n 's/^VP *//p')
+      if [ "$(echo "$out" | awk '/^DPI/{print $2}')" = connected ] && [ "$(echo "$out" | awk '/^DCLK/{print $2}')" = $RADXA_DCLK ] \
+         && echo "$vp" | grep -q 'ACTIVE.*bus_format\[2006\].*Display_mode:_720x576'; then
+        echo "ok    DPI-1 connected, VP2 $(echo "$vp" | grep -o 'mode:_[0-9a-z]*' | cut -c7-) BT.656 (UYVY8_2X8), dclk_vop2 $RADXA_DCLK"
+      else
+        echo "DIFF  Linux picture not live: DPI '$(echo "$out" | awk '/^DPI/{print $2}')', VP2 '$vp', dclk_vop2 '$(echo "$out" | awk '/^DCLK/{print $2}')' (want $RADXA_DCLK; reboot after install?)"; bad=1
+      fi
+      local vbad=0
+      for p in $RADXA_VIDEO_PINS; do
+        own=$(echo "$out" | awk -v p=$p '$1=="PIN" && $3==p {print $5}')
+        case "$own" in *rgb*) ;; *) echo "DIFF  video pad $p owned by '${own:-?}' (want the BT.656 encoder fdc60000.syscon:rgb)"; bad=1; vbad=1;; esac
+      done
+      [ $vbad = 0 ] && echo "ok    video pads (GPIO4_B4, GPIO3_C6..D5) owned by the BT.656 encoder"
     else
-      echo "DIFF  Linux picture not live: DPI '$(echo "$out" | awk '/^DPI/{print $2}')', VP2 '$vp', dclk_vop2 '$(echo "$out" | awk '/^DCLK/{print $2}')' (want $RADXA_DCLK; reboot after install?)"; bad=1
+      # own HDMI: no BT.656 overlay loaded, the module's HDMI connector present, the nine pads plain GPIO
+      # inputs (the module drives none of the FPGA's video pins)
+      [ -z "$dt" ] && echo "ok    no BT.656 overlay enabled in /boot/dtbo" \
+        || { echo "DIFF  BT.656 overlay enabled: '$dt' (M65_HDMI=own: install keeps it as .dtbo.disabled)"; bad=1; }
+      case "$ovl" in *"/bt656"*) echo "DIFF  a BT.656 overlay is in extlinux.conf (install + reboot)"; bad=1;;
+        *) echo "ok    no BT.656 overlay in extlinux.conf";; esac
+      [ "$(echo "$out" | awk -v f=/boot/dtbo/$RADXA_VIDEO_OVL.dtbo.disabled '$1=="DTBOD" && $3==f {print $2}')" = "$(md5l "$DTBO_TMP/$RADXA_VIDEO_OVL.dtbo")" ] \
+        && echo "ok    /boot/dtbo/$RADXA_VIDEO_OVL.dtbo.disabled = the repo's (M65_HDMI=fpga install enables it)" \
+        || echo "WARN  /boot/dtbo/$RADXA_VIDEO_OVL.dtbo.disabled missing or not the repo's (install puts it there)"
+      set -- $(echo "$out" | awk '/^HDMIC/{print $2, $3}')
+      if [ "${1:-0}" -ge 1 ] && [ -z "$(echo "$out" | awk '/^DPI/{print $2}')" ]; then
+        echo "ok    module HDMI connector present (status ${2:-?}; 'disconnected' = no display attached), no DPI; fb0 $(echo "$out" | awk '/^FB0/{print $2}')"
+      else echo "DIFF  module HDMI connector missing or DPI still present: HDMI-A '${1:-0}', DPI '$(echo "$out" | awk '/^DPI/{print $2}')' (reboot after install?)"; bad=1; fi
+      local pads; pads=$(rsh "python3 - 2>&1" < "$HERE/cm3/pads.py" | awk '/^PADS/{print $2}')
+      [ "$pads" = own-ok ] && echo "ok    video pads (GPIO4_B4, GPIO3_C6..D5): GPIO inputs, nothing driven to the FPGA" \
+        || { echo "DIFF  video pads: '${pads:-?}' (want own-ok: ssh <module> python3 - < rockchip/cm3/pads.py)"; bad=1; }
     fi
     for p in $RADXA_SPI_PINS; do
       own=$(echo "$out" | awk -v p=$p '$1=="PIN" && $3==p {print $5}')
       [ "$own" = fe640000.spi ] && echo "ok    pad $p owned by spi3" || { echo "DIFF  pad $p owned by '${own:-?}' (want fe640000.spi, reboot after install?)"; bad=1; }
     done
-    local vbad=0
-    for p in $RADXA_VIDEO_PINS; do
-      own=$(echo "$out" | awk -v p=$p '$1=="PIN" && $3==p {print $5}')
-      case "$own" in *rgb*) ;; *) echo "DIFF  video pad $p owned by '${own:-?}' (want the BT.656 encoder fdc60000.syscon:rgb)"; bad=1; vbad=1;; esac
-    done
-    [ $vbad = 0 ] && echo "ok    video pads (GPIO4_B4, GPIO3_C6..D5) owned by the BT.656 encoder"
     local on; on=$(echo "$out" | awk '$1=="ON" {printf "%s ", $2}')
     [ -z "$on" ] && echo "ok    image services not needed here are disabled" || echo "WARN  enabled, not needed: $on(install disables them)"
     set -- $(echo "$out" | awk '$1=="NMRAM" {print $2, $3, $4, $5, $6, $7}')
@@ -393,11 +443,26 @@ check() {
 
 install() {
   local B; B=$(board); echo "board $B"
+  local HD; HD=$(hdmi_want $B "$(rsh "grep '^M65_HDMI=' $DEST/m65d.env 2>/dev/null | tail -1 | cut -d= -f2")")
+  case "$B:$HD" in luckfox:own) echo "M65_HDMI=own: the Luckfox has no HDMI port of its own (fpga only)"; exit 1;; esac
+  echo "module picture: M65_HDMI=$HD"
   local spi="if ! cmp -s deploy/config.txt /boot/config.txt; then cp /boot/config.txt /boot/config.txt.pre-m65 &&
            cp deploy/config.txt /boot/config.txt && echo 'config.txt replaced (old: /boot/config.txt.pre-m65)'; fi"
   local vtar=""
   if [ $B = radxa-cm3 ]; then
     dtbo_build; vtar="-C $DTBO_TMP $RADXA_VIDEO_OVL.dtbo"
+    # the picture overlay: loaded (fpga) or kept as .dtbo.disabled (own: u-boot-update skips it)
+    local video vcheck
+    if [ "$HD" = fpga ]; then
+      video="{ cmp -s $RADXA_VIDEO_OVL.dtbo /boot/dtbo/$RADXA_VIDEO_OVL.dtbo ||
+               { install -m 644 $RADXA_VIDEO_OVL.dtbo /boot/dtbo/$RADXA_VIDEO_OVL.dtbo && echo 'BT.656 overlay $RADXA_VIDEO_OVL installed (reboot; the module HDMI goes off)'; }; } &&
+             for f in /boot/dtbo/bt656*.dtbo; do [ \$f = /boot/dtbo/$RADXA_VIDEO_OVL.dtbo ] || rm -f \$f; done && rm $RADXA_VIDEO_OVL.dtbo"
+      vcheck="grep -q '/$RADXA_VIDEO_OVL.dtbo' /boot/extlinux/extlinux.conf"
+    else
+      video="{ cmp -s $RADXA_VIDEO_OVL.dtbo /boot/dtbo/$RADXA_VIDEO_OVL.dtbo.disabled || install -m 644 $RADXA_VIDEO_OVL.dtbo /boot/dtbo/$RADXA_VIDEO_OVL.dtbo.disabled; } &&
+             for f in /boot/dtbo/bt656*.dtbo; do [ -e \$f ] || continue; rm -f \$f && echo \"\$f removed (M65_HDMI=own; reboot: the module's HDMI port shows Linux)\"; done && rm $RADXA_VIDEO_OVL.dtbo"
+      vcheck="! grep -q '/bt656' /boot/extlinux/extlinux.conf"
+    fi
     local rsdi=""
     if [ -n "$RSD_SET" ]; then
       spi3_build "$RSD" "$DTBO_TMP/spi3-new.dtbo"; vtar="$vtar spi3-new.dtbo"
@@ -413,9 +478,7 @@ install() {
          $rsdi
          { [ '${M65_HDD:-0}' != 1 ] || [ -f /boot/dtbo/$RADXA_HDD_OVL.dtbo ] ||
            { mv /boot/dtbo/$RADXA_HDD_OVL.dtbo.disabled /boot/dtbo/$RADXA_HDD_OVL.dtbo && echo 'hard disk SPI overlay $RADXA_HDD_OVL enabled (reboot)'; }; } &&
-         { cmp -s $RADXA_VIDEO_OVL.dtbo /boot/dtbo/$RADXA_VIDEO_OVL.dtbo ||
-           { install -m 644 $RADXA_VIDEO_OVL.dtbo /boot/dtbo/$RADXA_VIDEO_OVL.dtbo && echo 'BT.656 overlay $RADXA_VIDEO_OVL installed (reboot; the module HDMI goes off)'; }; } &&
-         for f in /boot/dtbo/bt656*.dtbo; do [ \$f = /boot/dtbo/$RADXA_VIDEO_OVL.dtbo ] || rm -f \$f; done && rm $RADXA_VIDEO_OVL.dtbo &&
+         $video &&
          install -m 755 m65-nm-ram.sh $RADXA_NMRAM_SH && install -m 644 $RADXA_NMRAM_UNIT /etc/systemd/system/$RADXA_NMRAM_UNIT &&
          { mountpoint -q /var/lib/NetworkManager || [ -d /var/lib/m65-nm ] ||
            { mkdir -m 700 /var/lib/m65-nm && cp -a /var/lib/NetworkManager/. /var/lib/m65-nm/ && echo 'NetworkManager state seeded to /var/lib/m65-nm (tmpfs after the reboot)'; }; } &&
@@ -423,12 +486,14 @@ install() {
          install -m 644 $RADXA_LEDS /etc/tmpfiles.d/m65-leds.conf && { systemd-tmpfiles --create /etc/tmpfiles.d/m65-leds.conf 2>/dev/null; true; } &&
          systemctl daemon-reload && systemctl enable -q $RADXA_NMRAM_UNIT tmp.mount &&
          { [ \"\$(grep -m1 fdtoverlays /boot/extlinux/extlinux.conf | tr ' ' '\\n' | grep '^/boot/dtbo/' | sort)\" = \"\$(ls /boot/dtbo/*.dtbo | sort)\" ] ||
-           { u-boot-update >/dev/null 2>&1 && echo 'extlinux.conf: overlay list updated'; }; } &&
-         grep -q '/$RADXA_SPI_OVL.dtbo' /boot/extlinux/extlinux.conf && grep -q '/$RADXA_VIDEO_OVL.dtbo' /boot/extlinux/extlinux.conf &&
+           { x=/boot/extlinux/extlinux.conf.\$(date +%Y%m%d-%H%M%S) && cp -p /boot/extlinux/extlinux.conf \$x &&
+             u-boot-update >/dev/null 2>&1 && echo \"extlinux.conf: overlay list updated (the old one: \$x; reboot)\"; }; } &&
+         grep -q '/$RADXA_SPI_OVL.dtbo' /boot/extlinux/extlinux.conf && $vcheck &&
          { systemctl disable --now $(echo $RADXA_OFF) >/dev/null 2>&1; true; }"
   fi
   # m65d.env: the template when there is none; then only the lines asked for
   local penv="{ [ -e m65d.env ] || { cp m65d.env.example m65d.env && echo 'm65d.env created from m65d.env.example: edit it'; }; }"
+  penv="$penv && { grep -qx 'M65_HDMI=$HD' m65d.env || { { grep -v '^M65_HDMI=' m65d.env; echo 'M65_HDMI=$HD'; } > m65d.env.new && mv m65d.env.new m65d.env && echo 'm65d.env: M65_HDMI=$HD'; }; }"
   [ -z "$PLUG_SET" ] || penv="$penv && { grep -v '^M65_PLUG_HOST=' m65d.env; [ -z '$PLUG_HOST' ] || echo 'M65_PLUG_HOST=$PLUG_HOST'; } > m65d.env.new && mv m65d.env.new m65d.env"
   [ -z "$IO_HZ_SET" ] || penv="$penv && { grep -v '^M65IO_HZ=' m65d.env; [ -z '$IO_HZ' ] || echo 'M65IO_HZ=$IO_HZ'; } > m65d.env.new && mv m65d.env.new m65d.env"
   echo "copying to $HOST:$DEST"
@@ -486,7 +551,8 @@ stage() {
     command install -m 644 "$HERE/$RADXA_NMRAM_UNIT" "$R/etc/systemd/system/$RADXA_NMRAM_UNIT"
     command install -m 644 "$HERE/$RADXA_TMP_UNIT" "$R/etc/systemd/system/tmp.mount"
     command install -D -m 644 "$HERE/$RADXA_LEDS" "$R/etc/tmpfiles.d/m65-leds.conf"
-    dtbo_build; command install -D -m 644 "$DTBO_TMP/$RADXA_VIDEO_OVL.dtbo" "$R/boot/dtbo/$RADXA_VIDEO_OVL.dtbo"
+    dtbo_build; command install -D -m 644 "$DTBO_TMP/$RADXA_VIDEO_OVL.dtbo" \
+      "$R/boot/dtbo/$RADXA_VIDEO_OVL.dtbo$([ "$(hdmi_want radxa-cm3 "")" = own ] && echo .disabled)"
     if [ "${M65_HDD:-0}" = 1 ]; then
       command install -D -m 644 "$HERE/hdd/m65hdd.py" "$R$DEST/hdd/m65hdd.py"
       command install -m 644 "$HERE/m65hdd.service" "$R/etc/systemd/system/m65hdd.service"

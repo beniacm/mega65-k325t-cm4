@@ -2425,10 +2425,19 @@ function applyCore(){
   const s1 = S.slot1 || '';
   bcs.textContent = CORENAME[s1] || 'Slot 1';
   bcm.classList.toggle('on', c == 'mega65'); bcs.classList.toggle('on', !!c && c != 'mega65');
-  // the Linux picture / HDMI key map exist in cores with linux_fb (m65d caps; an older m65d: MEGA65 only)
-  const lp = S.caps && S.caps.linux_picture ? S.caps.linux_picture.includes(CORE_ID[c]) : c == 'mega65';
-  bview.disabled = bkmap.disabled = !lp;
-  bview.title = lp ? 'HDMI picture and keyboard: Linux <-> the core (m65d view toggle)' : 'not in this core';
+  if (hasCap('hdmi', 'own')) {
+    // the module shows Linux on its own HDMI port: the button moves only the module's USB keyboard and
+    // mouse (every core); the key map is drawn on that screen, not on the output captured here
+    bview.textContent = 'USB keys: Linux';
+    bview.disabled = !c; bkmap.style.display = 'none';
+    bview.title = "The module's USB keyboard and mouse: Linux (on the module's own HDMI port) <-> the core (m65d view toggle)";
+  } else {
+    // the Linux picture / HDMI key map exist in cores with linux_fb (m65d caps; an older m65d: MEGA65 only)
+    const lp = S.caps && S.caps.linux_picture ? S.caps.linux_picture.includes(CORE_ID[c]) : c == 'mega65';
+    bview.textContent = 'Linux picture'; bkmap.style.display = '';
+    bview.disabled = bkmap.disabled = !lp;
+    bview.title = lp ? 'HDMI picture and keyboard: Linux <-> the core (m65d view toggle)' : 'not in this core';
+  }
   xnmi.disabled = !hasCap('x16nmi', '1');
   xnmi.title = xnmi.disabled ? 'NMI: not in this bitstream / daemon yet' : 'NMI (RESTORE on the X16 keyboard)';
 }

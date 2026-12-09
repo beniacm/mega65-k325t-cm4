@@ -54,16 +54,22 @@ Control: TCP port 4511, one text command per line, reply "ok ..."/"err ...":
                                MEGA65); default off, M65_ETHREMOTE=on in m65d.env turns it on at start
     rtc                        set the MEGA65's clock now (also on core start and hourly)
     poweroff                   shut the Rockchip down safely (USB keyboard: Ctrl+Alt+End)
-    view linux|mega65|toggle   HDMI picture + keyboard: Linux (linux_fb) or the MEGA65 (Ctrl+Alt+Insert);
-                               refused (err) on cores without the Linux picture (C64, Amiga, VIXEN-32)
-    kbdmap [on|off|toggle|pc|mega65]   the USB keyboard map on the HDMI output: m65kbdmap.py draws it
-                               into the Linux picture, the keyboard stays with the core.  Two pictures:
+    view linux|mega65|toggle   keyboard and mouse: Linux or the core (Ctrl+Alt+Insert).  Module with its
+                               own HDMI port (hdmi=own, see caps): only the input moves, on every core.
+                               Picture sent to the FPGA (hdmi=fpga): the HDMI output's picture moves
+                               too (linux_fb); refused (err) on bitstreams without the receiver
+                               (STATUS 51 b0; older bitstreams: C64, Amiga, VIXEN-32)
+    kbdmap [on|off|toggle|pc|mega65]   the USB keyboard map: m65kbdmap.py draws it into the Linux
+                               framebuffer, the keyboard stays with the core (hdmi=fpga: shown on the
+                               carrier's HDMI output; hdmi=own: on the Linux screen, every core, and
+                               no key closes it -- Ctrl+Alt+K steps to off).  Two pictures:
                                pc (a PC keyboard, each key showing the MEGA65 key it sends) and mega65
                                (the MEGA65 keyboard with the PC keys for each key); on = the default one
                                (M65_KBDMAP_VIEW=pc|mega65 in m65d.env, default pc), pc / mega65 = that one
                                (switches while up).  toggle = Ctrl+Alt+K: on, then the other picture, then
-                               off; the next key (not a modifier) closes it at any time.  Refused (err) on
-                               cores without the Linux picture and while the keyboard is with Linux
+                               off; with hdmi=fpga the next key (not a modifier) closes it at any time.
+                               Refused (err) on bitstreams without the receiver (hdmi=fpga) and while
+                               the keyboard is with Linux
     inputs                     live USB input state: joystick bits per port, POTs, keys, devices
     joyswap                    swap joystick ports 1 <-> 2 (pads and mouse; USB keyboard: Ctrl+Alt+J)
     latency [reset]            USB input event (kernel timestamp) -> INPUT register written:
@@ -171,6 +177,15 @@ class Bridge:
             return None
         return r[52] or 1
 
+    def core_caps(self):
+        """(core id, STATUS byte 51 = core capabilities) in one frame; (None, 0) without the bridge.
+        Byte 51: b7 = 1 the byte is valid, b0 = 1 the bitstream has the Linux picture receiver
+        (linux_fb); 0x00 = a bitstream older than the byte"""
+        r = self.spi.xfer2([0x01, 0] + [0] * 53)[2:]
+        if bytes(r[0:2]) != b"Me":
+            return None, 0
+        return r[52] or 1, r[51]
+
     def iprog(self, addr):
         self.spi.xfer2([0x60, (addr >> 24) & 0xFF, (addr >> 16) & 0xFF, (addr >> 8) & 0xFF,
                         addr & 0xFF, 0xA5])
@@ -222,6 +237,44 @@ KBDMAP_EXTRA = []           # extra renderer arguments (tests: a plain file as t
 KBDMAP_TIMEOUT = 10.0       # no "shown" from the renderer by then: given up
 KBDMAP_VIEWS = ("pc", "mega65")     # the renderer's pictures (m65kbdmap.py --views), default first
 
+# ---- where the module's own picture goes (README "HDMI outputs").  own: the module's HDMI port shows
+# Linux, nothing goes to the FPGA; fpga: the picture is sent to the FPGA (Radxa: the BT.656 overlay,
+# Luckfox: its BT1120 boot DTB) and linux_fb can show it on the carrier's HDMI output.  The booted
+# kernel decides (it drives the pads; only a reboot changes it); M65_HDMI in m65d.env is what
+# setup_rockchip.sh install applied to the boot configuration.
+DRM_DIR = "/sys/class/drm"
+CAP_VALID, CAP_LINUX_PICTURE = 0x80, 0x01      # STATUS byte 51
+
+
+def hdmi_mode(drm_dir=None, setting=None):
+    """(mode, why): a DPI connector = the picture goes to the FPGA; else an HDMI-A connector = the
+    module's own HDMI; neither = the setting (M65_HDMI), default fpga (the old behaviour)"""
+    drm_dir = drm_dir or DRM_DIR
+    names = sorted(os.listdir(drm_dir)) if os.path.isdir(drm_dir) else []
+    if any("-DPI-" in n for n in names):
+        return "fpga", "DPI connector (the picture goes to the FPGA)"
+    if any("-HDMI-A-" in n for n in names):
+        return "own", "HDMI connector, no DPI (the module's own HDMI port)"
+    s = (setting or "").strip().lower()
+    return (s if s in ("own", "fpga") else "fpga"), "no DPI or HDMI connector: M65_HDMI=%s" % (s or "-")
+
+
+def hdmi_status(drm_dir=None):
+    """the module's HDMI connector: 'connected', 'disconnected', ... or None (none)"""
+    for p in sorted(glob.glob(os.path.join(drm_dir or DRM_DIR, "card*-HDMI-A-*"))):
+        try:
+            return open(os.path.join(p, "status")).read().strip()
+        except OSError:
+            return "unknown"
+    return None
+
+
+def has_linux_picture(core, capbyte, table):
+    """the running bitstream has the Linux picture receiver: STATUS 51 when valid, else by core id"""
+    if capbyte & CAP_VALID:
+        return bool(capbyte & CAP_LINUX_PICTURE)
+    return core in table
+
 
 class Daemon:
     def __init__(self, args):
@@ -231,6 +284,13 @@ class Daemon:
         st = self.br.status()
         print("m65d: rk_bridge %s v%d" % ("found" if st["magic"] == b"Me" else "NOT found", st["ver"]),
               flush=True)
+        self.hdmi_cfg = os.environ.get("M65_HDMI", "").strip().lower()
+        self.hdmi, why = hdmi_mode(setting=self.hdmi_cfg)
+        print("m65d: module picture: %s (%s)" % (
+            "own HDMI port" if self.hdmi == "own" else "to the FPGA (linux_fb)", why), flush=True)
+        if self.hdmi_cfg in ("own", "fpga") and self.hdmi_cfg != self.hdmi:
+            print("m65d: WARNING M65_HDMI=%s but the module booted with %s: reboot after "
+                  "setup_rockchip.sh install, or check the overlay" % (self.hdmi_cfg, self.hdmi), flush=True)
         # INPUT ctrl b6: hide the J12 Pmod SD card (SD bus 1); b7: Ethernet remote control (DIP 2)
         self.ctrl = ((CTRL_SD_HIDE if os.environ.get("M65_SD", "auto").strip().lower() in ("image", "emu") else 0) |
                      (CTRL_ETHREMOTE if os.environ.get("M65_ETHREMOTE", "off").strip().lower() in ("on", "1", "yes") else 0))
@@ -648,6 +708,9 @@ class Daemon:
     kbdmap_shown = False        # ... and it has drawn: the HDMI output shows the Linux picture
     kbdmap_order = ()           # the views in Ctrl+Alt+K order (the one opened first, then the other)
     kbdmap_view = None          # the view shown
+    hdmi = "fpga"               # where the module's picture goes (hdmi_mode(); class default: tests)
+    hdmi_cfg = ""               # M65_HDMI as configured
+    core_cap = 0                # STATUS 51 of the running core, as last read
 
     CORE_IDS = {"mega65": 1, "c64": 2, "amiga": 3, "x16": 5}
     CORE_NAMES = {1: "mega65", 2: "c64", 3: "amiga", 4: "vixen32", 5: "x16"}
@@ -656,7 +719,46 @@ class Daemon:
     # and STATUS 60..71 carry other diagnostics in other cores (the Amiga's VIDEO register even
     # selects a stall-monitor view).  So by core id: only the MEGA65 (1; 0 = an older MEGA65
     # bitstream, read as 1) has it; the C64 (2), the Amiga (3) and VIXEN-32 (4) do not.
+    # Bitstreams since 2026-12 say it in STATUS 51 (b7 valid, b0 receiver; has_linux_picture()); this
+    # table is for the older ones (byte 51 = 0).
     LINUX_PICTURE_CORES = {1, 5}        # bitstreams with linux_fb: MEGA65, X16 (board top 3)
+
+    def core_check_picture(self, c):
+        """a core has appeared: read its STATUS 51 once; put the VIDEO register right (it survives an
+        m65d restart or a module reboot: the FPGA is not reconfigured)"""
+        _, self.core_cap = self.br.core_caps()
+        pic = has_linux_picture(c, self.core_cap, self.LINUX_PICTURE_CORES)
+        if self.hdmi == "own":
+            if pic:             # nothing is sent: an old b0 = 1 would show an empty receiver
+                self.br.set_video(0)
+            return
+        if c == 1 and pic:
+            # picture = keyboard focus: m65d starts with the keyboard on the MEGA65 -- a Linux
+            # picture left on would show Linux to a MEGA65 keyboard
+            self.br.set_video((1 if self.inp.linux_focus else 0) | getattr(self, "vid_edge", 0))
+        if self.core_cap & CAP_VALID and not pic:
+            print("m65d: WARNING the module sends its picture (BT.656/BT1120) to a %s bitstream without "
+                  "the receiver: its video pins must be inputs there (README \"HDMI outputs\")"
+                  % self.CORE_NAMES.get(c, c), flush=True)
+
+    def linux_picture_cores(self):
+        """caps: the cores that can show the module's picture now -- none with the own HDMI port;
+        else the table, corrected for the running core by its STATUS 51"""
+        if self.hdmi == "own":
+            return set()
+        cores = set(self.LINUX_PICTURE_CORES)
+        core, cap = self.br.core_caps()
+        if core is not None and cap & CAP_VALID:
+            (cores.add if cap & CAP_LINUX_PICTURE else cores.discard)(core)
+        return cores
+
+    def picture_core(self):
+        """(running core id, True if the carrier's HDMI output can show the module's picture now):
+        the module sends it (hdmi fpga) and the bitstream has the receiver"""
+        core, cap = self.br.core_caps()
+        if core is None:
+            core, cap = self.core, self.core_cap
+        return core, self.hdmi == "fpga" and has_linux_picture(core, cap, self.LINUX_PICTURE_CORES)
 
     @property
     def slot1(self):
@@ -901,8 +1003,8 @@ class Daemon:
             print("m65d: core %s -> %s (flash 0x%06x)" % (names.get(cur, cur), target, addr), flush=True)
         self.via_mega65 = None
         self.kbdmap_close("core switch")
-        if self.inp.linux_focus:                # the reload resets the picture to the core's
-            self.inp.set_linux_focus(False)
+        if self.inp.linux_focus and self.hdmi == "fpga":   # the reload resets the picture to the
+            self.inp.set_linux_focus(False)                # core's (own HDMI: Linux keeps its keys)
         self.lx_drop("core switch", flush=True)  # the Amiga's shell: before its bridge goes away
         if cur != 1 and addr != 0:
             # The bridge's IPROG (rk_iprog) to a slot other than 0 lands in slot 0 when the running
@@ -977,12 +1079,13 @@ class Daemon:
         elif act.startswith("core "):
             print("m65d: " + self.switch_core(act.split()[1]), flush=True)
 
-    # ---- one HDMI output, two pictures: the core's, or the Rockchip's own (linux_fb in the
-    # K325T bitstream, fed over BT1120).  The keyboard follows the picture.
+    # ---- keyboard focus, and with hdmi=fpga the picture: the carrier's HDMI output shows the core's
+    # picture or the module's own (linux_fb, fed over BT.656 / BT1120), and the keyboard follows it.
+    # hdmi=own: the module's HDMI port shows Linux; only the keyboard and mouse move.
     def view(self, target):
         if target in ("rise", "fall"):          # BT1120 capture edge (bring-up / diagnosis)
             self.vid_edge = 2 if target == "rise" else 0
-            self.br.set_video((1 if self.inp.linux_focus else 0) | self.vid_edge)
+            self.br.set_video((1 if self.inp.linux_focus and self.hdmi == "fpga" else 0) | self.vid_edge)
             return "ok view capture edge " + target
         if target == "diag":
             a = self.br.video_diag()
@@ -990,6 +1093,9 @@ class Daemon:
             b = self.br.video_diag()
             b["frames_per_s"] = ((b["frames"] - a["frames"]) & 0xFF) * 5
             b["bt_clk_mhz"] = round(((b["clk64k"] - a["clk64k"]) & 0xFFFF) * 65536 * 5 / 1e6, 1)
+            core, cap = self.br.core_caps()
+            b["receiver"] = int(has_linux_picture(core, cap, self.LINUX_PICTURE_CORES))
+            b["hdmi"] = self.hdmi
             return "ok " + " ".join("%s=%s" % kv for kv in b.items())
         asked = target
         if target == "core":                    # the running core's own picture (any core)
@@ -999,10 +1105,10 @@ class Daemon:
         if target not in ("linux", "mega65"):
             return "err view linux|core|mega65|toggle|rise|fall|diag"
         self.kbdmap_close("view " + target)
+        own = self.hdmi == "own"
         if target == "linux":
-            core = self.br.core_id()
-            core = self.core if core is None else core
-            if core not in self.LINUX_PICTURE_CORES:
+            core, pic = self.picture_core()
+            if not own and not pic:
                 # the keyboard would go to Linux while the HDMI output keeps the core's picture
                 # (the user sees a dead keyboard): refuse, picture and keyboard stay with the core
                 msg = "err no Linux picture in the %s core (this bitstream has no linux_fb); " \
@@ -1016,9 +1122,15 @@ class Daemon:
                                capture_output=True, timeout=5)
             except (OSError, subprocess.SubprocessError):
                 pass
-        self.br.set_video((1 if target == "linux" else 0) | getattr(self, "vid_edge", 0))
+        if not own:
+            self.br.set_video((1 if target == "linux" else 0) | getattr(self, "vid_edge", 0))
         self.inp.set_linux_focus(target == "linux")
-        return "ok view " + (asked if asked in ("core", "mega65", "linux") else target)
+        name = asked if asked in ("core", "mega65", "linux") else target
+        if own:
+            # the module's own HDMI port shows Linux: only the keyboard and mouse move
+            return "ok view %s: keyboard and mouse to %s (own HDMI: the FPGA output shows the core)" % (
+                name, "Linux" if target == "linux" else "the core")
+        return "ok view " + name
 
     # ---- the keyboard map on the HDMI output: m65kbdmap.py (a child process) draws it into the
     # framebuffer and says "shown"; then the Linux picture is switched on, the keyboard stays with
@@ -1055,16 +1167,21 @@ class Daemon:
         order = [arg] + [v for v in views if v != arg]
         if self.inp.linux_focus:
             return "err the keyboard is with Linux (view linux): the map shows the core's keyboard"
-        core = self.br.core_id()
-        core = self.core if core is None else core
-        if core not in self.LINUX_PICTURE_CORES:
+        own = self.hdmi == "own"
+        core, pic = self.picture_core()
+        if not own and not pic:
             msg = "err no Linux picture in the %s core: no keyboard map on HDMI" % self.CORE_NAMES.get(core, core)
             print("m65d: kbdmap refused: " + msg[4:], flush=True)
             return msg
+        if core is None:
+            return "err kbdmap: no core answers"
         if core == 5:                           # the X16: one PC-shaped picture (renderer --core 5)
             arg, order = "pc", ["pc"]
         args = [sys.executable, "-B", KBDMAP_SCRIPT, "--fb", KBDMAP_FB, "--wait", "stdin",
-                "--core", str(core), "--slot1", self.slot1, "--views", ",".join(order)] + list(KBDMAP_EXTRA)
+                "--core", str(core), "--slot1", self.slot1, "--views", ",".join(order)]
+        if own:                                 # the Linux screen: centred, the map stays up while typing
+            args += ["--hdmi", "own"]
+        args += list(KBDMAP_EXTRA)
         if self.inp.amiga:
             args += ["--amiga-kbd", self.inp.amiga_kbd]
 
@@ -1081,8 +1198,15 @@ class Daemon:
         os.set_blocking(p.stdout.fileno(), False)
         self.kbdmap_proc, self.kbdmap_shown, self.kbdmap_t = p, False, time.time()
         self.kbdmap_order, self.kbdmap_view = tuple(order), arg
-        self.inp.kbdmap = True                  # the next key closes it (m65input KBDMAP_ANY_KEY)
+        # FPGA picture: the map hides the core's picture, the next key closes it (m65input
+        # KBDMAP_ANY_KEY).  Own HDMI: it is on the other screen and stays up while the core is used.
+        self.inp.kbdmap = not own
         print("m65d: kbdmap drawing %s (pid %d)" % (arg, p.pid), flush=True)
+        if own:
+            st = hdmi_status()
+            return "ok kbdmap on (%s) on the Linux screen%s" % (
+                arg, "" if st == "connected" else
+                " (HDMI %s: nothing to see until a display is attached)" % (st or "connector missing"))
         return "ok kbdmap on (%s)" % arg
 
     def kbdmap_step(self):
@@ -1097,7 +1221,8 @@ class Daemon:
             data = b""
         if data and b"shown" in data and not self.kbdmap_shown:
             self.kbdmap_shown = True
-            self.br.set_video(1 | getattr(self, "vid_edge", 0))
+            if self.hdmi == "fpga":
+                self.br.set_video(1 | getattr(self, "vid_edge", 0))
             print("m65d: kbdmap shown after %.0f ms" % ((time.time() - self.kbdmap_t) * 1000), flush=True)
         if data == b"" or p.poll() is not None:
             self.kbdmap_close("renderer ended")
@@ -1110,7 +1235,7 @@ class Daemon:
             return "ok kbdmap off"
         self.kbdmap_proc, self.kbdmap_view = None, None
         self.inp.kbdmap = False
-        if self.kbdmap_shown and not self.inp.linux_focus:
+        if self.kbdmap_shown and not self.inp.linux_focus and self.hdmi == "fpga":
             self.br.set_video(getattr(self, "vid_edge", 0))     # the core's picture again
         self.kbdmap_shown = False
         try:
@@ -1274,7 +1399,8 @@ class Daemon:
             # what this daemon supports (the browser viewer hides the rest)
             return "ok caps " + " ".join([
                 "cores=" + ",".join(str(c) for c in sorted(self.CORE_NAMES)),
-                "linux_picture=" + ",".join(str(c) for c in sorted(self.LINUX_PICTURE_CORES)),
+                "hdmi=" + self.hdmi, "hdmi_cfg=" + (self.hdmi_cfg or "-"),
+                "linux_picture=" + ",".join(str(c) for c in sorted(self.linux_picture_cores())),
                 "x16card=" + ("ls,df,get,put,rm,mkdir" if m65x16card else "none"),
                 "x16upload=" + (m65x16card.UPLOAD if m65x16card else "none"),
                 "x16prg=%d" % self.x16_feature("prg"), "x16keys=type,key,keys,pckeys", "pckeys=5",
@@ -1349,7 +1475,7 @@ class Daemon:
         if cmd == "latency":
             return self.latency(rest.strip())
         if cmd == "view":
-            # view linux|mega65|toggle: HDMI picture + keyboard focus (also Ctrl+Alt+Insert)
+            # view linux|mega65|toggle: keyboard focus (+ the HDMI picture with hdmi=fpga; Ctrl+Alt+Insert)
             # view rise|fall: BT1120 capture edge; view diag: linux_fb receiver state
             return self.view(a[0] if a else "toggle")
         if cmd == "kbdmap":
@@ -1599,11 +1725,8 @@ class Daemon:
                 if self.core is not None:
                     self.kbdmap_close("core change")
                 self.core = c
+                self.core_check_picture(c)
                 if c == 1:
-                    # picture = keyboard focus: the VIDEO register survives an m65d restart or a
-                    # Rockchip reboot (the FPGA is not reconfigured), m65d starts with the keyboard
-                    # on the MEGA65 -- a Linux picture left on would show Linux to a MEGA65 keyboard
-                    self.br.set_video((1 if self.inp.linux_focus else 0) | getattr(self, "vid_edge", 0))
                     self.rtc_write(immediate=True)    # MEGA65 (re)configured: its RTC is unset;
                     self.rtc_schedule(2.0)            # write now, aligned again in 2 s and 5 s
                     self.rtc_repeat = True            # later (BASIC's banner reads the RTC once,

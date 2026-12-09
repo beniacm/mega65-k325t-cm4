@@ -5,9 +5,16 @@ module.
 
 | file | what |
 |---|---|
-| `bt656-576p50.dts` | the Linux picture as 8-bit BT.656, 720x576 progressive at 50 Hz (27 MHz pixel clock, 54 MHz byte clock) |
+| `bt656-576p50.dts` | the Linux picture as 8-bit BT.656, 720x576 progressive at 50 Hz (27 MHz pixel clock, 54 MHz byte clock); loaded only with `M65_HDMI=fpga` |
 | `bt656-576i50.dts` | the same, interlaced (13.5 MHz pixel clock, 27 MHz byte clock); fallback, untested on the board (`M65_BT656=bt656-576i50`) |
 | `rk3568-spi3-m0-cs0-spidev.dts` | Radxa's SPI3 overlay (`/dev/spidev3.0`); setup adds `rx-sample-delay-ns` with `M65_SPI_RSD=<ns>` (5 for 49.5 MHz) |
+| `pads.py` | read-only: function, direction and bias of the nine BT.656 pads (`ssh root@<module> python3 - < pads.py`) |
+
+The BT.656 overlay is the FPGA-picture mode (README "HDMI outputs").  With `M65_HDMI=own` (the
+default) `setup_rockchip.sh install` keeps it as `/boot/dtbo/bt656-576p50.dtbo.disabled`: the module's
+own HDMI port shows Linux, and the nine pads stay GPIO inputs (`pads.py` prints `PADS own-ok`).
+Nothing else in the overlay is needed by the bridge: SPI3 (and the optional hard-disk SPI0) are their
+own overlays.
 
 The overlays target kernel `6.1.84-18-rk2410-nocsf` (github.com/radxa/kernel, branch
 `linux-6.1-stan-rkr4.1`).
@@ -48,6 +55,9 @@ Kernel messages are kept off the console by `/etc/sysctl.d/90-m65-console.conf` 
     cp bt656-576p50.dtbo /boot/dtbo/ && u-boot-update && reboot
 
     mv /boot/dtbo/bt656-576p50.dtbo /boot/dtbo/bt656-576p50.dtbo.disabled && u-boot-update && reboot
+
+(`setup_rockchip.sh install` with `M65_HDMI=fpga` / `own` does the same and keeps a dated copy of
+extlinux.conf.)
 
 If U-Boot cannot apply an overlay it boots without it; ssh and Ethernet are not affected.  The
 module's serial console (BCM14/15) goes to the FPGA, so the last resort is reflashing the eMMC in
