@@ -1178,6 +1178,9 @@ class Daemon:
             return msg
         if core is None:
             return "err kbdmap: no core answers"
+        if own and not os.path.exists(KBDMAP_FB):
+            # the kernel makes the framebuffer when a display is first seen on the HDMI port
+            return "err kbdmap: no framebuffer (%s): no display on the module's HDMI port since boot" % KBDMAP_FB
         if core == 5:                           # the X16: one PC-shaped picture (renderer --core 5)
             arg, order = "pc", ["pc"]
         args = [sys.executable, "-B", KBDMAP_SCRIPT, "--fb", KBDMAP_FB, "--wait", "stdin",

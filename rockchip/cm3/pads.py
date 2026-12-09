@@ -3,9 +3,10 @@
 (rockchip/cm3/bt656-576p50.dts).  Runs on the module as root; writes nothing.
 
 For each pad: the iomux function (SYS_GRF; 5 = BT.656, 0 = GPIO), the GPIO direction and input level
-(GPIO bank registers), and the bias / owner the kernel reports (pinctrl debugfs).  With the module's
-own HDMI port (no BT.656 overlay) every pad must read func=0 dir=in: the module drives none of the
-FPGA's pins.  setup_rockchip.sh check runs it as `ssh <module> python3 - < pads.py`.
+(GPIO bank registers: the direction register, not debugfs -- its pinconf shows "pin output
+(<level>)" for every pad muxed to GPIO, whatever the direction), and the bias / owner the kernel
+reports (pinctrl debugfs).  With the module's own HDMI port (no BT.656 overlay) every pad must read
+func=0 dir=in: the module drives none of the FPGA's pins.  setup_rockchip.sh check runs it as `ssh <module> python3 - < pads.py`.
 
 Output: one line per pad, "PAD <pad> <BCM> <FPGA pin> <signal> func=<n> dir=in|out level=0|1
 bias=<...> owner=<...>", then "PADS own-ok" (all GPIO inputs), "PADS bt656" (all function 5) or
@@ -68,7 +69,7 @@ def main():
         ddr = rd(gpio[bank], SWPORT_DDR_H if pin >= 16 else SWPORT_DDR_L) >> (pin % 16) & 1
         lvl = rd(gpio[bank], EXT_PORT) >> pin & 1
         num = bank * 32 + pin
-        bias = (re.search(r"input bias ([a-z -]+?)(,|$)", conf.get(num, "")) or [None, "?"])[1]
+        bias = (re.search(r"input bias ([a-z ]+)", conf.get(num, "")) or [None, "?"])[1].strip()
         owner = mux.get(num, "?").split(" (")[0]
         funcs.append(f)
         dirs.append(ddr)

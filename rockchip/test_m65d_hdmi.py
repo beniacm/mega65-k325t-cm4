@@ -223,6 +223,11 @@ try:
     check(c.get("hdmi") == "own" and c.get("linux_picture") == "", "own: caps hdmi=own linux_picture= (%s)"
           % {k: c.get(k) for k in ("hdmi", "hdmi_cfg", "linux_picture")})
     # the key map on the Linux screen (C64 core: no receiver; still drawn)
+    if os.path.exists(FB):
+        os.remove(FB)
+    r = d.command("kbdmap on")
+    check(r.startswith("err kbdmap: no framebuffer") and d.kbdmap_proc is None,
+          "own: kbdmap without a framebuffer (no display since boot): %r" % r)
     open(FB, "wb").write(PATTERN)
     t = time.time()
     r = d.command("kbdmap on")
