@@ -304,7 +304,7 @@ cores, probs = R.parse("", "x16")
 check([(c.name, c.id, c.src) for c in cores] == [("mega65", 1, "flash:0"), ("x16", 5, "flash:1")] and not probs,
       "no file: mega65 flash:0 and the M65_SLOT1 core flash:1")
 text = """# comment
-next 6 jtag:/root/m65/bit/zxnext.bit Next-compatible core
+next 6 jtag:/root/m65/bit/next.bit Next-compatible core
 x16  5 flash:1  Commander X16
 x16old 5 jtag:/root/m65/bit/x16_t3h.bit
 c64  2 flash:1
@@ -321,13 +321,13 @@ short 7
 cores, probs = R.parse(text, "x16")
 names = [(c.name, c.id, c.src, c.title) for c in cores]
 check(names == [("mega65", 1, "flash:0", "MEGA65"), ("x16", 5, "flash:1", "Commander X16"),
-                ("next", 6, "jtag:/root/m65/bit/zxnext.bit", "Next-compatible core"),
+                ("next", 6, "jtag:/root/m65/bit/next.bit", "Next-compatible core"),
                 ("x16old", 5, "jtag:/root/m65/bit/x16_t3h.bit", "x16old")],
       "registry: JTAG lines in file order, a flash line gives a title, ids may repeat: %s" % names)
 check(len(probs) == 10, "registry: the 10 bad lines are reported (%d): %s" % (len(probs), probs))
 check(any("flash slot 1 holds x16" in p for p in probs), "a flash:1 line naming another core is refused")
 check(any("used twice" in p for p in probs[-3:]), "a duplicate name (next, mega65) is refused")
-cores, probs = R.parse("next 6 jtag:/root/m65/bit/zxnext.bit\n", "amiga")
+cores, probs = R.parse("next 6 jtag:/root/m65/bit/next.bit\n", "amiga")
 check([c.name for c in cores] == ["mega65", "amiga", "next"] and not probs,
       "the core id 6 line alone is all a new JTAG core needs")
 conf = os.path.join(WORK, "cores.conf")
@@ -335,9 +335,9 @@ if os.path.exists(conf):
     os.remove(conf)
 reg = R.Registry(conf, slot1=lambda: "x16")
 check([c.name for c in reg.refresh()] == ["mega65", "x16"], "Registry without the file: the flash cores")
-open(conf, "w").write("next 6 jtag:/root/m65/bit/zxnext.bit Next-compatible core\n")
+open(conf, "w").write("next 6 jtag:/root/m65/bit/next.bit Next-compatible core\n")
 check(reg.get("next") is not None and reg.get("next").id == 6, "Registry re-reads the file once it appears")
-open(conf, "w").write("next2 6 jtag:/root/m65/bit/zxnext.bit Next-compatible 2\n")
+open(conf, "w").write("next2 6 jtag:/root/m65/bit/next.bit Next-compatible 2\n")
 check(reg.get("next") is None and reg.get("next2") is not None, "Registry re-reads a changed file")
 
 print("%d FAIL" % len(fails) if fails else "all PASS")

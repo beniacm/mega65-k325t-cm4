@@ -11,5 +11,5 @@
 #
 #mega65  1  flash:0  MEGA65
 #x16     5  flash:1  X16
-#next    6  jtag:/root/m65/bit/zxnext_k325t_radxacm3.bit  Next-compatible core
+#next    6  jtag:/root/m65/bit/next_k325t_radxacm3.bit  Next-compatible core
 #x16old  5  jtag:/root/m65/bit/x16_k325t_radxacm3_t3h.bit X16 (t3h)
