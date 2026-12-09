@@ -257,7 +257,7 @@ DRM_DIR = "/sys/class/drm"
 # ---- JTAG cores (README "Cores loaded over JTAG from the module"): m65jtag.py runs as a child; its
 # stdout lines ("progress N", "result ok|fail ...") are followed in the main loop
 JTAG_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "m65jtag.py")
-JTAG_RATE0 = 210000.0       # bytes/s until a load was timed (cable at full USB speed: 0.21 MB/s)
+JTAG_RATE0 = 500000.0       # bytes/s until a load was timed (cable at high speed: 0.51 MB/s; full: 0.21)
 JTAG_TIMEOUT_MIN = 120.0    # a load running longer than max(this, 3x its estimate) is killed
 JTAG_IPROG_CORES = (1, 2, 3, 4, 5)  # left as before (IPROG / the MEGA65's reconfig); others: JPROGRAM
 # while a load runs (the FPGA has no bridge): the commands that still answer

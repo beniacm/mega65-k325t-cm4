@@ -667,8 +667,9 @@ into the FPGA's configuration memory (volatile; the flash slots stay as they are
   load is followed by JPROGRAM alone, so the MEGA65 comes back from slot 0 by itself.  One run at a
   time (lock in `/run/m65`).  There is no flash access in it: flash writes stay with `m65flash.py`.
   It uploads the cable firmware itself when the cable shows up as 03fd:0013 (no udev rule, no fxload).
-- **Times** (Radxa rig, cable at full USB speed): X16 bitstream 5.3 MB 25 s, Next-compatible core
-  4.6 MB 21 s; JPROGRAM back to slot 0 0.5 s.
+- **Times** (Radxa rig, cable at high USB speed, 0.51 MB/s of bitstream): X16 bitstream 5.3 MB
+  10.5 s, Next-compatible core 4.6 MB 9.0 s (m65d's `core` until the core answers: 13 / 12 s);
+  JPROGRAM back to slot 0 0.5 s.  At full USB speed: 25 s / 21 s.
 - Tests without hardware: `rockchip/test_m65jtag.py` (loader against a TAP model, registry),
   `rockchip/test_m65d_jtag.py` (m65d with a fake loader; the flash-core switching compared with the
   m65d before JTAG cores), `scripts/test_m65web_cores.py` (viewer).

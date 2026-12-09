@@ -225,7 +225,7 @@ m.JTAG_SCRIPT = FAKE
 cable = {"on": True}
 m.cable_present = lambda root=None: cable["on"]
 NEXTBIT = os.path.join(WORK, "next.bit")
-open(NEXTBIT, "wb").write(b"\0" * 420000)          # 2 s at the default rate estimate
+open(NEXTBIT, "wb").write(b"\0" * 1000000)         # ~3.5 s at the default rate estimate
 X16OLD = os.path.join(WORK, "x16old.bit")
 open(X16OLD, "wb").write(b"\0" * 1000)
 CONF = os.path.join(WORK, "cores.conf")
