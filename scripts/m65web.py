@@ -527,6 +527,75 @@ def build_x16_views(rom):
     return {"pc": pc, "x16": x16, "rom": bool(rom.get("tables")), "font": bool(rom.get("charset"))}
 
 
+# The Next-compatible core (m65d core id 6; zxnext-k325t): a PC keyboard into the core's own PS/2 decoder
+# (m65d `pckeys` -> PS/2 set-2).  What its default keymap (keymaps.vhd + ps2_keyb.vhd of core 3.02.04)
+# makes of each PC key: (legend, symbol shift legend); keys not listed do nothing.  Letters and digits
+# are the Spectrum's own keys, legend = the key, sh = its SYMBOL SHIFT symbol / keyword.
+ZXN_SYM = {"1": "!", "2": "@", "3": "#", "4": "$", "5": "%", "6": "&", "7": "'", "8": "(", "9": ")", "0": "_",
+           "Q": "<=", "W": "<>", "E": ">=", "R": "<", "T": ">", "Y": "AND", "U": "OR", "I": "AT", "O": ";",
+           "P": "\"", "A": "STOP", "S": "NOT", "D": "STEP", "F": "TO", "G": "THEN", "H": "^", "J": "-",
+           "K": "+", "L": "=", "Z": ":", "X": "\u00a3", "C": "?", "V": "/", "B": "*", "N": ",", "M": "."}
+ZXN_PC = {"ShiftLeft": "CAPS SHIFT", "ShiftRight": "CAPS SHIFT", "ControlLeft": "SYMBOL SHIFT",
+          "ControlRight": "SYMBOL SHIFT", "AltLeft": "EXTEND", "AltRight": "GRAPH", "Backspace": "DELETE",
+          "Escape": "BREAK", "Backquote": "EDIT", "CapsLock": "CAPS LOCK", "Tab": "TRUE VIDEO",
+          "Backslash": "INV VIDEO", "Enter": "ENTER", "NumpadEnter": "ENTER", "Space": "SPACE",
+          "ArrowUp": "\u2191", "ArrowDown": "\u2193", "ArrowLeft": "\u2190", "ArrowRight": "\u2192",
+          "Semicolon": ";", "Quote": "\"", "Comma": ",", "Period": ".", "Slash": "/ (SYM V)",
+          "Minus": "- (SYM J)", "Equal": "= (SYM L)", "F3": "50/60 Hz", "F4": "RESET", "F5": "EXP BUS ON",
+          "F6": "EXP BUS OFF", "F8": "CPU SPEED", "F9": "NMI", "MetaLeft": "NMI", "F10": "DRIVE",
+          "MetaRight": "DRIVE", "Pause": "KBD RESET"}
+# the Next's own keyboard (the 40 Spectrum keys and its extra keys), each key with the PC key for it;
+# pseudo ids "ZXN:<special>" = an m65d `zxn` action (no PC key), clicked only
+ZXN_KBD = [
+    [("ZXN:nmi", "NMI", 1.2), ("ZXN:drive", "DRIVE", 1.2), ("ZXN:soft_reset", "RESET", 1.2),
+     ("ZXN:hard_reset", "HARD RESET", 1.2), ("Escape", None, 1.2), ("Tab", None, 1.2), ("Backslash", None, 1.2),
+     ("Backquote", None, 1.2), ("CapsLock", None, 1.2), ("AltRight", None, 1.2)],
+    [("AltLeft", None, 1.2), ("Digit1", None, 1), ("Digit2", None, 1), ("Digit3", None, 1), ("Digit4", None, 1),
+     ("Digit5", None, 1), ("Digit6", None, 1), ("Digit7", None, 1), ("Digit8", None, 1), ("Digit9", None, 1),
+     ("Digit0", None, 1), ("Backspace", None, 1.3)],
+    [("Semicolon", None, 1.2)] + [("Key" + c, None, 1) for c in "QWERTYUIOP"] + [("Quote", None, 1.3)],
+    [("Comma", None, 1.2)] + [("Key" + c, None, 1) for c in "ASDFGHJKL"] + [("Enter", None, 2.3)],
+    [("ShiftLeft", None, 1.7)] + [("Key" + c, None, 1) for c in "ZXCVBNM"] + [("Period", None, 1),
+     ("ArrowUp", None, 1), ("ShiftRight", None, 1.8)],
+    [("ControlLeft", None, 1.7), ("Space", None, 6), ("ArrowLeft", None, 1), ("ArrowDown", None, 1),
+     ("ArrowRight", None, 1), ("ControlRight", None, 1.8)],
+]
+ZXN_SPECIALS = ("nmi", "drive", "soft_reset", "hard_reset", "5060", "turbo", "scandoubler", "scanlines")
+ZXN_VIEWS = None        # build_zxn_views(), made at start
+
+
+def zxn_key(code):
+    """(legend, sh) the Next makes of PC key `code`; legend "" = nothing"""
+    if code.startswith("Key") and len(code) == 4:
+        return code[3], ZXN_SYM[code[3]]
+    if code.startswith("Digit") and len(code) == 6:
+        return code[5], ZXN_SYM[code[5]]
+    return ZXN_PC.get(code, ""), ""
+
+
+def build_zxn_views():
+    """the on-screen keyboard on the Next-compatible core: "pc" (the PC keyboard, each key with what the
+    core makes of it) and "zxn" (the machine's keys, each with the PC key for it)"""
+    def key(code, w, own=None):
+        if code is None:
+            return {"id": None, "w": w, "legend": "", "sh": "", "pc": ""}
+        if code.startswith("ZXN:"):
+            return {"id": code, "w": w, "legend": own or "", "sh": "", "pc": "", "special": code}
+        legend, sh = zxn_key(code)
+        k = {"id": code, "w": w, "legend": own if own is not None else legend, "sh": sh, "pc": ""}
+        if not legend:
+            k["dead"] = True
+        lab = pc_label(code)
+        if lab and lab.upper() != k["legend"].upper():
+            k["pc"] = lab
+        if k["pc"] and k["sh"] and w <= 1 and len(k["pc"]) + len(k["sh"]) > 5:
+            k["title"], k["pc"] = "PC key: " + k["pc"], ""
+        return k
+    pc = [[key(code, w) for code, w in row] for row in PC_LAYOUT]
+    zxn = [[key(code, w, own) for code, own, w in row] for row in ZXN_KBD]
+    return {"pc": pc, "zxn": zxn}
+
+
 class M65:
     """Ordered sender of control commands to m65d (one short TCP connection per command).  An item is
     a line, or a function called in this thread with request(line, quiet=False) -> reply (it decides
@@ -734,7 +803,10 @@ class CoreInfo:
         self.caps, self.caps_at = {}, 0.0
         self.cores = None               # m65d `cores` (registry, JTAG load, last outcome) when caps corelist=1
         self.active = active
-        self.listeners = []             # f(core) on a change
+        self.listeners = []             # f(profile key) on a change: the core's name; the Next: zxn / zxn60
+        self.fam = "m65"                # keyboard / button family: m65, x16 or zxn (the Next-compatible core)
+        self.hz = 50                    # the Next: its 50 / 60 Hz bit (STATUS 60 b6, m65d `zxn status`)
+        self.key = ""                   # the capture profile key last given to the listeners
         self.at = self.tried = 0.0      # time of the last answer from m65d / of the last question
         self.qlock = threading.Lock()
         self.ev = threading.Event()
@@ -804,11 +876,28 @@ class CoreInfo:
         if core and core != self.core:
             log("core: %s" % core)
             self.core = core
+        if not self.core:
+            return
+        self.fam = "x16" if self.core == "x16" else "zxn" if self.core_id(self.core) == 6 else "m65"
+        if self.fam == "zxn":
+            m = re.search(r"\bhz=(\d+)", ask(self.host, self.port, "zxn status"))
+            if m:
+                self.hz = int(m.group(1))
+        key = ("zxn60" if self.hz == 60 else "zxn") if self.fam == "zxn" else self.core
+        if key != self.key:
+            self.key = key
             for f in self.listeners:
                 try:
-                    f(core)
+                    f(key)
                 except Exception as e:
                     log("core listener:", repr(e))
+
+    def core_id(self, name):
+        """the core id of a core name: the registry's (m65d `cores`), else the flash cores' own"""
+        for c in (self.cores or {}).get("cores", []):
+            if c.get("name") == name:
+                return c.get("id")
+        return {"mega65": 1, "c64": 2, "amiga": 3, "vixen32": 4, "x16": 5, "next": 6}.get(name)
 
     def run(self):
         while True:
@@ -1533,9 +1622,10 @@ class Keys:
     core: the PC keys themselves in press order (`pckeys`; with an m65d that lacks it, `keys` with the
     keys that survive the matrix round trip, modifiers one step ahead of their key)."""
 
-    def __init__(self, m65, core=lambda: ""):
+    def __init__(self, m65, core=lambda: "", fam=lambda: ""):
         self.m65 = m65
         self.core = core                # -> name of the running core ("x16", "mega65", ...)
+        self.fam = fam                  # -> its family: the Next (zxn) takes PC keys as the X16 does
         self.lock = threading.Lock()
         self.cols = [0] * 9
         self.ded = 0
@@ -1624,7 +1714,7 @@ class Keys:
         return lines
 
     def update(self, sid, seq, down):
-        if self.core() == "x16":
+        if self.core() == "x16" or self.fam() == "zxn":
             codes = []
             for code in down:
                 ev = EVDEV.get(code)
@@ -1945,6 +2035,7 @@ body{display:flex;flex-direction:column}
 #bar button:disabled{color:#666}
 .grp{display:contents}
 body:not([data-core=x16]) .x16only,body[data-core=x16] .m65only{display:none}
+body:not([data-fam=zxn]) .zxnonly,body[data-fam=zxn] .m65only{display:none}
 #st{margin-left:auto;white-space:nowrap}
 #wrap{flex:1;min-height:0;display:flex;justify-content:center;align-items:center}
 #scr{height:100%;aspect-ratio:4/3;max-width:100%;object-fit:fill;image-rendering:auto;background:#111}
@@ -2009,6 +2100,13 @@ body:not([data-core=x16]) .x16only,body[data-core=x16] .m65only{display:none}
  <button id="x4080" title="40/80 DISPLAY (the PC's Scroll Lock key): 80x60 &lt;-&gt; 40x30 text">40/80</button>
  <button id="xnmi" title="NMI (RESTORE on the X16's keyboard)">NMI</button>
  <button id="xrst" title="Reset the X16">Reset</button>
+ </span><span class="grp zxnonly">
+ <button id="znmi" title="The NMI button (a tap: the Multiface NMI; F9 or Left Win)">NMI</button>
+ <button id="zdrive" title="The drive button (divMMC NMI; F10 or Right Win)">Drive</button>
+ <button id="zrst" title="Soft reset (F4)">Reset</button>
+ <button id="zhard" title="Hard reset (NMI + 1): the machine restarts from its boot ROM">Hard reset</button>
+ <button id="z5060" title="50 / 60 Hz (F3); the capture follows">50/60</button>
+ <button id="zturbo" title="CPU speed 3.5 / 7 / 14 / 28 MHz (F8)">Turbo</button>
  </span>
  <button id="bsnd">Sound: off</button>
  <button id="bpix">Pixels: smooth</button>
@@ -2044,6 +2142,10 @@ Ctrl + 1-8 / Alt + 1-8 = colours, Ctrl + 9 / 0 = RVS ON / OFF &nbsp; F1 LIST, F2
 Ctrl + Alt + Del = reset (the daemon's) &nbsp; RUN/STOP, 40/80, NMI and Reset are also buttons in the bar.<br>
 <button id="bklog">X16 key log</button> <span class="na">(what the page sent last and the key numbers that reached the X16)</span>
 <pre id="klog" style="display:none;max-height:180px;overflow:auto;font-size:11px;margin:4px 0"></pre></div>
+<div class="zxnonly">Next-compatible core: the PC keyboard goes to the core's own PS/2 keyboard (its default keymap):<br>
+Shift = CAPS SHIFT &nbsp; Ctrl = SYMBOL SHIFT &nbsp; Left Alt = EXTEND &nbsp; Right Alt = GRAPH &nbsp; Backspace = DELETE &nbsp; Esc = BREAK<br>
+` = EDIT &nbsp; Caps Lock = CAPS LOCK &nbsp; Tab = TRUE VIDEO &nbsp; \ = INV VIDEO &nbsp; ; ' , . = the Next's own keys &nbsp; - = / = SYMBOL SHIFT + J L V<br>
+F3 = 50/60 Hz &nbsp; F4 = reset &nbsp; F8 = CPU speed &nbsp; F9 / Left Win = NMI (tap: Multiface) &nbsp; F10 / Right Win = drive (divMMC NMI) &nbsp; hard reset: NMI + 1 (button)<br></div>
 <div class="m65only">Keys are positional, as on the USB keyboard at the machine:<br>
 Esc = RUN/STOP &nbsp; Page Up = RESTORE (hold 1 s: freezer) &nbsp; Page Down = &pound;<br>
 Backspace/Del = INST/DEL &nbsp; Insert = INST &nbsp; Home = CLR/HOME &nbsp; End = &uarr;<br>
@@ -2072,7 +2174,9 @@ addEventListener('keydown', e => { if (ownField(e)) e.stopImmediatePropagation()
 addEventListener('keyup', e => { if (ownField(e)) e.stopImmediatePropagation(); }, true);
 let pageCore = '';                              // the running core, from /state
 const isX16 = () => pageCore == 'x16';
-addEventListener('keydown', e => { e.preventDefault(); if (e.repeat || down.has(e.code)) return; if (e.code == 'CapsLock' && !isX16()) { capsToggle(); return; } down.add(e.code); report(); });
+let pageFam = 'm65';                            // keyboard family: m65, x16, zxn (the Next-compatible core)
+const pcKeys = () => isX16() || pageFam == 'zxn';   // the PC keys themselves go to the core
+addEventListener('keydown', e => { e.preventDefault(); if (e.repeat || down.has(e.code)) return; if (e.code == 'CapsLock' && !pcKeys()) { capsToggle(); return; } down.add(e.code); report(); });
 addEventListener('keyup', e => { e.preventDefault(); if (down.delete(e.code)) report(); });
 function allup(){ if (down.size){ down.clear(); latched.clear(); report(); } }
 // ---- on-screen keyboard, two pictures of the same key map: in the shape of a PC keyboard (each key
@@ -2100,7 +2204,10 @@ function kbdKey(k, row){
   if (k.pc) { const x = document.createElement('span'); x.className = 'pc'; x.textContent = k.pc; e.appendChild(x); }
   if (k.sh) { const x = document.createElement('span'); x.className = 'sh'; x.textContent = k.sh; e.appendChild(x); }
   else if (k.sub) { const x = document.createElement('span'); x.className = 'sub'; x.textContent = k.sub; e.appendChild(x); }
-  if (k.special == 'X16:NMI') {
+  if (k.special && k.special.startsWith('ZXN:')) {
+    e.title = 'm65d zxn ' + k.special.slice(4);
+    e.addEventListener('pointerdown', ev => { ev.preventDefault(); zxnCmd(k.special.slice(4)); });
+  } else if (k.special == 'X16:NMI') {
     e.title = 'RESTORE: the NMI (when the bitstream has it)';
     e.addEventListener('pointerdown', ev => { ev.preventDefault(); x16nmi(); });
   } else if (k.special) e.title = 'FN: the keyboard\'s own layer, no key code';
@@ -2112,11 +2219,12 @@ function kbdKey(k, row){
   if (k.m65) (keyEl[k.m65] = keyEl[k.m65] || []).push(e);
   idEl.push([k, e]); row.appendChild(e);
 }
-const VIEWS = {m65: ['pc', 'mega65'], x16: ['pc', 'x16']};
-const VIEWNAME = {pc: 'PC', mega65: 'MEGA65', x16: 'X16 keyboard'};
+const VIEWS = {m65: ['pc', 'mega65'], x16: ['pc', 'x16'], zxn: ['pc', 'zxn']};
+const VIEWNAME = {pc: 'PC', mega65: 'MEGA65', x16: 'X16 keyboard', zxn: 'Next keyboard'};
 function kbdBuild(){
   kbd.textContent = ''; keyEl = {}; idEl = [];
   if (kfam == 'x16') { x16Build(); return; }
+  if (kfam == 'zxn') { zxnBuild(); return; }
   for (const r of KM.views[kview]) { const row = document.createElement('div'); row.className = 'row'; for (const k of r) kbdKey(k, row); kbd.appendChild(row); }
   if (kview == 'pc' && KM.views.pc_extra.length) {
     const t = document.createElement('div'); t.className = 'xl'; t.textContent = 'MEGA65 keys without a PC key (click them):'; kbd.appendChild(t);
@@ -2130,6 +2238,16 @@ function kbdBuild(){
   kbd.appendChild(n);
   kbdColours(); kbdGraphics(); kbdPaint();
 }
+function zxnBuild(){
+  for (const r of KM.zxn[kview]) { const row = document.createElement('div'); row.className = 'row'; for (const k of r) kbdKey(k, row); kbd.appendChild(row); }
+  const n = document.createElement('div'); n.className = 'note';
+  n.textContent = (kview == 'pc' ? 'Your PC keyboard: each key shows the key the Next-compatible core makes of it (its default PS/2 keymap; dark = nothing)'
+    : 'The machine\'s keys: blue = the PC key for each; NMI / DRIVE / RESET / HARD RESET are actions (click)')
+    + '. Grey, top left: the SYMBOL SHIFT symbol. Clicked CAPS SHIFT / SYMBOL SHIFT stay down for the next key.';
+  kbd.appendChild(n);
+  kbdPaint();
+}
+function zxnCmd(what){ cmdReply({cmd: 'zxn', what: what}); }
 function x16Build(){
   for (const r of KM.x16[kview]) { const row = document.createElement('div'); row.className = 'row'; for (const k of r) kbdKey(k, row); kbd.appendChild(row); }
   const n = document.createElement('div'); n.className = 'note';
@@ -2140,7 +2258,7 @@ function x16Build(){
   kbdColours(); kbdGraphics(); kbdPaint();
 }
 function kbdPress(id, el, ev){
-  if (id == 'M65:CAPS' || (id == 'CapsLock' && !isX16())) { capsToggle(); return; }
+  if (id == 'M65:CAPS' || (id == 'CapsLock' && !pcKeys())) { capsToggle(); return; }
   if (MODIDS.has(id) || id == 'M65:SHIFTLOCK') {             // latch: toggle
     if (down.has(id)) { down.delete(id); latched.delete(id); } else { down.add(id); if (id != 'M65:SHIFTLOCK') latched.add(id); }
     report(); return;
@@ -2149,7 +2267,7 @@ function kbdPress(id, el, ev){
   down.add(id); report();
 }
 function kbdRelease(id){
-  if (MODIDS.has(id) || id == 'M65:SHIFTLOCK' || id == 'M65:CAPS' || (id == 'CapsLock' && !isX16()) || !down.has(id)) return;
+  if (MODIDS.has(id) || id == 'M65:SHIFTLOCK' || id == 'M65:CAPS' || (id == 'CapsLock' && !pcKeys()) || !down.has(id)) return;
   down.delete(id);
   for (const m of latched) down.delete(m);                 // a latched modifier lasts for one key
   latched.clear(); report();
@@ -2243,7 +2361,7 @@ function kbdColours(){
 }
 const bkv = document.getElementById('bkv');
 // one remembered view per keyboard family (m65: PC / MEGA65; x16: PC / X16 keyboard)
-const KVKEY = {m65: 'm65kview', x16: 'x16kview'};
+const KVKEY = {m65: 'm65kview', x16: 'x16kview', zxn: 'zxnkview'};
 function kbdView(v){
   const vs = VIEWS[kfam]; kview = vs.includes(v) ? v : 'pc'; bkv.textContent = 'Layout: ' + VIEWNAME[kview];
   try { localStorage.setItem(KVKEY[kfam], kview); } catch (e) {} kbdBuild();
@@ -2436,8 +2554,9 @@ function applyCore(){
   if (c != pageCore) {
     if (down.size) allup();                    // keys held for the old core go up
     pageCore = c; document.body.dataset.core = c;
+    pageFam = S.fam || (c == 'x16' ? 'x16' : 'm65'); document.body.dataset.fam = pageFam;
     document.title = CORENAME[c] || coreTitle(c) || 'MEGA65';
-    kbdFamily(c == 'x16' ? 'x16' : 'm65');
+    kbdFamily(pageFam == 'zxn' ? 'zxn' : c == 'x16' ? 'x16' : 'm65');
     filesCore();
   }
   const s1 = S.slot1 || '';
@@ -2519,6 +2638,9 @@ function tapKey(codes, ms){                    // press codes in order, release 
   setTimeout(() => { for (const c of [...codes].reverse()) down.delete(c); report(); }, ms || 120);
 }
 function x16nmi(){ cmdReply({cmd: 'x16_nmi'}); }
+for (const [bid, what] of [['znmi', 'nmi'], ['zdrive', 'drive'], ['zrst', 'soft_reset'], ['zhard', 'hard_reset'],
+                           ['z5060', '5060'], ['zturbo', 'turbo']])
+  document.getElementById(bid).onclick = () => zxnCmd(what);
 document.getElementById('xstop').onclick = e => tapKey(e.shiftKey ? ['ShiftLeft', 'Pause'] : ['Pause']);
 document.getElementById('x4080').onclick = () => tapKey(['ScrollLock']);
 xnmi.onclick = x16nmi;
@@ -2710,7 +2832,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         cap = self.cap
         if path == "/":
             km = {"codes": CODES, "restore": RESTORE_CODE, "views": build_views(), "petscii": KEY_PETSCII,
-                  "x16": self.x16views, "maxUpload": self.jobs.max_upload}
+                  "x16": self.x16views, "zxn": ZXN_VIEWS, "maxUpload": self.jobs.max_upload}
             self.reply(200, PAGE.replace("__KEYMAP__", json.dumps(km)), "text/html; charset=utf-8")
         elif path == "/state":
             with cap.cv:
@@ -2729,7 +2851,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                       profile="%s@%s" % (cap.size, cap.fps), caps=ci.caps, cores=ci.cores, tools=self.jobs.tools(),
                       job=self.jobs.state(), busy=self.keys.busy or "", keys_last=self.keys.last_line,
                       keypath=("pckeys" if self.keys.pc_ok else "keys (fallback: some X16 keys missing)"
-                               if self.keys.pc_ok is False else "") if ci.core == "x16" else "keys")
+                               if self.keys.pc_ok is False else "") if ci.core == "x16" else
+                      "pckeys" if ci.fam == "zxn" else "keys", fam=ci.fam, hz=ci.hz)
             self.reply(200, json.dumps(st))
         elif path == "/x16chargen":
             cs = self.x16rom.get("charset")
@@ -2967,6 +3090,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 log("cmd", line, "from", self.client_address[0], "->", r)
                 self.reply(200, json.dumps({"reply": r or "m65d unreachable"}))
                 return
+            if c == "zxn":                      # the Next's buttons: an m65d `zxn` action
+                what = body.get("what")
+                if what not in ZXN_SPECIALS or self.coreinfo.fam != "zxn":
+                    self.reply(400, json.dumps({"reply": "not on this core"}))
+                    return
+                self.keys.release()
+                self.m65.send("zxn " + what)
+                log("cmd zxn", what, "from", self.client_address[0])
+                self.reply(200, "{}")
+                return
             if c == "x16_nmi":
                 if "1" not in self.coreinfo.caps.get("x16nmi", []):
                     self.reply(409, json.dumps({"reply": "NMI: not in this bitstream / daemon"}))
@@ -3039,7 +3172,8 @@ def main():
                     help="seconds from an m65d reset to the MEGA65's READY (Files: reset and retry)")
     a = ap.parse_args()
     host, port = a.bind.rsplit(":", 1)
-    profiles = {"x16": ("640x480", 60)}
+    # the Next-compatible core: 720x576 at 50 Hz, 720x480 at 60 Hz (its 50/60 bit; keys zxn / zxn60)
+    profiles = {"x16": ("640x480", 60), "zxn": ("720x576", 50), "zxn60": ("720x480", 60)}
     for p in a.profile:
         m = re.match(r"^(\w+)=(\d+x\d+)@(\d+)$", p)
         if not m:
@@ -3050,7 +3184,7 @@ def main():
     Handler.cap.disabled = a.no_capture
     Handler.coreinfo = CoreInfo(a.m65, a.ctl_port, active=lambda: Handler.cap.proc is not None or Handler.cap.wanted())
     Handler.coreinfo.listeners.append(Handler.cap.set_core)
-    Handler.keys = Keys(Handler.m65, core=lambda: Handler.coreinfo.core)
+    Handler.keys = Keys(Handler.m65, core=lambda: Handler.coreinfo.core, fam=lambda: Handler.coreinfo.fam)
     Handler.mouse = Mouse(a.m65, a.ctl_port)
     Handler.chargen = Chargen(a.m65)
     Handler.chargen.port = a.mon_port
@@ -3058,6 +3192,8 @@ def main():
     Handler.jobs = Jobs(a, Handler.keys, Handler.mouse, Handler.chargen, Handler.coreinfo, Handler.m65)
     Handler.x16rom = load_x16_rom(a.x16_rom)
     Handler.x16views = build_x16_views(Handler.x16rom)
+    global ZXN_VIEWS
+    ZXN_VIEWS = build_zxn_views()
     srv = Server((host, int(port)), Handler)
     log("m65web on http://%s:%s/" % (host, port))
     signal.signal(signal.SIGTERM, lambda *x: sys.exit(0))      # run the clean-up below
