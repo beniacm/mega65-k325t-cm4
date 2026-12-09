@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""test_m65zxn.py -- m65d with the Next-compatible core (core id 6), on the PC.
+
+  python3 rockchip/test_m65zxn.py [--work DIR] [--control nokeys|mousesign|no6]
+
+A fake spidev records every SPI frame and answers STATUS as a bridge with a settable core id (52), the
+Next's magic 'N' (64) and two free mailbox slots (61); the real m65input.InputHub (device scan off)
+gets a fake keyboard (a pipe fed with input_event records), so keys take the daemon's own path.
+Checks on core 6: a USB key -> CORE_PUT KEYS with its PS/2 set-2 make / break (A = 1C / F0 1C, an
+E0 key, Page Up as a key and never as the MEGA65's RESTORE bit), `type` (capitals with CAPS SHIFT),
+`key ENTER`, `zxn nmi` (F9 tap), `mouse 5 3` (one MOUSE group, up > 0), `zxn status`, caps;
+unchanged on core 1 (no CORE_PUT; the key in the INPUT matrix) and core 5 (the X16's IBM key numbers).
+Controls (each must FAIL): nokeys = the key translation returns nothing; mousesign = the mouse's
+y sign flipped; no6 = m65input does not know core 6.  Exit 0 = all PASS."""
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import types
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+argv = sys.argv[1:]
+WORK, CONTROL = None, None
+if "--work" in argv:
+    i = argv.index("--work"); WORK = os.path.abspath(argv[i + 1]); del argv[i:i + 2]
+if "--control" in argv:
+    i = argv.index("--control"); CONTROL = argv[i + 1]; del argv[i:i + 2]
+WORK = WORK or tempfile.mkdtemp(prefix="m65zxn")
+os.makedirs(WORK, exist_ok=True)
+
+frames = []
+bridge = {"core": 1}
+
+
+class FakeSpi:
+    max_speed_hz = 0
+
+    def open(self, *a):
+        pass
+
+    def xfer2(self, data):
+        frames.append((time.time(), list(data)))
+        r = [0] * len(data)
+        if data[0] == 0x01:
+            r[2:4] = [0x4D, 0x65]
+            if len(r) > 2 + 65:
+                r[2 + 52] = bridge["core"]
+                r[2 + 61] = 2
+                r[2 + 64] = ord("N") if bridge["core"] == 6 else ord("X") if bridge["core"] == 5 else 0
+                r[2 + 65] = 1 if bridge["core"] == 6 else 6 if bridge["core"] == 5 else 0
+            elif len(r) > 2 + 52:
+                r[2 + 52] = bridge["core"]
+        return r
+
+
+sys.modules["spidev"] = types.SimpleNamespace(SpiDev=FakeSpi)
+sys.dont_write_bytecode = True
+sys.path.insert(0, HERE)
+import m65input  # noqa: E402
+m65input.inotify_dev_input = lambda: None
+m65input.InputHub.scan = lambda self: None
+import zxnkeys  # noqa: E402
+import m65d as m  # noqa: E402
+
+if CONTROL == "nokeys":
+    m65input.zxnkeys.key_bytes = lambda c, d: b""
+elif CONTROL == "mousesign":
+    _mg = zxnkeys.mouse_groups
+    m65input.zxnkeys.mouse_groups = lambda x, y, w, b: _mg(x, -y, w, b)
+elif CONTROL == "no6":
+    m65input.zxnkeys.ZXN_CORE_ID = 99
+
+fails = []
+
+
+def check(cond, what):
+    print("%s  %s" % ("PASS" if cond else "FAIL", what))
+    if not cond:
+        fails.append(what)
+
+
+stats = os.path.join(WORK, "fake.stats")
+open(stats, "w").write("bridge_down=0 spi_hz=25000000\n")
+os.environ["M65_SLOT1"] = "x16"
+m.subprocess = types.SimpleNamespace(run=lambda *a, **k: None, Popen=subprocess.Popen, PIPE=subprocess.PIPE,
+                                     TimeoutExpired=subprocess.TimeoutExpired,
+                                     SubprocessError=subprocess.SubprocessError)
+args = types.SimpleNamespace(hz=25000000, ctl_port=0, mon_port=1, stats=stats, amiga_dir=WORK,
+                             amiga_menus=WORK, amiga_state=os.path.join(WORK, "a.state"),
+                             card=os.path.join(WORK, "none.img"), plug_host="")
+d = m.Daemon(args)
+d.rtc_write = lambda immediate=False: None
+d.lx_check = lambda c, r: None
+d.lx_step = lambda: 1.0
+d.via_mega65_step = lambda c, now: None
+d.monitor = lambda line, wait=True: None
+d.x16_step = lambda now: None                      # no ROM loading for the fake X16
+rfd, wfd = os.pipe()
+os.set_blocking(rfd, False)
+d.inp.devs[rfd] = m65input.Dev(rfd, "/dev/input/fake", {"kbd"}, "fake", None)
+d.inp.paths["/dev/input/fake"] = rfd
+
+
+def run(sec, until=None):
+    t0 = time.time()
+    while time.time() - t0 < sec:
+        d.step()
+        if until and until():
+            return True
+    return False
+
+
+def ev(code, val):
+    t = time.monotonic()
+    rec = struct.pack(m65input.EVENT_FMT, int(t), int((t % 1) * 1e6), m65input.EV_KEY, code, val)
+    rec += struct.pack(m65input.EVENT_FMT, int(t), int((t % 1) * 1e6), m65input.EV_SYN, 0, 0)
+    os.write(wfd, rec)
+    run(0.1)
+
+
+def puts(since, sub=None):
+    """CORE_PUT payloads since a time (optionally only one sub-command)"""
+    out = []
+    for t, f in frames:
+        if t >= since and f[0] == 0x90:
+            p = bytes(f[3:3 + (f[1] << 8 | f[2])])
+            if sub is None or p[:1] == bytes([sub]):
+                out.append(p)
+    return out
+
+
+def keybytes(since):
+    return b"".join(p[1:] for p in puts(since, 0x02))
+
+
+def new_core(core):
+    bridge["core"] = core
+    d.next_core_check = 0
+    run(0.6, lambda: d.core == core)
+
+
+KEY_A, KEY_PAGEUP, KEY_RIGHTCTRL = 30, 104, 97
+# ---- core 6
+new_core(6)
+check(d.core == 6, "core 6 seen")
+t = time.time(); ev(KEY_A, 1); ev(KEY_A, 0); run(0.1)
+check(keybytes(t) == bytes([0x1C, 0xF0, 0x1C]), "USB key A -> KEYS 1C, F0 1C (got %s)" % keybytes(t).hex())
+t = time.time(); ev(KEY_RIGHTCTRL, 1); ev(KEY_RIGHTCTRL, 0); run(0.1)
+check(keybytes(t) == bytes([0xE0, 0x14, 0xE0, 0xF0, 0x14]), "USB Right Ctrl -> E0 14, E0 F0 14 (got %s)"
+      % keybytes(t).hex())
+t = time.time(); ev(KEY_PAGEUP, 1); run(0.1)
+restore = any(f[1] & 2 for tt, f in frames if tt >= t and f[0] == 0x30)
+ev(KEY_PAGEUP, 0); run(0.1)
+check(keybytes(t) == bytes([0xE0, 0x7D, 0xE0, 0xF0, 0x7D]) and not restore,
+      "Page Up -> E0 7D / E0 F0 7D, INPUT ctrl b1 (NMI button) never set (got %s, ctrl b1 %s)"
+      % (keybytes(t).hex(), restore))
+t = time.time(); r = d.command("type Ab\\n"); run(0.6)
+check(r.startswith("ok 3 keys") and keybytes(t) == bytes([0x12, 0x1C, 0xF0, 0x1C, 0xF0, 0x12, 0x32, 0xF0, 0x32,
+                                                           0x5A, 0xF0, 0x5A]),
+      "type Ab\\n -> CAPS SHIFT + A, B, ENTER (%s; %s)" % (r, keybytes(t).hex()))
+t = time.time(); r = d.command("key ENTER"); run(0.3)
+check(r == "ok" and keybytes(t) == bytes([0x5A, 0xF0, 0x5A]), "key ENTER -> 5A, F0 5A")
+t = time.time(); r = d.command("zxn nmi"); run(0.3)
+check(r == "ok zxn nmi" and keybytes(t) == bytes([0x01, 0xF0, 0x01]), "zxn nmi -> F9 tap (01, F0 01)")
+t = time.time(); r = d.command("mouse 5 3"); run(0.3)
+mp = puts(t, 0x03)
+check(r.startswith("ok") and mp and mp[0][1:5] == bytes([0, 5, 3, 0]),
+      "mouse 5 3 -> MOUSE group buttons 0, dx 5, dy 3 (up > 0) (got %s)" % [p.hex() for p in mp])
+r = d.command("zxn status")
+check(r.startswith("ok zxn ") and "magic=N" in r and "free=2" in r, "zxn status decodes STATUS (%s)" % r[:60])
+c = d.command("caps")
+check("zxn=" in c and "zxncard=" in c, "caps lists zxn and zxncard")
+check(d.command("keys 0 0 0 0 0 0 0 0 0").startswith("err"), "keys (MEGA65 matrix) refused on core 6")
+# ---- core 1 unchanged
+new_core(1)
+t = time.time(); ev(KEY_A, 1); run(0.1)
+held = any(f[0] == 0x30 and any(f[4:13]) for tt, f in frames if tt >= t)
+ev(KEY_A, 0); run(0.1)
+check(d.core == 1 and not puts(t) and held, "core 1: no CORE_PUT, the key in the INPUT matrix")
+check(d.command("zxn nmi").startswith("err"), "core 1: zxn refused")
+# ---- core 5 unchanged (IBM key numbers, not PS/2)
+new_core(5)
+t = time.time(); ev(KEY_A, 1); ev(KEY_A, 0); run(0.1)
+k = keybytes(t)
+check(d.core == 5 and k == bytes([31, 31 | 0x80]), "core 5: A -> the X16's IBM key 31 / 31+128 (got %s)" % k.hex())
+
+print("%s (%d failed)%s" % ("ALL PASS" if not fails else "FAILED", len(fails),
+                            " control %s" % CONTROL if CONTROL else ""))
+sys.exit(1 if fails else 0)

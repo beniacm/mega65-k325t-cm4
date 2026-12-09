@@ -99,6 +99,11 @@ import traceback
 import m65cores                     # the core registry (cores.conf): flash slots and JTAG bitstreams
 import m65input
 import m65x16                       # x16-k325t: the X16 core (core id 5)
+import m65zxn                       # zxnext-k325t: the Next-compatible core (core id 6)
+try:
+    import m65zxncard               # file operations on the Next's card image
+except ImportError:
+    m65zxncard = None
 try:
     import m65x16card               # x16-k325t: file operations on the X16's card partition
 except ImportError:                  # (x16part.py missing): x16card unavailable, caps says so
@@ -364,6 +369,7 @@ class Daemon:
         self.x16 = m65x16.X16(self.br, os.environ.get("M65_X16_ROM", "/root/m65/x16/rom.bin"),
                               log=lambda m: print(m, flush=True))
         self.x16_retry = 0.0
+        self.zxn = m65zxn.Next(self.br)          # Next-compatible core (core id 6)
         # X16 NVRAM (the clock chip's 64-byte SRAM): preloaded from this file at core start, written
         # back when the core marks it dirty -- at most once per X16_NV_MIN_S and only if it changed
         # (no continuous writer on the module's flash)
@@ -649,6 +655,10 @@ class Daemon:
                 mp = self.inp.take_x16_mouse()
                 if mp:
                     self.x16.mouse(mp)
+            elif self.core == m65zxn.ZXN_CORE_ID:
+                self.zxn.keys(self.inp.take_zxn_keys())
+                self.zxn.pads(*self.inp.x16_pads())
+                self.zxn.mouse(self.inp.take_zxn_mouse())
             pend = self.inp.take_pending()
             if state != self.sent or (self.core == 1 and time.time() - self.sent_at >= INPUT_KEEPALIVE):
                 self.br.set_input(state[0], state[1], state[2], list(state[3]), state[4])
@@ -753,7 +763,7 @@ class Daemon:
     jtag_rate = None            # bytes/s of the last timed load (estimates)
 
     CORE_IDS = {"mega65": 1, "c64": 2, "amiga": 3, "x16": 5}
-    CORE_NAMES = {1: "mega65", 2: "c64", 3: "amiga", 4: "vixen32", 5: "x16"}
+    CORE_NAMES = {1: "mega65", 2: "c64", 3: "amiga", 4: "vixen32", 5: "x16", 6: "next"}
     # cores whose bitstream shows the Rockchip's picture (linux_fb behind the VIDEO register 0x70).
     # The bridge reports no such capability: STATUS 59 echoes the VIDEO register in every build,
     # and STATUS 60..71 carry other diagnostics in other cores (the Amiga's VIDEO register even
@@ -1640,7 +1650,9 @@ class Daemon:
                 "x16prg=%d" % self.x16_feature("prg"), "x16keys=type,key,keys,pckeys", "pckeys=5",
                 "x16nmi=%d" % self.x16_feature("nmi"), "x16pads=1",
                 "x16nvram=1", "x16peek=%d" % self.x16_feature("peek"), "x16state=1", "x16keylog=1",
-                "x16cardpath=rest", "corelist=1", "jtag=" + ("cable" if cable_present() else "nocable")])
+                "x16cardpath=rest", "corelist=1", "jtag=" + ("cable" if cable_present() else "nocable"),
+                "zxn=" + ",".join(sorted(m65zxn.zxnkeys.SPECIAL)),
+                "zxncard=" + ("ls,df,get,put,rm,mkdir" if m65zxncard else "none")])
         if cmd == "x16peek":
             # x16peek ADDR [N]: N (1..256, default 1) bytes of low RAM from ADDR (hex: $037B, 0x037B,
             # 037B), read from the core's shadow of low RAM: the machine is not touched
@@ -1692,6 +1704,16 @@ class Daemon:
             print("m65d: x16prg %s: %d bytes at $%04X%s" % (a[0], len(prg) - 2, la, ", started" if run else ""),
                   flush=True)
             return "ok x16prg %s %d bytes at $%04X%s" % (a[0], len(prg) - 2, la, "; started" if run else "")
+        if cmd == "zxncard":
+            if not m65zxncard:
+                return "err zxncard: m65zxncard.py not installed"
+            return m65zxncard.command(os.environ.get("M65_ZXN_IMAGE", "/root/m65/zxnext/card.img"), rest,
+                                      self.x16_hold, lambda: self.core == m65zxn.ZXN_CORE_ID)
+        if self.core == m65zxn.ZXN_CORE_ID or cmd == "zxn":
+            r = m65zxn.zxn_command(self, cmd, rest) if self.core == m65zxn.ZXN_CORE_ID else \
+                "err zxn: the Next-compatible core is not running"
+            if r is not None:
+                return r
         if cmd == "x16card":
             if not m65x16card:
                 return "err x16card: m65x16card.py / x16part.py not installed"
@@ -1979,6 +2001,8 @@ class Daemon:
             self.x16_pc_typematic(now)
         if self.x16q:
             self.x16_run_keys(now)
+        if self.zxn.q and self.core == m65zxn.ZXN_CORE_ID:
+            self.zxn.step(now)
         if self.util_alt_until and now >= self.util_alt_until:
             self.util_alt_until = 0.0
             self.input_dirty = True
@@ -2014,6 +2038,7 @@ class Daemon:
                 self.x16_step(now)
             if c is not None and c != self.core:
                 self.x16_pc_order, self.x16_pc_repeat = [], None      # the viewer's pckeys set
+                self.zxn.reset_state()
                 if self.core is not None:
                     self.kbdmap_close("core change")
                 self.core = c

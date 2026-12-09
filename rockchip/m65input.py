@@ -41,6 +41,7 @@ events are dispatched by type.  Hot-plug: inotify on /dev/input (+ a 2 s rescan 
 After an evdev buffer overrun (SYN_DROPPED) and at plug-in the state is re-read from the kernel.
 """
 import m65x16                       # x16-k325t: the X16 core (core id 5)
+import zxnkeys                      # zxnext-k325t: the Next-compatible core (core id 6)
 import ctypes
 import errno
 import fcntl
@@ -649,8 +650,8 @@ class InputHub:
                                 "kbd" if code < 0x100 else "mouse")
             if is_mouse and self.linux_focus and (typ == EV_REL or 0x110 <= code < 0x118):
                 pass                                         # the mouse belongs to Linux now
-            elif typ == EV_REL and is_mouse and getattr(self, "x16", False):
-                if code == REL_X:                            # X16: PS/2 packets, counts as sent
+            elif typ == EV_REL and is_mouse and getattr(self, "ps2mouse", False):
+                if code == REL_X:                            # X16 / Next: PS/2 counts, as sent
                     self.x16_dx += val
                 elif code == REL_Y:
                     self.x16_dy -= val                       # PS/2: up = positive
@@ -692,6 +693,11 @@ class InputHub:
                 and not self._sys_combo(code, val):
             self.actions.append("kbdmap off")
             self.swallow.add(code)
+        elif getattr(self, "zxn", False) and not self._sys_combo(code, val):
+            # Next-compatible core (id 6): every key as PS/2 set-2 bytes into the core's own PS/2
+            # decoder; autorepeat (2) repeats the make code like a PS/2 keyboard's typematic
+            self.zxn_q.append((code, val != 0))
+            (dev.keys.add if val else dev.keys.discard)(code)
         elif getattr(self, "x16", False) and not self._sys_combo(code, val):
             # X16 core: every key (Caps Lock and Page Up included) as an IBM key number, as the
             # X16's SMC sends them; autorepeat (2) repeats the press like a PS/2 keyboard
@@ -862,6 +868,25 @@ class InputHub:
         words = [p.snes() for p in pads] + [0] * (4 - len(pads))
         return (1 << len(pads)) - 1, words
 
+    def take_zxn_keys(self):
+        """Next core: PS/2 set-2 bytes for the key events queued since the last call"""
+        q, self.zxn_q = getattr(self, "zxn_q", []), []
+        return b"".join(zxnkeys.key_bytes(c, down) for c, down in q)
+
+    def take_zxn_mouse(self):
+        """Next core: MOUSE groups (zxnkeys) for the motion and button changes since the last call"""
+        if not getattr(self, "zxn", False):
+            return b""
+        btn = set().union(*(m.buttons for m in self.mice)) if self.mice else set()
+        b = (1 if BTN_LEFT in btn else 0) | (2 if BTN_RIGHT in btn else 0) | (4 if BTN_MIDDLE in btn else 0)
+        b |= self.script_buttons & 7
+        if not (self.x16_dx or self.x16_dy or b != self.x16_btn):
+            return b""
+        out = zxnkeys.mouse_groups(self.x16_dx, -self.x16_dy, 0, b)    # (x16_dy: up = positive)
+        self.x16_dx = self.x16_dy = 0
+        self.x16_btn = b
+        return out
+
     def take_x16_mouse(self):
         """X16 core: PS/2 mouse packets for the motion and button changes since the last call"""
         if not getattr(self, "x16", False):
@@ -886,7 +911,10 @@ class InputHub:
         an Amiga mouse on its port 1)"""
         self.matrix_cursor = core_id not in (2, 3, 4)
         self.x16 = core_id == m65x16.X16_CORE_ID        # X16: key numbers through the SMC model
+        self.zxn = core_id == zxnkeys.ZXN_CORE_ID       # Next: PS/2 set-2 bytes, its own PS/2 decoder
+        self.ps2mouse = self.x16 or self.zxn            # PS/2 mouse counts (not the 1351 / Amiga path)
         self.x16_q = []
+        self.zxn_q = []
         self.x16_dx = self.x16_dy = self.x16_btn = 0
         amiga = core_id == 3
         qmouse = core_id in (3, 4)
@@ -922,7 +950,7 @@ class InputHub:
     def move_mouse(self, dx, dy):
         """scripted movement in 1351 counts (dy > 0 = up); rate-limited, never dropped.
         X16 core: PS/2 counts into the next packets (PS/2 counts up as positive, too)"""
-        if getattr(self, "x16", False):
+        if getattr(self, "ps2mouse", False):
             self.x16_dx += int(dx)
             self.x16_dy += int(dy)
             return
