@@ -11,8 +11,8 @@ Commands (m65d control port; `zxn_command` answers them while core 6 runs, None 
     type <text>              the Spectrum's keys (capitals with CAPS SHIFT, symbols with SYMBOL SHIFT)
     key <NAME> [ms]          ENTER SPACE BREAK EDIT DELETE UP DOWN LEFT RIGHT CAPSLOCK EXTEND GRAPH
                              TRUEVIDEO INVVIDEO, a single character, or a special key below
-    zxn <special>            nmi drive soft_reset hard_reset scandoubler 5060 scanlines turbo
-                             expbus_on expbus_off kbd_reset (zxnkeys.SPECIAL)
+    zxn <special>            nmi drive soft_reset 5060 turbo expbus_on expbus_off kbd_reset (zxnkeys.SPECIAL);
+                             hard_reset = reload the running JTAG core (no key for it on this board)
     zxn status               the core's STATUS bytes 60..71, decoded
     pckeys <codes>           the held PC keys (Linux key codes, the browser viewer), as PS/2 bytes
     zxncard ...              the card image (m65zxncard.py; m65d dispatches it)
@@ -29,7 +29,8 @@ KEYNAMES = {"ENTER": 28, "RETURN": 28, "SPACE": 57, "BREAK": 1, "ESC": 1, "EDIT"
             "BACKSPACE": 14, "UP": 103, "DOWN": 108, "LEFT": 105, "RIGHT": 106, "CAPSLOCK": 58,
             "EXTEND": 56, "GRAPH": 100, "TRUEVIDEO": 15, "INVVIDEO": 43, "CAPSSHIFT": 42,
             "SYMBOLSHIFT": 29, "F3": 61, "F4": 62, "F5": 63, "F6": 64, "F8": 66, "F9": 67, "F10": 68}
-TYPE_GAP = 0.06          # s between keystrokes of `type` (the core's matrix is scanned per frame)
+TYPE_HOLD = 0.06         # s a typed key stays down (the machine scans its keyboard once per 20 ms frame)
+TYPE_GAP = 0.06          # s between keystrokes of `type`
 
 
 class Next:
@@ -85,6 +86,14 @@ class Next:
             self.q.append((t, p))
             t += gap
 
+    def queue_strokes(self, strokes, hold=TYPE_HOLD, gap=TYPE_GAP):
+        """(down, up) pairs: each key held for `hold`, `gap` between keys"""
+        t = max([time.time()] + [d for d, _ in self.q])
+        for down, up in strokes:
+            self.q.append((t, down))
+            self.q.append((t + hold, up))
+            t += hold + gap
+
     def step(self, now):
         while self.q and self.q[0][0] <= now:
             _, p = self.q.pop(0)
@@ -116,14 +125,21 @@ def zxn_command(d, cmd, rest):
             if st is None:
                 return "err zxn: core 6 does not answer"
             return "ok zxn " + " ".join("%s=%s" % kv for kv in st.items()) + " lost=%d" % z.lost
+        if a[0] == "hard_reset":
+            # the official board reloads its core from flash; this core has no key for it (F1 has no
+            # entry in the default keymap, NMI + 1 needs the membrane): reload the running JTAG core
+            jl = getattr(d, "jtag_loaded", None)
+            if not jl:
+                return "err zxn hard_reset: the running core is not a registry JTAG core (core NAME reloads it)"
+            return "ok zxn hard_reset: " + d.switch_core(jl[0])
         if a[0] in zxnkeys.SPECIAL:
             z.queue(zxnkeys.SPECIAL[a[0]], gap=zxnkeys.STEP_S)
             return "ok zxn %s" % a[0]
-        return "err zxn status | " + " | ".join(sorted(zxnkeys.SPECIAL))
+        return "err zxn status | hard_reset | " + " | ".join(sorted(zxnkeys.SPECIAL))
     if cmd in ("type", "typecase"):
-        payloads, skipped = zxnkeys.text_keys(rest.replace("\\n", "\n"))
-        z.queue(payloads)
-        return "ok %d keys%s" % (len(payloads), (" (no key for %r)" % skipped) if skipped else "")
+        strokes, skipped = zxnkeys.text_strokes(rest.replace("\\n", "\n"))
+        z.queue_strokes(strokes)
+        return "ok %d keys%s" % (len(strokes), (" (no key for %r)" % skipped) if skipped else "")
     if cmd == "key":
         if not a:
             return "err key NAME [ms]"
@@ -134,9 +150,9 @@ def zxn_command(d, cmd, rest):
             return "ok"
         ev = KEYNAMES.get(name.upper())
         if ev is None and len(name) == 1:
-            payloads, skipped = zxnkeys.text_keys(name)
-            if payloads:
-                z.queue(payloads)
+            strokes, skipped = zxnkeys.text_strokes(name)
+            if strokes:
+                z.queue_strokes(strokes, hold=hold)
                 return "ok"
         if ev is None:
             return "err no key for %r on this core" % name

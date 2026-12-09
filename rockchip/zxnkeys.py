@@ -25,10 +25,11 @@ hot keys; "NMI" = the multiface NMI button M1):
   F8                 0A         cpu speed 3.5 / 7 / 14 / 28 MHz (hot key 8; nextreg 0x06 b7)
   F9, Left Win       01, E0 1F  NMI button: a tap (< 1 s, no other key) = multiface NMI
   F10, Right Win     09, E0 27  drive button = divMMC NMI (hot key 10, while divMMC is enabled)
-  F9 held + 1..8, 0  -          F1..F8, F10 of the membrane "NMI + digit" (emu_fnkeys): the only way
-                                to F1 hard reset (+1), F2 scandoubler / HDMI reset (+2) and F7
-                                scanline weight (+7) -- F1, F2, F7 have NO entry in the default PS/2
-                                keymap (keymaps.vhd 05, 06, 83 = "no action")
+  (none)                        F1 hard reset, F2 scandoubler, F7 scanlines: no entry in the default PS/2
+                                keymap (keymaps.vhd 05, 06, 83 = "no action"); the membrane's "NMI +
+                                digit" (emu_fnkeys) reads the membrane columns only, which this board
+                                has not (tried on the board 2026-12-09: F9 + 1 and the NMI button + 1
+                                do nothing).  m65d's `zxn hard_reset` reloads the JTAG core instead.
   Pause/Break        E1 ...     resets the PS/2 keyboard state (stuck keys); F12 (07) release too
   F1 / F2 / F7 / F11 / F12      nothing (default keymap)
 INPUT ctrl (0x30) of this core: b1 = NMI button, b3 = drive button, b0 = power-on reset hold
@@ -101,10 +102,7 @@ SPECIAL = {
     "nmi": tap(KEY_F9),                  # multiface NMI (a short tap of the NMI button)
     "drive": tap(KEY_F10),               # divMMC NMI (drive button)
     "soft_reset": tap(KEY_F4),
-    "hard_reset": with_nmi(KEY_1),       # F1 of the membrane: NMI + 1
-    "scandoubler": with_nmi(KEY_2),      # F2: scandoubler toggle, HDMI reset
     "5060": tap(KEY_F3),
-    "scanlines": with_nmi(KEY_7),        # F7
     "turbo": tap(KEY_F8),
     "expbus_on": tap(KEY_F5),
     "expbus_off": tap(KEY_F6),
@@ -122,10 +120,10 @@ _LETTERS.update({c: 44 + i for i, c in enumerate("zxcvbnm")})
 _DIGITS = {"1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11}
 
 
-def text_keys(text):
-    """(payloads, skipped): KEYS payload bytes per keystroke (modifier down, key down, key up,
-    modifier up) for ASCII text on the Spectrum keyboard: lower case letters plain, capitals with CAPS
-    SHIFT, symbols with SYMBOL SHIFT; characters without a key are skipped and returned"""
+def text_strokes(text):
+    """([(down bytes, up bytes)], skipped) per character: the modifier (if any) and the key pressed, then
+    released.  The machine scans its keyboard once per frame: a press must stay down for at least one
+    frame (send `down`, wait, send `up`), else the key is missed."""
     out, skipped = [], ""
     for ch in text:
         mod, ev = None, None
@@ -145,14 +143,18 @@ def text_keys(text):
         if ev is None:
             skipped += ch
             continue
-        b = b""
-        if mod:
-            b += key_bytes(mod, True)
-        b += key_bytes(ev, True) + key_bytes(ev, False)
-        if mod:
-            b += key_bytes(mod, False)
-        out.append(b)
+        down = (key_bytes(mod, True) if mod else b"") + key_bytes(ev, True)
+        up = key_bytes(ev, False) + (key_bytes(mod, False) if mod else b"")
+        out.append((down, up))
     return out, skipped
+
+
+def text_keys(text):
+    """(payloads, skipped): KEYS payload bytes per keystroke (modifier down, key down, key up,
+    modifier up) for ASCII text on the Spectrum keyboard (text_strokes in one payload each: for tests
+    and tools that pace the bytes themselves; m65d sends text_strokes with a hold)"""
+    st, skipped = text_strokes(text)
+    return [d + u for d, u in st], skipped
 
 
 # ---- mouse

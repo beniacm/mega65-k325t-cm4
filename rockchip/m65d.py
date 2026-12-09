@@ -1651,7 +1651,7 @@ class Daemon:
                 "x16nmi=%d" % self.x16_feature("nmi"), "x16pads=1",
                 "x16nvram=1", "x16peek=%d" % self.x16_feature("peek"), "x16state=1", "x16keylog=1",
                 "x16cardpath=rest", "corelist=1", "jtag=" + ("cable" if cable_present() else "nocable"),
-                "zxn=" + ",".join(sorted(m65zxn.zxnkeys.SPECIAL)),
+                "zxn=" + ",".join(sorted(list(m65zxn.zxnkeys.SPECIAL) + ["hard_reset"])),
                 "zxncard=" + ("ls,df,get,put,rm,mkdir" if m65zxncard else "none")])
         if cmd == "x16peek":
             # x16peek ADDR [N]: N (1..256, default 1) bytes of low RAM from ADDR (hex: $037B, 0x037B,

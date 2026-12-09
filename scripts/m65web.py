@@ -560,7 +560,7 @@ ZXN_KBD = [
     [("ControlLeft", None, 1.7), ("Space", None, 6), ("ArrowLeft", None, 1), ("ArrowDown", None, 1),
      ("ArrowRight", None, 1), ("ControlRight", None, 1.8)],
 ]
-ZXN_SPECIALS = ("nmi", "drive", "soft_reset", "hard_reset", "5060", "turbo", "scandoubler", "scanlines")
+ZXN_SPECIALS = ("nmi", "drive", "soft_reset", "hard_reset", "5060", "turbo")
 ZXN_VIEWS = None        # build_zxn_views(), made at start
 
 
@@ -2105,7 +2105,7 @@ body:not([data-fam=zxn]) .zxnonly,body[data-fam=zxn] .m65only{display:none}
  <button id="znmi" title="The NMI button (a tap: the Multiface NMI; F9 or Left Win)">NMI</button>
  <button id="zdrive" title="The drive button (divMMC NMI; F10 or Right Win)">Drive</button>
  <button id="zrst" title="Soft reset (F4)">Reset</button>
- <button id="zhard" title="Hard reset (NMI + 1): the machine restarts from its boot ROM">Hard reset</button>
+ <button id="zhard" title="Hard reset: the core is loaded again (JTAG); the firmware starts">Hard reset</button>
  <button id="z5060" title="50 / 60 Hz (F3); the capture follows">50/60</button>
  <button id="zturbo" title="CPU speed 3.5 / 7 / 14 / 28 MHz (F8)">Turbo</button>
  </span>
@@ -2146,7 +2146,7 @@ Ctrl + Alt + Del = reset (the daemon's) &nbsp; RUN/STOP, 40/80, NMI and Reset ar
 <div class="zxnonly">Next-compatible core: the PC keyboard goes to the core's own PS/2 keyboard (its default keymap):<br>
 Shift = CAPS SHIFT &nbsp; Ctrl = SYMBOL SHIFT &nbsp; Left Alt = EXTEND &nbsp; Right Alt = GRAPH &nbsp; Backspace = DELETE &nbsp; Esc = BREAK<br>
 ` = EDIT &nbsp; Caps Lock = CAPS LOCK &nbsp; Tab = TRUE VIDEO &nbsp; \ = INV VIDEO &nbsp; ; ' , . = the Next's own keys &nbsp; - = / = SYMBOL SHIFT + J L V<br>
-F3 = 50/60 Hz &nbsp; F4 = reset &nbsp; F8 = CPU speed &nbsp; F9 / Left Win = NMI (tap: Multiface) &nbsp; F10 / Right Win = drive (divMMC NMI) &nbsp; hard reset: NMI + 1 (button)<br></div>
+F3 = 50/60 Hz &nbsp; F4 = reset &nbsp; F8 = CPU speed &nbsp; F9 / Left Win = NMI (tap: Multiface) &nbsp; F10 / Right Win = drive (divMMC NMI) &nbsp; hard reset: the button (reloads the core)<br></div>
 <div class="m65only">Keys are positional, as on the USB keyboard at the machine:<br>
 Esc = RUN/STOP &nbsp; Page Up = RESTORE (hold 1 s: freezer) &nbsp; Page Down = &pound;<br>
 Backspace/Del = INST/DEL &nbsp; Insert = INST &nbsp; Home = CLR/HOME &nbsp; End = &uarr;<br>

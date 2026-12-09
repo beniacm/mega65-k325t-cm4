@@ -126,8 +126,7 @@ def tap_fkey(seq):
     return (e & 7) + 1 if e >> 6 & 3 == 3 else None
 
 
-want = {"nmi": 9, "drive": 10, "soft_reset": 4, "hard_reset": 1, "scandoubler": 2, "5060": 3, "scanlines": 7,
-        "turbo": 8, "expbus_on": 5, "expbus_off": 6}
+want = {"nmi": 9, "drive": 10, "soft_reset": 4, "5060": 3, "turbo": 8, "expbus_on": 5, "expbus_off": 6}
 for name, fk in want.items():
     seq = Z.SPECIAL[name]
     got = nmi_fkey(seq) if len(seq) == 4 else tap_fkey(seq)
@@ -141,6 +140,10 @@ check(p[1] == b"\x12\x32\xF0\x32\xF0\x12", "K3 B with CAPS SHIFT: %s" % p[1].hex
 check(p[2] == b"\x16\xF0\x16", "K3 1")
 check(p[3] == b"\x14\x4D\xF0\x4D\xF0\x14", "K3 \" = SYMBOL + P: %s" % p[3].hex())
 check(sk == "[" and len(p) == 4, "K3 [ skipped")
+st, sk = Z.text_strokes('B')
+check(st == [(b"\x12\x32", b"\xF0\x32\xF0\x12")], "K3 text_strokes: B = (CAPS + B down, B + CAPS up) for a held press")
+check("hard_reset" not in Z.SPECIAL and "scanlines" not in Z.SPECIAL,
+      "K3 no SPECIAL for F1 / F2 / F7 (no PS/2 entry; the membrane NMI + digit is not on this board)")
 
 # K4 mouse
 g = Z.mouse_groups(300, -10, 1, 1)
@@ -163,8 +166,8 @@ check(Z.pads_payload(3, 0xFFF, 0x800) == bytes([5, 3, 0xFF, 0x0F, 0x00, 0x08]), 
 
 # K6 sending a SPECIAL sequence: one KEYS frame per step
 sent = []
-Z.send_special(lambda f: sent.append(f) or True, "hard_reset", sleep=lambda t: None)
-check([f.hex() for f in sent] == ["0201", "0216", "02f016", "02f001"], "K6 hard_reset frames %s" % [f.hex() for f in sent])
+Z.send_special(lambda f: sent.append(f) or True, "nmi", sleep=lambda t: None)
+check([f.hex() for f in sent] == ["0201", "02f001"], "K6 nmi frames %s" % [f.hex() for f in sent])
 
 print("%s (%d failed checks)" % ("TEST FAIL" if fails else "TEST PASS", len(fails)))
 sys.exit(1 if fails else 0)

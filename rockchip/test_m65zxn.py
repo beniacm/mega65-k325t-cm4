@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """test_m65zxn.py -- m65d with the Next-compatible core (core id 6), on the PC.
 
-  python3 rockchip/test_m65zxn.py [--work DIR] [--control nokeys|mousesign|no6]
+  python3 rockchip/test_m65zxn.py [--work DIR] [--control nokeys|mousesign|no6|nohold]
 
 A fake spidev records every SPI frame and answers STATUS as a bridge with a settable core id (52), the
 Next's magic 'N' (64) and two free mailbox slots (61); the real m65input.InputHub (device scan off)
@@ -11,7 +11,7 @@ E0 key, Page Up as a key and never as the MEGA65's RESTORE bit), `type` (capital
 `key ENTER`, `zxn nmi` (F9 tap), `mouse 5 3` (one MOUSE group, up > 0), `zxn status`, caps;
 unchanged on core 1 (no CORE_PUT; the key in the INPUT matrix) and core 5 (the X16's IBM key numbers).
 Controls (each must FAIL): nokeys = the key translation returns nothing; mousesign = the mouse's
-y sign flipped; no6 = m65input does not know core 6.  Exit 0 = all PASS."""
+y sign flipped; no6 = m65input does not know core 6; nohold = typed keys released at once.  Exit 0 = all PASS."""
 import os
 import struct
 import subprocess
@@ -69,6 +69,9 @@ if CONTROL == "nokeys":
 elif CONTROL == "mousesign":
     _mg = zxnkeys.mouse_groups
     m65input.zxnkeys.mouse_groups = lambda x, y, w, b: _mg(x, -y, w, b)
+elif CONTROL == "nohold":
+    import m65zxn
+    m65zxn.Next.queue_strokes.__defaults__ = (0.0, 0.06)
 elif CONTROL == "no6":
     m65input.zxnkeys.ZXN_CORE_ID = 99
 
@@ -156,10 +159,19 @@ ev(KEY_PAGEUP, 0); run(0.1)
 check(keybytes(t) == bytes([0xE0, 0x7D, 0xE0, 0xF0, 0x7D]) and not restore,
       "Page Up -> E0 7D / E0 F0 7D, INPUT ctrl b1 (NMI button) never set (got %s, ctrl b1 %s)"
       % (keybytes(t).hex(), restore))
-t = time.time(); r = d.command("type Ab\\n"); run(0.6)
-check(r.startswith("ok 3 keys") and keybytes(t) == bytes([0x12, 0x1C, 0xF0, 0x1C, 0xF0, 0x12, 0x32, 0xF0, 0x32,
-                                                           0x5A, 0xF0, 0x5A]),
+t = time.time(); r = d.command("type Ab\\n"); run(0.8)
+kp = [(tt, bytes(f[4:4 + (f[1] << 8 | f[2]) - 1])) for tt, f in frames if tt >= t and f[0] == 0x90 and f[3] == 0x02]
+check(r.startswith("ok 3 keys") and b"".join(p for _, p in kp) == bytes([0x12, 0x1C, 0xF0, 0x1C, 0xF0, 0x12, 0x32,
+                                                                         0xF0, 0x32, 0x5A, 0xF0, 0x5A]),
       "type Ab\\n -> CAPS SHIFT + A, B, ENTER (%s; %s)" % (r, keybytes(t).hex()))
+held = [kp[i + 1][0] - kp[i][0] for i in range(0, len(kp) - 1, 2)]
+check(len(kp) == 6 and min(held) >= 0.04, "type: each key in its own down / up frames, held >= 40 ms (%s)"
+      % ["%.3f" % h for h in held])
+d.jtag_loaded = ("zx", 6)
+d.switch_core = lambda name: "ok loading %s over JTAG" % name
+check(d.command("zxn hard_reset") == "ok zxn hard_reset: ok loading zx over JTAG", "zxn hard_reset reloads the JTAG core")
+d.jtag_loaded = None
+check(d.command("zxn hard_reset").startswith("err"), "zxn hard_reset without a JTAG core: refused")
 t = time.time(); r = d.command("key ENTER"); run(0.3)
 check(r == "ok" and keybytes(t) == bytes([0x5A, 0xF0, 0x5A]), "key ENTER -> 5A, F0 5A")
 t = time.time(); r = d.command("zxn nmi"); run(0.3)

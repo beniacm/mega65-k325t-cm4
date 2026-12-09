@@ -325,7 +325,7 @@ Stream a log to the PC to keep it: `ssh root@<module> tail -F /run/m65/m65d.log 
 | `x16card ls\|df\|get\|put\|rm\|mkdir ...` | files on the X16's card |
 | `x16prg NAME [run]` | a PRG from `/run/m65/upload` straight into the X16's RAM |
 | `x16peek ADDR [N]`, `x16state`, `x16keylog` | X16 low RAM; machine state (`input`, `running`, `halted`, `reset`, `norom`, `unknown`); last 32 key numbers |
-| `zxn status\|nmi\|drive\|soft_reset\|hard_reset\|5060\|turbo\|scandoubler\|scanlines\|expbus_on\|expbus_off\|kbd_reset` | Next-compatible core: its STATUS decoded; its buttons and function keys |
+| `zxn status\|nmi\|drive\|soft_reset\|hard_reset\|5060\|turbo\|expbus_on\|expbus_off\|kbd_reset` | Next-compatible core: its STATUS decoded; its buttons and function keys (`hard_reset` reloads the JTAG core: no key does it on this board) |
 | `zxncard ls\|df\|get\|put\|rm\|mkdir ...` | files on the Next-compatible core's card image (a write restarts a running core) |
 | `caps` | what this m65d supports (read by the viewer), and `hdmi=own\|fpga` |
 
