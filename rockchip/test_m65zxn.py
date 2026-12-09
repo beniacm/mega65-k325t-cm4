@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """test_m65zxn.py -- m65d with the Next-compatible core (core id 6), on the PC.
 
-  python3 rockchip/test_m65zxn.py [--work DIR] [--control nokeys|mousesign|no6|nohold]
+  python3 rockchip/test_m65zxn.py [--work DIR] [--control nokeys|mousesign|no6|nohold|nosame]
 
 A fake spidev records every SPI frame and answers STATUS as a bridge with a settable core id (52), the
 Next's magic 'N' (64) and two free mailbox slots (61); the real m65input.InputHub (device scan off)
@@ -11,7 +11,7 @@ E0 key, Page Up as a key and never as the MEGA65's RESTORE bit), `type` (capital
 `key ENTER`, `zxn nmi` (F9 tap), `mouse 5 3` (one MOUSE group, up > 0), `zxn status`, caps;
 unchanged on core 1 (no CORE_PUT; the key in the INPUT matrix) and core 5 (the X16's IBM key numbers).
 Controls (each must FAIL): nokeys = the key translation returns nothing; mousesign = the mouse's
-y sign flipped; no6 = m65input does not know core 6; nohold = typed keys released at once.  Exit 0 = all PASS."""
+y sign flipped; no6 = m65input does not know core 6; nohold = typed keys released at once; nosame = no extra gap before a repeated key.  Exit 0 = all PASS."""
 import os
 import struct
 import subprocess
@@ -71,7 +71,10 @@ elif CONTROL == "mousesign":
     m65input.zxnkeys.mouse_groups = lambda x, y, w, b: _mg(x, -y, w, b)
 elif CONTROL == "nohold":
     import m65zxn
-    m65zxn.Next.queue_strokes.__defaults__ = (0.0, 0.06)
+    m65zxn.Next.queue_strokes.__defaults__ = (0.0, 0.06, 0.16)
+elif CONTROL == "nosame":
+    import m65zxn
+    m65zxn.Next.queue_strokes.__defaults__ = (0.06, 0.06, 0.06)
 elif CONTROL == "no6":
     m65input.zxnkeys.ZXN_CORE_ID = 99
 
@@ -167,6 +170,10 @@ check(r.startswith("ok 3 keys") and b"".join(p for _, p in kp) == bytes([0x12, 0
 held = [kp[i + 1][0] - kp[i][0] for i in range(0, len(kp) - 1, 2)]
 check(len(kp) == 6 and min(held) >= 0.04, "type: each key in its own down / up frames, held >= 40 ms (%s)"
       % ["%.3f" % h for h in held])
+t = time.time(); r = d.command("type ll"); run(0.8)
+kp = [tt for tt, f in frames if tt >= t and f[0] == 0x90 and f[3] == 0x02]
+check(len(kp) == 4 and kp[2] - kp[1] >= 0.14, "type ll: the second l pressed >= 140 ms after the first is released (%s)"
+      % ["%.3f" % (b - a) for a, b in zip(kp, kp[1:])])
 d.jtag_loaded = ("zx", 6)
 d.switch_core = lambda name: "ok loading %s over JTAG" % name
 check(d.command("zxn hard_reset") == "ok zxn hard_reset: ok loading zx over JTAG", "zxn hard_reset reloads the JTAG core")

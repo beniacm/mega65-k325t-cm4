@@ -31,6 +31,9 @@ KEYNAMES = {"ENTER": 28, "RETURN": 28, "SPACE": 57, "BREAK": 1, "ESC": 1, "EDIT"
             "SYMBOLSHIFT": 29, "F3": 61, "F4": 62, "F5": 63, "F6": 64, "F8": 66, "F9": 67, "F10": 68}
 TYPE_HOLD = 0.06         # s a typed key stays down (the machine scans its keyboard once per 20 ms frame)
 TYPE_GAP = 0.06          # s between keystrokes of `type`
+TYPE_GAP_SAME = 0.16     # s between two strokes of the same key: the ROM's keyboard routine counts a key
+                         # as still held for 5 frames after its release (board, 2026-12-09: "hello" typed
+                         # with 0.06 s came out as "helo")
 
 
 class Next:
@@ -86,13 +89,18 @@ class Next:
             self.q.append((t, p))
             t += gap
 
-    def queue_strokes(self, strokes, hold=TYPE_HOLD, gap=TYPE_GAP):
-        """(down, up) pairs: each key held for `hold`, `gap` between keys"""
+    def queue_strokes(self, strokes, hold=TYPE_HOLD, gap=TYPE_GAP, gap_same=TYPE_GAP_SAME):
+        """(down, up) pairs: each key held for `hold`, `gap` between keys (`gap_same` before a repeat of
+        the key just typed)"""
         t = max([time.time()] + [d for d, _ in self.q])
+        prev = None
         for down, up in strokes:
+            if down == prev:
+                t += gap_same - gap
             self.q.append((t, down))
             self.q.append((t + hold, up))
             t += hold + gap
+            prev = down
 
     def step(self, now):
         while self.q and self.q[0][0] <= now:
