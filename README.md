@@ -759,14 +759,18 @@ need that cable: `m65jtag.py` drives only Xilinx (03fd) cables, not Digilent one
 
 - **Registry** `/root/m65/cores.conf` (`M65_CORES`), one core per line, re-read when it changes:
   ```
-  # NAME   ID  SOURCE                               TITLE
-  m65test  1   jtag:/root/m65/bit/mega65_test.bit   MEGA65 test build
+  # NAME   ID  SOURCE                               [@main|@list]  TITLE
+  next     6   jtag:/root/m65/bit/next_k325t.bit    @main          Next-compatible core
+  m65test  1   jtag:/root/m65/bit/mega65_test.bit   @list          MEGA65 test build
   ```
   `ID` is the core id the bitstream's bridge reports (STATUS byte 52); `SOURCE` is `flash:0`,
-  `flash:1` or `jtag:<file.bit>`.  The flash cores (`mega65`, the `M65_SLOT1` core) are there without
+  `flash:1` or `jtag:<file.bit>`.  The optional marker places the core in the viewer: `@main` = a
+  button of its own, `@list` = an entry of the "Other cores" list; without it flash cores are buttons
+  and JTAG cores list entries.  The flash cores (`mega65`, the `M65_SLOT1` core) are there without
   a line.  Adding a core = the bitstream in `/root/m65/bit/` and one line.
-- **Use:** `m65ctl.py core m65test` (follows the load), `m65ctl.py cores`, the viewer's core buttons
-  (one per registry core; the status line shows the load's progress and its result).  While a load
+- **Use:** `m65ctl.py core next` (follows the load), `m65ctl.py cores` (a `main` / `list` column),
+  the viewer's core buttons (the `@main` cores) and its "Other cores" list (the rest; the running core
+  is shown selected there); the status line shows a load's progress and its result.  While a load
   runs m65d sends nothing to the FPGA; other commands answer `err busy`, core requests are queued.
   Leaving a JTAG core: cores 1..5 as before (IPROG / the MEGA65's reconfig); any other id, or an
   unconfigured FPGA, by JPROGRAM over the cable: the FPGA loads flash slot 0 itself.

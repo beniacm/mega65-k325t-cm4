@@ -959,7 +959,8 @@ class Daemon:
         reg = self.registry()
         cores = []
         for k in reg.refresh():
-            c = {"name": k.name, "id": k.id, "source": k.source, "title": k.title}
+            c = {"name": k.name, "id": k.id, "source": k.source, "title": k.title,
+                 "main": getattr(k, "main", k.source == "flash")}
             if k.jtag:
                 c["file"] = os.path.basename(k.where)
                 c["present"] = os.path.isfile(k.where)

@@ -2,12 +2,15 @@
 
 The file (M65_CORES, default /root/m65/cores.conf; see cores.conf.example) has one core per line:
 
-    NAME  ID  SOURCE  [TITLE ...]
+    NAME  ID  SOURCE  [@main|@list]  [TITLE ...]
 
   NAME    lower-case letters, digits, '_' (up to 16, starting with a letter); not slot1 / toggle
   ID      the core id its bitstream reports in the bridge's STATUS byte 52 (1..255)
   SOURCE  flash:0 | flash:1   a configuration flash slot (as before)
           jtag:/path/x.bit     a bitstream file, loaded into the FPGA over JTAG (rockchip/m65jtag.py)
+  @main / @list   optional: where the browser viewer offers the core -- a button of its own (@main)
+          or an entry of its "Other cores" list (@list); without it flash cores are buttons and JTAG
+          cores are list entries (files written before the marker existed keep working)
   TITLE   shown by the browser viewer (default: NAME)
 
 The two flash cores are always there, without the file too: mega65 (id 1) in slot 0 and the core
@@ -26,10 +29,14 @@ NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
 DEFAULT_PATH = "/root/m65/cores.conf"
 
 
+MARKERS = {"@main": True, "@list": False}
+
+
 class Core:
-    def __init__(self, name, cid, source, where, title=None):
+    def __init__(self, name, cid, source, where, title=None, main=None):
         self.name, self.id, self.source, self.where = name, cid, source, where
         self.title = title or TITLES.get(name, name)
+        self.main = (source == "flash") if main is None else main     # a button of its own in the viewer
 
     @property
     def jtag(self):
@@ -62,7 +69,11 @@ def parse(text, slot1):
         if len(f) < 3:
             problems.append("line %d: NAME ID SOURCE [TITLE] expected" % n)
             continue
-        name, cid, src, title = f[0], f[1], f[2], " ".join(f[3:]) or None
+        name, cid, src = f[0], f[1], f[2]
+        main = MARKERS.get(f[3]) if len(f) > 3 else None
+        title = " ".join(f[4:] if main is not None else f[3:]) or None
+        if len(f) > 3 and f[3].startswith("@") and main is None:
+            problems.append("line %d: marker %r is not @main or @list (taken as the title)" % (n, f[3]))
         if not NAME_RE.match(name) or name in RESERVED:
             problems.append("line %d: bad core name %r" % (n, name))
             continue
@@ -84,6 +95,8 @@ def parse(text, slot1):
                 continue
             if title:
                 want.title = title
+            if main is not None:
+                want.main = main
             continue
         if kind != "jtag" or not where.startswith("/") or not where.endswith(".bit"):
             problems.append("line %d: source %r is not flash:0, flash:1 or jtag:/path/file.bit" % (n, src))
@@ -91,7 +104,7 @@ def parse(text, slot1):
         if name in by_name:
             problems.append("line %d: core name %r used twice" % (n, name))
             continue
-        c = Core(name, cid, "jtag", where, title)
+        c = Core(name, cid, "jtag", where, title, main)
         cores.append(c)
         by_name[name] = c
     return cores, problems

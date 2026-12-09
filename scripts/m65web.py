@@ -2032,6 +2032,7 @@ html,body{margin:0;height:100%;background:#000;color:#bbb;font:13px sans-serif;o
 body{display:flex;flex-direction:column}
 #bar{min-height:30px;display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center;padding:2px 8px;background:#151515;box-sizing:border-box}
 #bar button{background:#2a2a2a;color:#ddd;border:1px solid #444;border-radius:3px;padding:2px 8px}
+#bar select{background:#2a2a2a;color:#ddd;border:1px solid #444;border-radius:3px;padding:2px 4px}
 #bar button:disabled{color:#666}
 .grp{display:contents}
 body:not([data-core=x16]) .x16only,body[data-core=x16] .m65only{display:none}
@@ -2584,32 +2585,64 @@ function applyCore(){
 // core's button loads its bitstream over the cable on the module (the status line follows the load)
 let coreSig = '', lastAt = null;
 function coreTitle(c){ const k = S.cores && S.cores.cores ? S.cores.cores.find(x => x.name == c) : null; return k ? k.title : ''; }
+// which registry cores get a button of their own and which go into the "Other cores" list: m65d's
+// `main` flag (cores.conf @main / @list); an m65d without it: flash cores buttons, JTAG cores the list
+function coreSplit(list, run){
+  const isMain = k => (k.main === undefined ? k.source == 'flash' : !!k.main);
+  const main = list.filter(isMain), other = list.filter(k => !isMain(k));
+  return {buttons: main.map(k => k.name), others: other.map(k => k.name),
+          selected: other.some(k => k.name == run) ? run : ''};
+}
+function coreLoad(k){
+  const how = k.source == 'flash' ? '' : ' It is loaded over JTAG and takes about ' + Math.round(k.estimate) + ' s.';
+  if (confirm('Switch the FPGA to ' + k.title + '? The running machine stops.' + how)) {
+    say(k.source == 'flash' ? 'switching to ' + k.title + ' ...' : 'loading ' + k.title + ' over JTAG ...', 30);
+    cmdReply({cmd: 'core', to: k.name});
+    return true;
+  }
+  return false;
+}
 function coreButtons(){
   const box = document.getElementById('bcores'), list = S.cores && S.cores.cores;
   if (!list) { box.textContent = ''; coreSig = ''; bcm.style.display = bcs.style.display = ''; return; }
   bcm.style.display = bcs.style.display = 'none';
-  const sig = JSON.stringify(list.map(k => [k.name, k.title, k.source, k.present]));
+  const run = S.cores.jtag_loaded || S.core || '', ld = S.cores.loading;
+  const sp = coreSplit(list, run);
+  const sig = JSON.stringify(list.map(k => [k.name, k.title, k.source, k.present, k.main]));
   if (sig != coreSig) {
     coreSig = sig; box.textContent = '';
-    for (const k of list) {
-      const b = document.createElement('button');
+    for (const n of sp.buttons) {
+      const k = list.find(x => x.name == n), b = document.createElement('button');
       b.textContent = k.title; b.dataset.core = k.name;
       b.title = k.source == 'flash' ? 'Switch the FPGA to ' + k.title + ' (flash slot ' + k.slot + ')'
         : 'Load ' + k.title + ' into the FPGA over JTAG (' + k.file + (k.present ? ', about ' + Math.round(k.estimate) + ' s)' : ': file MISSING)');
-      b.onclick = () => {
-        const how = k.source == 'flash' ? '' : ' It is loaded over JTAG and takes about ' + Math.round(k.estimate) + ' s.';
-        if (confirm('Switch the FPGA to ' + k.title + '? The running machine stops.' + how)) {
-          say(k.source == 'flash' ? 'switching to ' + k.title + ' ...' : 'loading ' + k.title + ' over JTAG ...', 30);
-          cmdReply({cmd: 'core', to: k.name});
-        }
-      };
+      b.onclick = () => coreLoad(k);
       box.append(b);
     }
+    if (sp.others.length) {
+      const sel = document.createElement('select');
+      sel.id = 'bcoresel'; sel.title = 'Other cores of the registry (cores.conf entries marked @list)';
+      const o0 = document.createElement('option'); o0.value = ''; o0.textContent = 'Other cores\u2026'; sel.append(o0);
+      for (const n of sp.others) {
+        const k = list.find(x => x.name == n), o = document.createElement('option');
+        o.value = k.name; o.textContent = k.title + (k.present === false ? ' (file missing)' : '');
+        o.disabled = k.present === false; sel.append(o);
+      }
+      sel.onchange = () => {
+        const k = list.find(x => x.name == sel.value);
+        if (!k || !coreLoad(k)) sel.value = coreSplit(list, S.cores.jtag_loaded || S.core || '').selected;
+      };
+      box.append(sel);
+    }
   }
-  const run = S.cores.jtag_loaded || S.core || '', ld = S.cores.loading;
-  for (const b of box.children) {
+  for (const b of box.querySelectorAll('button')) {
     b.classList.toggle('on', b.dataset.core == run || (!S.cores.jtag_loaded && S.core == 'mega65' && b.dataset.core == 'mega65'));
     b.disabled = !!ld || (b.dataset.core != 'mega65' && list.find(k => k.name == b.dataset.core).present === false);
+  }
+  const sel = document.getElementById('bcoresel');
+  if (sel) {
+    if (document.activeElement != sel) sel.value = sp.selected;
+    sel.classList.toggle('on', !!sp.selected); sel.disabled = !!ld;
   }
 }
 function coreStatus(){

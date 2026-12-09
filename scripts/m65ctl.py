@@ -48,8 +48,9 @@ def show_cores():
     for k in c["cores"]:
         src = "flash slot %s" % k["slot"] if k["source"] == "flash" else "jtag %s%s, about %s s" % (
             k["file"], "" if k["present"] else " (MISSING)", k.get("estimate"))
-        print("%-10s id %-3d %-40s %s%s" % (k["name"], k["id"], src, k["title"],
-                                             "   <- running" if k["name"] == c["running"] else ""))
+        main = k.get("main", k["source"] == "flash")
+        print("%-11s id %-3d %-5s %-40s %s%s" % (k["name"], k["id"], "main" if main else "list", src, k["title"],
+                                                  "   <- running" if k["name"] == c["running"] else ""))
     print("cable: %s; running: %s%s" % ("present" if c["cable"] else "absent", c["running"],
                                          " (JTAG)" if c.get("jtag_loaded") else ""))
     if c.get("loading"):
