@@ -63,7 +63,7 @@
  *
  * X16 core (core id 5, 2026-12-04).  m65io serves the card that belongs to the running core and
  * re-decides at start, whenever the bridge comes back (another bitstream) and once a second:
- *   - every other core: the card / image above, whole;
+ *   - cores 0-4 (shared_card_core(); below): the card / image above, whole;
  *   - core 5: M65_X16_PART=<1..4> = that MBR entry of the card as a WINDOW of the same device
  *     (same fd): the X16 sees sector start..start+len-1 as its sectors 0..len-1.  The entry must
  *     have the type M65_X16_PART_TYPE (hex, default da = "non-FS data": HYPPO, the freezer and
@@ -76,6 +76,20 @@
  *   Every core change (and every return of the bridge) drops the read-ahead state and sends
  *   SD_INVAL, and buffered writes are synced before the served card changes.  The stats show the
  *   card as img=<device>#p<n>@<start>+<length> while the window is served.
+ *
+ * Next-compatible core (core id 6, zxnext-k325t, 2026-12-09) and unknown cores.  The shared card /
+ * image above is served whole only to the cores that have always had it: 0 (MEGA65 bitstreams from
+ * before the core id byte), 1 MEGA65, 2 C64, 3 Amiga, 4 VIXEN-32 (shared_card_core()).  Core 6 gets its
+ * own card: the image FILE M65_ZXN_IMAGE (default /root/m65/zxnext/card.img; empty = none), read /
+ * write, opened when core 6 first appears (absent: no card, retried on the next core change and on
+ * SIGUSR1).  Every other core id (a bitstream this daemon does not know) gets NO card: every read
+ * "out of range" (0x13), writes refused (never acked, never NAKed) -- before 2026-12-09 any id other
+ * than 5 got the shared card whole, read / write.  On the cards that are not the shared one (cores 5,
+ * 6, none) a write outside the card is refused (never written anywhere); on the shared card it is
+ * acked and dropped, as before.  SD_WNAK on core 6: STATUS 64 = 'N' and interface version (65) >= 1.
+ * CMD18 (the Next's multiple-block read): sd_emu asks for each block as its own request with the
+ * command byte 18; on core 6 the read-ahead follows such requests like CMD17 reads (M65IO_NOPF18=1
+ * in the environment: only CMD17 reads start or extend a read-ahead stream, as on every other core).
  *
  * Build:  gcc -O2 -Wall -o m65io m65io.c
  * Run:    m65io [-d /dev/spidev3.0] [-s hz] [-i card.img] [-p 4510] [-S stats]
@@ -138,7 +152,14 @@ static uint64_t img_sectors;
  * while core 5 runs; without it core 5 sees no card (every read "out of range", writes refused):
  * the MEGA65's card is never handed to another machine's DOS. */
 #define X16_CORE_ID 5
+#define ZXN_CORE_ID 6
 static const char *x16_image;
+static const char *zxn_image = "/root/m65/zxnext/card.img";   /* M65_ZXN_IMAGE */
+static int img_fd_zxn = -1, img_ro_zxn, zxn_ifver = -1;
+static uint64_t img_sectors_zxn;
+static int own_card;                    /* the served card is not the shared one (core 5, 6, none) */
+static const char *own_name = "";       /* its name in the log ("the X16 card", ...) */
+static int pf_cmd18 = 1;                /* CMD18 block requests feed the read-ahead (M65IO_NOPF18) */
 static int img_fd_main = -1, img_fd_x16 = -1, img_ro_main, img_isblk_main;
 static uint64_t img_sectors_main, img_sectors_x16;
 static const char *img_name_main;
@@ -727,13 +748,15 @@ static void sd_get(uint8_t *tx, uint8_t *rx)
 /* a definitive refusal: SD_WNAK where the X16 bitstream offers it (else never acked, as before) */
 static void wr_refuse_final(const struct bstat *b, const char *why)
 {
-	if (served_core != X16_CORE_ID || x16_ifver < 4)
+	int x16 = served_core == X16_CORE_ID && x16_ifver >= 4;
+	int zxn = served_core == ZXN_CORE_ID && zxn_ifver >= 1;
+	if (!x16 && !zxn)
 		return;
 	uint8_t tx[1] = { 0x16 }, rx[1];
 	xfer(tx, rx, 1);
 	st.wr_nak++;
-	logmsg("m65io: write lba=%u seq=%u refused (%s): SD_WNAK sent, the X16's next card access "
-	       "fails\n", b->lba, b->seq, why);
+	logmsg("m65io: write lba=%u seq=%u refused (%s): SD_WNAK sent, the %s's next card access "
+	       "fails\n", b->lba, b->seq, why, x16 ? "X16" : "Next");
 }
 
 static int serve_write(const struct bstat *b)
@@ -813,14 +836,16 @@ static int serve_write(const struct bstat *b)
 			prot_from(d);
 			logmsg("m65io: sector 0 written (seq=%u), %d boot-signature sectors\n", b->seq, nprot);
 		}
-	} else if (served_core == X16_CORE_ID) {
-		/* core 5: nothing exists outside its window / image -- refused like an I/O error (never
-		 * acked: the core times out and reports a write error), never written anywhere */
-		io_note("write outside the X16 card", b->lba, EINVAL);
+	} else if (own_card) {
+		/* cores 5 / 6 / unknown: nothing exists outside their own card -- refused like an I/O error
+		 * (never acked: the core times out and reports a write error), never written anywhere */
+		char what[64];
+		snprintf(what, sizeof what, "write outside %s", own_name);
+		io_note(what, b->lba, EINVAL);
 		st.wr_err++;
 		impl_seq = b->seq;
 		impl_lba = b->lba;
-		wr_refuse_final(b, "outside the X16 card");
+		wr_refuse_final(b, what + 6);
 		return 0;
 	} else {
 		st.wr_drop++;
@@ -975,7 +1000,9 @@ static int prefetch_step(const struct bstat *b)
 {
 	if (!pf_on)
 		return 0;
-	if ((b->lastcmd & 0x7f) == 17 && b->lba != pf_seen) {   /* a read command we have not seen */
+	uint8_t rc = b->lastcmd & 0x7f;
+	if ((rc == 17 || (rc == 18 && pf_cmd18 && served_core == ZXN_CORE_ID)) && b->lba != pf_seen) {
+		/* a read we have not seen (CMD18 blocks: the Next only; other cores answer CMD18 illegal) */
 		pf_seen = b->lba;
 		pf_track(b->lba);
 	}
@@ -1070,7 +1097,8 @@ static void write_stats(const char *path, const struct bstat *b)
 		"m65_mac=%02x:%02x:%02x:%02x:%02x:%02x pf=%lu pf_tx=%lu pf_hits=%lu pf_valid=%04x "
 		"st_insane=%lu wr_refused=%lu wr_wait=%lu wr_unconf=%lu wr_dmis=%lu wr_implaus=%lu "
 		"wr_stale=%lu rd_unconf=%lu inval_retry=%lu link_run=%lu link_verified=%d "
-		"img=%s img_sectors=%llu img_ro=%d io_err=%lu wr_err=%lu wr_nak=%lu x16_ifver=%d\n",
+		"img=%s img_sectors=%llu img_ro=%d io_err=%lu wr_err=%lu wr_nak=%lu x16_ifver=%d zxn_ifver=%d "
+		"core=%d\n",
 		st.rd, st.wr, st.rd_err, st.wr_drop, st.mon_in, st.mon_out,
 		st.bridge_down, st.polls, spi_hz, b->ver, b->flags, b->seq, b->lba,
 		st.eth_out, st.eth_in, st.eth_badfcs, st.eth_big, st.eth_fpga_drops,
@@ -1078,7 +1106,8 @@ static void write_stats(const char *path, const struct bstat *b)
 		st.pf, st.pf_tx, st.pf_hits, st.pf_valid,
 		st.st_insane, st.wr_refused, st.wr_wait, st.wr_unconf, st.wr_dmis, st.wr_implaus,
 		st.wr_stale, st.rd_unconf, st.inval_retry, good_run, link_verified(),
-		img_name, (unsigned long long)img_sectors, ro, st.io_err, st.wr_err, st.wr_nak, x16_ifver);
+		img_name, (unsigned long long)img_sectors, ro, st.io_err, st.wr_err, st.wr_nak, x16_ifver,
+		zxn_ifver, served_core);
 	fclose(f);
 	rename(tmp, path);
 }
@@ -1111,20 +1140,25 @@ static void inval_step(void)
  * frame must never switch the served card) */
 static int bridge_core_id(void)
 {
-	int id = -1, ver = -1;
+	int id = -1, ver = -1, zver = -1;
 	for (int i = 0; i < 2; i++) {
 		uint8_t tx[72] = { 0x01 }, rx[72];   /* 52: core id; core 5: 64 'X', 65 version (72: a multiple of 8) */
 		if (xfer(tx, rx, sizeof tx) || !frame_sane(rx))
 			return -1;
 		int v = rx[2 + 52] == X16_CORE_ID && rx[2 + 64] == 'X' ? rx[2 + 65] : -1;
-		if (i && (rx[2 + 52] != id || v != ver))
+		int zv = rx[2 + 52] == ZXN_CORE_ID && rx[2 + 64] == 'N' ? rx[2 + 65] : -1;
+		if (i && (rx[2 + 52] != id || v != ver || zv != zver))
 			return -1;
 		id = rx[2 + 52];
 		ver = v;
+		zver = zv;
 	}
 	if (ver != x16_ifver)
 		logmsg("m65io: X16 interface version %d%s\n", ver, ver >= 4 ? " (refused writes: SD_WNAK)" : "");
 	x16_ifver = ver;
+	if (zver != zxn_ifver)
+		logmsg("m65io: Next interface version %d%s\n", zver, zver >= 1 ? " (refused writes: SD_WNAK)" : "");
+	zxn_ifver = zver;
 	return id;
 }
 
@@ -1176,10 +1210,62 @@ static int x16_window(uint64_t *start, uint64_t *len, char *why, size_t whylen)
 	return 1;
 }
 
-/* serve the card that belongs to the running core: core 5 its window / image (or nothing), every
- * other core the configured card / image.  Called at start, whenever the bridge comes back
- * (force: the bitstream may be another one, even with the same core id), on SIGUSR1 (force) and
- * once a second (only a changed core id acts). */
+/* the cores that are served the shared card / image whole (as they always were): 0 = MEGA65
+ * bitstreams from before the core id byte, 1 MEGA65, 2 C64, 3 Amiga, 4 VIXEN-32.  Core 5 (X16) and
+ * core 6 (Next) have their own cards; any other id gets no card. */
+static int shared_card_core(int core)
+{
+	switch (core) {
+	case 0: case 1: case 2: case 3: case 4:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/* core 6: its image file, opened on first use (read / write; read-only if that is all it allows);
+ * 0 = no card */
+static int zxn_open(void)
+{
+	if (!zxn_image)
+		return 0;
+	if (img_fd_zxn >= 0) {
+		/* still the same file?  (a new image moved into place: serve the new one) */
+		struct stat ps, fs;
+		if (!stat(zxn_image, &ps) && !fstat(img_fd_zxn, &fs) && ps.st_ino == fs.st_ino &&
+		    ps.st_dev == fs.st_dev) {
+			img_sectors_zxn = fs.st_size / 512;
+			return 1;
+		}
+		logmsg("m65io: Next image %s replaced or gone: reopening\n", zxn_image);
+		close(img_fd_zxn);
+		img_fd_zxn = -1;
+	}
+	int ro = 0;
+	int fd = open(zxn_image, O_RDWR);
+	if (fd < 0 && (errno == EROFS || errno == EACCES || errno == EPERM)) {
+		fd = open(zxn_image, O_RDONLY);
+		ro = 1;
+	}
+	struct stat zs;
+	if (fd < 0 || fstat(fd, &zs) || !S_ISREG(zs.st_mode)) {
+		logmsg("m65io: Next image %s: %s (no card for core 6)\n", zxn_image,
+		       fd < 0 ? strerror(errno) : "not a regular file");
+		if (fd >= 0)
+			close(fd);
+		return 0;
+	}
+	img_fd_zxn = fd;
+	img_ro_zxn = ro;
+	img_sectors_zxn = zs.st_size / 512;
+	return 1;
+}
+
+/* serve the card that belongs to the running core: core 5 its window / image (or nothing), core 6
+ * its image (or nothing), the cores of shared_card_core() the configured card / image, any other
+ * core nothing.  Called at start, whenever the bridge comes back (force: the bitstream may be
+ * another one, even with the same core id), on SIGUSR1 (force) and once a second (only a changed
+ * core id acts). */
 static void serve_for_core(int core, int force)
 {
 	if (core < 0)                            /* no answer: keep what is served (never guess) */
@@ -1193,6 +1279,8 @@ static void serve_for_core(int core, int force)
 	}
 	int x16 = core == X16_CORE_ID;
 	img_base = 0;
+	own_card = !shared_card_core(core);
+	own_name = x16 ? "the X16 card" : core == ZXN_CORE_ID ? "the Next card" : "the card (none)";
 	if (x16) {
 		uint64_t ws = 0, wl = 0;
 		char why[160];
@@ -1225,12 +1313,27 @@ static void serve_for_core(int core, int force)
 			img_isblk = 0;
 			img_name = img_fd_x16 >= 0 ? x16_image : "none(core5)";
 		}
-	} else {
+	} else if (core == ZXN_CORE_ID) {
+		int ok = zxn_open();
+		img_fd = ok ? img_fd_zxn : img_fd_main;           /* (no card: img_sectors 0) */
+		img_sectors = ok ? img_sectors_zxn : 0;
+		img_ro = ok ? img_ro_zxn : 0;
+		img_isblk = 0;
+		img_name = ok ? zxn_image : "none(core6)";
+	} else if (shared_card_core(core)) {
 		img_fd = img_fd_main;
 		img_sectors = img_sectors_main;
 		img_ro = img_ro_main;
 		img_isblk = img_isblk_main;
 		img_name = img_name_main;
+	} else {
+		/* a core id this daemon does not know: no card (never the shared one) */
+		img_fd = img_fd_main;                              /* (never read or written: 0 sectors) */
+		img_sectors = 0;
+		img_ro = 0;
+		img_isblk = 0;
+		snprintf(img_namebuf, sizeof img_namebuf, "none(core%d: unknown id)", core);
+		img_name = img_namebuf;
 	}
 	served_core = core;
 	memset(pfs, 0, sizeof pfs);              /* nothing cached from the other card / bitstream */
@@ -1334,6 +1437,11 @@ int main(int argc, char **argv)
 	if (x16_part)
 		logmsg("m65io: X16 core: partition %d (type %02x) of %s, else %s\n", x16_part, x16_part_type,
 		       img_name_main, x16_image ? x16_image : "no card");
+	const char *zi = getenv("M65_ZXN_IMAGE");
+	if (zi)
+		zxn_image = *zi ? zi : NULL;
+	pf_cmd18 = getenv("M65IO_NOPF18") == NULL;
+	logmsg("m65io: Next core: image %s; other unknown core ids: no card\n", zxn_image ? zxn_image : "none");
 
 	struct bstat b;
 	link_event();                            /* no write before the link is verified */
