@@ -210,8 +210,8 @@ if shutil.which("ffmpeg"):
         n = urllib.request.urlopen(base + "/frame.png?size=native", timeout=15).read()
         check(png_size(b) == (720, 576), "MEGA65: /frame.png default still 720x576 (got %s)" % (png_size(b),))
         page = urllib.request.urlopen(base + "/", timeout=5).read().decode()
-        check("function fitNative()" in page and "#scr.native{" in page and "Math.floor(Math.min(" in page,
-              "the page fits the Next's picture by integer multiples (fitNative, .native)")
+        check("function fitNative()" in page and "#scr.native{" in page and "function nativeSize(" in page,
+              "the page sizes the Next's picture by its own rule (fitNative, nativeSize, .native)")
     finally:
         p.terminate()
         p.wait()

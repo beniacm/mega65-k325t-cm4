@@ -2078,7 +2078,9 @@ body:not([data-cid="1"]):not([data-cid="2"]) .m65c64,body:not([data-cid="1"]) .m
 #wrap{flex:1;min-height:0;display:flex;justify-content:center;align-items:center}
 #scr{height:100%;aspect-ratio:4/3;max-width:100%;object-fit:fill;image-rendering:auto;background:#111}
 #scr.sharp{image-rendering:pixelated}
-#scr.native{aspect-ratio:auto;max-width:none;max-height:none;object-fit:none;image-rendering:pixelated}
+#scr.native{aspect-ratio:auto;max-width:none;max-height:none;object-fit:fill;image-rendering:pixelated;flex:none}
+/* the Next at 2x / 3x can be larger than the picture area: it scrolls there (the bar stays where it is) */
+#wrap.native{overflow:auto;justify-content:safe center;align-items:safe center}
 #kbd{position:fixed;left:50%;transform:translateX(-50%);bottom:6px;width:min(98vw,900px);display:none;
  background:#101014e0;border:1px solid #444;border-radius:6px;padding:6px;box-sizing:border-box;user-select:none;touch-action:none}
 #kbd .row{display:flex;gap:3px;margin:3px 0}
@@ -2146,6 +2148,8 @@ body:not([data-cid="1"]):not([data-cid="2"]) .m65c64,body:not([data-cid="1"]) .m
  <button id="zhard" title="Hard reset: the core is loaded again (JTAG); the firmware starts">Hard reset</button>
  <button id="z5060" title="50 / 60 Hz (F3); the capture follows">50/60</button>
  <button id="zturbo" title="CPU speed 3.5 / 7 / 14 / 28 MHz (F8)">Turbo</button>
+ <select id="zscale" title="Picture size: the core's 720x576 / 720x480 picture at 1x, 2x, 3x (exact pixels) or as large as the window allows (Fit)">
+  <option value="1">1x</option><option value="2">2x</option><option value="3">3x</option><option value="fit">Fit</option></select>
  </span>
  <button id="bsnd">Sound: off</button>
  <button id="bpix">Pixels: smooth</button>
@@ -2867,17 +2871,29 @@ document.getElementById('ftype').onclick = () => { const t = document.getElement
 let lastseq = -1, stalled = 0;
 function startStream(){ scr.src = '/stream?' + Date.now(); }
 // the Next-compatible core: its picture 1:1 (the capture follows its HDMI timing, 720x576 or 720x480),
-// shown at the largest integer multiple of that size that fits, never stretched to another shape
-const wrapEl = document.getElementById('wrap');
+// shown at 1x / 2x / 3x (exact, nearest neighbour) or Fit (as large as the area allows, aspect kept);
+// default 2x, the choice remembered per browser.  The picture area scrolls when the picture is larger.
+const wrapEl = document.getElementById('wrap'), zscale = document.getElementById('zscale');
+const ZSCALES = ['1', '2', '3', 'fit'];
+let zScale = '2';
+try { const v = localStorage.getItem('zxnscale'); if (ZSCALES.includes(v)) zScale = v; } catch (e) {}
+zscale.value = zScale;
+zscale.onchange = () => { zScale = ZSCALES.includes(zscale.value) ? zscale.value : '2';
+  try { localStorage.setItem('zxnscale', zScale); } catch (e) {} fitNative(); };
+function nativeSize(nw, nh, scale, aw, ah){        // the shown size of an nw x nh picture in an aw x ah area
+  if (scale == 'fit') { const f = Math.min(aw / nw, ah / nh); return [Math.max(1, Math.floor(nw * f)), Math.max(1, Math.floor(nh * f))]; }
+  const k = ZSCALES.includes(scale) ? parseInt(scale) : 2;
+  return [nw * k, nh * k];
+}
 function fitNative(){
   const nw = scr.naturalWidth, nh = scr.naturalHeight;
   if (pageFam != 'zxn' || !nw || !nh) {
-    if (scr.classList.contains('native')) { scr.classList.remove('native'); scr.style.width = scr.style.height = ''; }
+    if (scr.classList.contains('native')) { scr.classList.remove('native'); wrapEl.classList.remove('native'); scr.style.width = scr.style.height = ''; }
     return;
   }
-  const k = Math.max(1, Math.floor(Math.min(wrapEl.clientWidth / nw, wrapEl.clientHeight / nh)));
-  scr.classList.add('native');
-  const w = nw * k + 'px', h = nh * k + 'px';
+  scr.classList.add('native'); wrapEl.classList.add('native');
+  const [sw, sh] = nativeSize(nw, nh, zScale, wrapEl.clientWidth, wrapEl.clientHeight);
+  const w = sw + 'px', h = sh + 'px';
   if (scr.style.width != w || scr.style.height != h) { scr.style.width = w; scr.style.height = h; }
 }
 addEventListener('resize', fitNative);
