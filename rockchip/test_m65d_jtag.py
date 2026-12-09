@@ -122,7 +122,9 @@ for step in json.loads(SCEN):
         trace.append(["bridge", step[1]])
     elif step[0] == "caps":
         r = d.command("caps")
-        trace.append(["caps", sorted(w for w in r.split() if not w.startswith(("corelist=", "jtag=")))])
+        # (zxn= / zxncard= and core 6 in cores=: the Next-compatible core's additions, zxnext branch)
+        trace.append(["caps", sorted(w.replace(",6", "") if w.startswith("cores=") else w for w in r.split()
+                                     if not w.startswith(("corelist=", "jtag=", "zxn=", "zxncard=")))])
     else:
         do(step[1])
         d.core_switching = None
@@ -176,7 +178,7 @@ if ref and new:
             print("   ref: %s\n   new: %s" % (a, b))
     check(len(ref) == len(new) and len(same) == len(ref),
           "flash cores without cores.conf / cable: %d of %d steps identical (replies, monitor lines, IPROG "
-          "frames, caps apart from corelist= / jtag=)" % (len(same), len(ref)))
+          "frames, caps apart from corelist= / jtag= / zxn= / zxncard= / core 6)" % (len(same), len(ref)))
     check(any(t[0] == "core mega65" and t[3] == [[0x60, 0, 0, 0, 0, 0xA5]] for t in new)
           and any(t[0] == "core slot1" and t[2] == ["sffd36c8 00 00 80 00", "sffd36cf 42"] for t in new),
           "control: the scenario really switches (IPROG frame to 0, MEGA65 reconfig to byte address 0x800000)")
