@@ -187,8 +187,11 @@ t = time.time(); r = d.command("mouse 5 3"); run(0.3)
 mp = puts(t, 0x03)
 check(r.startswith("ok") and mp and mp[0][1:5] == bytes([0, 5, 3, 0]),
       "mouse 5 3 -> MOUSE group buttons 0, dx 5, dy 3 (up > 0) (got %s)" % [p.hex() for p in mp])
+t = time.time(); r = d.command("zxn audio_bypass 1"); run(0.1)
+check(r == "ok zxn audio_bypass 1" and puts(t, 0x06) == [bytes([6, 1])], "zxn audio_bypass 1 -> DIAG frame 06 01")
 r = d.command("zxn status")
-check(r.startswith("ok zxn ") and "magic=N" in r and "free=2" in r, "zxn status decodes STATUS (%s)" % r[:60])
+check(r.startswith("ok zxn ") and "magic=N" in r and "free=2" in r and "n_reset=" in r and "n_zero=" in r,
+      "zxn status decodes STATUS incl. the reset counters (%s)" % r[:60])
 c = d.command("caps")
 check("zxn=" in c and "zxncard=" in c, "caps lists zxn and zxncard")
 check(d.command("keys 0 0 0 0 0 0 0 0 0").startswith("err"), "keys (MEGA65 matrix) refused on core 6")

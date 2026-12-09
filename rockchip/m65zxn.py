@@ -48,7 +48,7 @@ class Next:
         self.lost = 0                # frames not taken by the core (mailbox full for 1 s)
 
     def status(self):
-        r = self.br.spi.xfer2([0x01, 0] + [0] * 72)[2:]
+        r = self.br.spi.xfer2([0x01, 0] + [0] * 88)[2:]
         if bytes(r[0:2]) != b"Me" or r[52] != ZXN_CORE_ID:
             return None
         f = r[60]
@@ -57,7 +57,11 @@ class Next:
                 "hz": 60 if f & 0x40 else 50, "hold": f >> 7 & 1, "free": r[61] & 15, "sd_last": r[62],
                 "frames": r[63], "magic": chr(r[64]) if 32 < r[64] < 127 else r[64], "ver": r[65],
                 "vsync": r[66] << 8 | r[67], "video_mode": r[68] >> 3 & 7, "timing": r[68] & 7,
-                "sd_cmds": r[69], "dropped": r[71]}
+                "sd_cmds": r[69], "dropped": r[71],
+                # reset diagnosis (bitstreams since 2026-12-09; older ones read 0): STATUS 72..83, 84
+                "n_lock": r[72] << 8 | r[73], "n_ctrl0": r[74] << 8 | r[75], "n_sw": r[76] << 8 | r[77],
+                "n_hard": r[78] << 8 | r[79], "n_reset": r[80] << 8 | r[81], "n_zero": r[82] << 8 | r[83],
+                "audio_bypass": r[84] & 1}
 
     def _send(self, payloads, timeout=1.0):
         ok = True
@@ -133,6 +137,10 @@ def zxn_command(d, cmd, rest):
             if st is None:
                 return "err zxn: core 6 does not answer"
             return "ok zxn " + " ".join("%s=%s" % kv for kv in st.items()) + " lost=%d" % z.lost
+        if a[0] == "audio_bypass" and len(a) > 1 and a[1] in ("0", "1"):
+            # diagnosis: mailbox DIAG b0 = the official audio path instead of the DC blocker
+            ok = z.put(bytes([0x06, int(a[1])]))
+            return "ok zxn audio_bypass %s" % a[1] if ok else "err zxn audio_bypass: mailbox full"
         if a[0] == "hard_reset":
             # the official board reloads its core from flash; this core has no key for it (F1 has no
             # entry in the default keymap, NMI + 1 needs the membrane): reload the running JTAG core
@@ -143,7 +151,7 @@ def zxn_command(d, cmd, rest):
         if a[0] in zxnkeys.SPECIAL:
             z.queue(zxnkeys.SPECIAL[a[0]], gap=zxnkeys.STEP_S)
             return "ok zxn %s" % a[0]
-        return "err zxn status | hard_reset | " + " | ".join(sorted(zxnkeys.SPECIAL))
+        return "err zxn status | hard_reset | audio_bypass 0|1 | " + " | ".join(sorted(zxnkeys.SPECIAL))
     if cmd in ("type", "typecase"):
         strokes, skipped = zxnkeys.text_strokes(rest.replace("\\n", "\n"))
         z.queue_strokes(strokes)
