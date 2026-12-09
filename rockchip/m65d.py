@@ -29,9 +29,18 @@ Control: TCP port 4511, one text command per line, reply "ok ..."/"err ...":
     key <NAME> [ms]            tap one key (RETURN, SPACE, F1, RUNSTOP, ...)
     keys <c0> .. <c8>          raw matrix state, 9 hex bytes (bit = row, 1 = down)
     joy <a> <b>                joystick bits (b0 up b1 down b2 left b3 right b4 fire)
-    core [mega65|slot1|c64|amiga|toggle]   show / switch the FPGA core (flash slot 0 / 1; slot 1
+    core [mega65|slot1|c64|amiga|toggle|NAME]   show / switch the FPGA core (flash slot 0 / 1; slot 1
                                holds the C64 or the Amiga core: M65_SLOT1=c64|amiga in m65d.env,
-                               default c64); USB keyboard: Ctrl+Alt+F1 / F2 / F12, Ctrl+Alt+Del = reset
+                               default c64); USB keyboard: Ctrl+Alt+F1 / F2 / F12, Ctrl+Alt+Del = reset.
+                               NAME: a core of the registry (cores.conf, m65cores.py); a JTAG core's
+                               bitstream is loaded over the cable on the module's USB port (m65jtag.py,
+                               a child process); meanwhile nothing goes to the FPGA and every other
+                               command answers "err busy" (core / cores / caps / inputs / keylog /
+                               latency answer; a core request is queued).  Leaving a JTAG core whose
+                               bitstream has no IPROG (core ids other than 1..5), or an
+                               unconfigured FPGA: JPROGRAM over the cable, the FPGA loads flash slot 0
+    cores                      the registry, the running core, a JTAG load in progress and the last
+                               result, as JSON (read by the viewer)
     mouse <dx> <dy> [btn]      move the mouse (1351 on port 2 / Amiga mouse on port 1; counts,
                                dy>0 = up; btn b0 L b1 R b2 M)
     mouse off                  no mouse (POTs read $FF)
@@ -87,6 +96,7 @@ import time
 import traceback
 
 
+import m65cores                     # the core registry (cores.conf): flash slots and JTAG bitstreams
 import m65input
 import m65x16                       # x16-k325t: the X16 core (core id 5)
 try:
@@ -243,6 +253,31 @@ KBDMAP_VIEWS = ("pc", "mega65")     # the renderer's pictures (m65kbdmap.py --vi
 # kernel decides (it drives the pads; only a reboot changes it); M65_HDMI in m65d.env is what
 # setup_rockchip.sh install applied to the boot configuration.
 DRM_DIR = "/sys/class/drm"
+
+# ---- JTAG cores (README "Cores loaded over JTAG from the module"): m65jtag.py runs as a child; its
+# stdout lines ("progress N", "result ok|fail ...") are followed in the main loop
+JTAG_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "m65jtag.py")
+JTAG_RATE0 = 210000.0       # bytes/s until a load was timed (cable at full USB speed: 0.21 MB/s)
+JTAG_TIMEOUT_MIN = 120.0    # a load running longer than max(this, 3x its estimate) is killed
+JTAG_IPROG_CORES = (1, 2, 3, 4, 5)  # left as before (IPROG / the MEGA65's reconfig); others: JPROGRAM
+# while a load runs (the FPGA has no bridge): the commands that still answer
+JTAG_OK_CMDS = ("core", "cores", "caps", "inputs", "keylog", "latency")
+USB_DEVICES = "/sys/bus/usb/devices"
+
+
+def cable_present(root=None):
+    """the Platform Cable USB (vendor 03fd) on the module's USB bus (sysfs only, no USB traffic)"""
+    root = root or USB_DEVICES
+    try:
+        for d in os.listdir(root):
+            try:
+                if open(os.path.join(root, d, "idVendor")).read().strip() == "03fd":
+                    return True
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return False
 CAP_VALID, CAP_LINUX_PICTURE = 0x80, 0x01      # STATUS byte 51
 
 
@@ -711,6 +746,11 @@ class Daemon:
     hdmi = "fpga"               # where the module's picture goes (hdmi_mode(); class default: tests)
     hdmi_cfg = ""               # M65_HDMI as configured
     core_cap = 0                # STATUS 51 of the running core, as last read
+    reg = None                  # the core registry (m65cores.Registry, made on first use)
+    jtag = None                 # a JTAG load in progress: dict (name, entry, proc, t0, est, pct, ...)
+    jtag_loaded = None          # (name, id) of the JTAG core whose bitstream runs now
+    jtag_last = None            # the last load's outcome (dict) for `cores` / the viewer
+    jtag_rate = None            # bytes/s of the last timed load (estimates)
 
     CORE_IDS = {"mega65": 1, "c64": 2, "amiga": 3, "x16": 5}
     CORE_NAMES = {1: "mega65", 2: "c64", 3: "amiga", 4: "vixen32", 5: "x16"}
@@ -747,6 +787,8 @@ class Daemon:
         if self.hdmi == "own":
             return set()
         cores = set(self.LINUX_PICTURE_CORES)
+        if self.jtag:                           # (no bridge while the FPGA is configured)
+            return cores
         core, cap = self.br.core_caps()
         if core is not None and cap & CAP_VALID:
             (cores.add if cap & CAP_LINUX_PICTURE else cores.discard)(core)
@@ -768,6 +810,165 @@ class Daemon:
         """name of the core in flash slot 1 (M65_SLOT1 in m65d.env)"""
         n = os.environ.get("M65_SLOT1", "c64").strip().lower()
         return n if n in ("c64", "amiga", "x16") else "c64"
+
+    # ---- the core registry and JTAG cores
+    def registry(self):
+        if self.reg is None:
+            self.reg = m65cores.Registry(slot1=lambda: self.slot1, log=lambda m: print(m, flush=True))
+        return self.reg
+
+    def core_name(self, c):
+        """the name of a core id: the fixed names first (1..5), else the registry's first core with it"""
+        if c in self.CORE_NAMES:
+            return self.CORE_NAMES[c]
+        k = next((k for k in self.registry().refresh() if k.id == c), None)
+        return k.name if k else c
+
+    def jtag_estimate(self, entry):
+        """seconds a load of this registry entry should take (None entry: JPROGRAM alone)"""
+        if entry is None:
+            return 3.0
+        try:
+            size = os.path.getsize(entry.where)
+        except OSError:
+            return None
+        return round(size / (self.jtag_rate or JTAG_RATE0) + 1.5, 1)
+
+    def jtag_start(self, entry, then=None):
+        """start m65jtag.py: load entry's bitstream (entry None: JPROGRAM alone, flash slot 0 loads;
+        then = the core to switch to once the MEGA65 runs, via via_mega65)"""
+        name = entry.name if entry else "mega65"
+        if entry is not None and not os.path.isfile(entry.where):
+            return "err core %s: %s is missing" % (name, entry.where)
+        if not cable_present():
+            return "err core %s: no JTAG cable on the module's USB ports" % name
+        args = [sys.executable, "-B", JTAG_SCRIPT]
+        args += (["load", entry.where, "--expect-core", str(entry.id)] if entry
+                 else ["reboot", "--expect-core", "1"])
+
+        def child():                            # ordinary scheduling (m65d runs SCHED_FIFO)
+            try:
+                os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
+            except (AttributeError, OSError):
+                pass
+        try:
+            p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=child)
+        except OSError as e:
+            return "err core %s: %s" % (name, e)
+        os.set_blocking(p.stdout.fileno(), False)
+        self.kbdmap_close("JTAG load")
+        if self.inp.linux_focus and self.hdmi == "fpga":
+            self.inp.set_linux_focus(False)
+        self.lx_drop("JTAG load", flush=True)
+        est = self.jtag_estimate(entry)
+        self.jtag = {"name": name, "entry": entry, "proc": p, "t0": time.time(), "est": est, "pct": 0,
+                     "buf": b"", "result": "", "then": then, "kind": "load" if entry else "reboot"}
+        self.via_mega65 = None
+        self.core_switching = None
+        self.jtag_loaded = None
+        self.core = None                        # the new core takes the full "core appeared" path
+        print("m65d: JTAG %s %s (pid %d, about %.0f s)" % (
+            "load of" if entry else "reboot (JPROGRAM) to flash slot 0 for", entry.src if entry else name,
+            p.pid, est or 0), flush=True)
+        return "ok loading %s over JTAG (about %.0f s)" % (name, est or 0)
+
+    def jtag_busy(self):
+        j = self.jtag
+        return "err busy: JTAG %s of %s, %.0f s of about %.0f s" % (
+            j["kind"], j["name"], time.time() - j["t0"], j["est"] or 0)
+
+    def jtag_step(self, now):
+        """follow the loader's output; when it has ended: the outcome, the core check, the queue"""
+        j = self.jtag
+        try:
+            while True:
+                d = j["proc"].stdout.read(4096)
+                if not d:
+                    break
+                j["buf"] += d
+        except (BlockingIOError, OSError, ValueError):
+            pass
+        while b"\n" in j["buf"]:
+            line, j["buf"] = j["buf"].split(b"\n", 1)
+            line = line.decode("utf-8", "replace").strip()
+            if line.startswith("progress "):
+                try:
+                    j["pct"] = int(line.split()[1])
+                except (IndexError, ValueError):
+                    pass
+                continue
+            if line.startswith("result "):
+                j["result"] = line
+            if line:
+                print("m65d: jtag: " + line, flush=True)
+        rc = j["proc"].poll()
+        limit = max(JTAG_TIMEOUT_MIN, 3 * (j["est"] or 0))
+        if rc is None and now - j["t0"] > limit:
+            print("m65d: JTAG %s of %s: no end after %.0f s, stopped" % (j["kind"], j["name"], limit),
+                  flush=True)
+            j["proc"].kill()
+            rc = j["proc"].wait()
+            j["result"] = j["result"] or "result fail why=timeout"
+        if rc is None:
+            return
+        try:
+            j["proc"].stdout.close()
+        except OSError:
+            pass
+        secs = now - j["t0"]
+        ok = rc == 0
+        r = j["result"]
+        fields = dict(kv.split("=", 1) for kv in r.split()[2:] if "=" in kv)
+        self.jtag_last = {"name": j["name"], "kind": j["kind"], "ok": ok, "rc": rc, "seconds": round(secs, 1),
+                          "why": fields.get("why", ""), "recovered": fields.get("recovered") == "1",
+                          "at": round(now, 1)}
+        e = j["entry"]
+        if ok and e is not None:
+            self.jtag_loaded = (e.name, e.id)
+            try:
+                if float(fields.get("data_seconds", 0)) > 1:
+                    self.jtag_rate = os.path.getsize(e.where) / float(fields["data_seconds"])
+            except (OSError, ValueError):
+                pass
+        print("m65d: JTAG %s of %s %s after %.1f s (exit %d%s)" % (
+            j["kind"], j["name"], "done" if ok else "FAILED", secs, rc,
+            ", the FPGA reloaded flash slot 0" if self.jtag_last["recovered"] else ""), flush=True)
+        self.jtag = None
+        self.sent = None                        # the INPUT register starts at zero in the new core
+        self.input_dirty = True
+        self.resend_at = now + 1.0
+        self.next_core_check = now              # read the core id at once
+        if ok and j["then"] and j["then"] != "mega65":
+            self.via_mega65 = (j["then"], now + 30.0)   # the second half: from the MEGA65 to slot 1
+        q, self.core_queued = getattr(self, "core_queued", None), None
+        if q:
+            print("m65d: queued " + self.switch_core(q), flush=True)
+
+    def cores_json(self):
+        import json as _json
+        reg = self.registry()
+        cores = []
+        for k in reg.refresh():
+            c = {"name": k.name, "id": k.id, "source": k.source, "title": k.title}
+            if k.jtag:
+                c["file"] = os.path.basename(k.where)
+                c["present"] = os.path.isfile(k.where)
+                c["estimate"] = self.jtag_estimate(k)
+            else:
+                c["slot"] = k.where
+            cores.append(c)
+        out = {"cores": cores, "slot1": self.slot1, "cable": cable_present(), "problems": reg.problems,
+               "jtag_loaded": self.jtag_loaded[0] if self.jtag_loaded else None, "last": self.jtag_last}
+        j = self.jtag
+        if j:
+            out["running"] = None
+            out["loading"] = {"name": j["name"], "kind": j["kind"], "elapsed": round(time.time() - j["t0"], 1),
+                              "estimate": j["est"], "progress": j["pct"]}
+        else:
+            c = self.br.core_id()
+            out["running"] = self.core_name(c) if c is not None else None
+            out["loading"] = None
+        return "ok " + _json.dumps(out, separators=(",", ":"))
 
     def monitor(self, line, wait=True):
         with socket.create_connection(("127.0.0.1", self.args.mon_port), timeout=2) as s:
@@ -960,6 +1161,11 @@ class Daemon:
         """a core switch; while one is in progress the latest request is queued and applied when it
         has finished (never accepted and dropped: 2026-12-04, a `core slot1` 0.5 s after `core
         mega65` found the old core still answering, said "already" and was lost)"""
+        if self.jtag:
+            self.core_queued = target
+            print("m65d: core %s queued (JTAG %s of %s in progress)" % (target, self.jtag["kind"],
+                                                                         self.jtag["name"]), flush=True)
+            return "ok queued %s (JTAG %s of %s in progress)" % (target, self.jtag["kind"], self.jtag["name"])
         sw = getattr(self, "core_switching", None)
         if sw and time.time() < sw[1]:
             self.core_queued = target
@@ -987,21 +1193,33 @@ class Daemon:
                 print("m65d: queued " + self.switch_core(q), flush=True)
 
     def switch_core_now(self, target):
+        entry = self.registry().get(target) if target not in ("toggle", "slot1") else None
+        if entry is not None and entry.jtag:
+            return self.jtag_start(entry)       # a JTAG core: its bitstream over the cable
         cur = self.br.core_id()
-        if cur is None:
-            return "err no bridge answer"
+        jt = self.jtag_loaded if cur is not None and self.jtag_loaded and self.jtag_loaded[1] == cur else None
+        if cur is None or cur not in JTAG_IPROG_CORES:
+            # no bridge (an unconfigured FPGA) or a JTAG core without the bridge's IPROG: JPROGRAM over
+            # the cable makes the FPGA load flash slot 0; a slot-1 core follows via the MEGA65
+            t = {"toggle": "mega65", "slot1": self.slot1}.get(target, target)
+            if t in self.CORE_IDS and t in ("mega65", self.slot1) and cable_present():
+                return self.jtag_start(None, then=t)
+            if cur is None:
+                return "err no bridge answer"
         names = self.CORE_NAMES
         if target == "toggle":
             target = "slot1" if cur == 1 else "mega65"
         if target == "slot1":
             target = self.slot1
         if target not in self.CORE_IDS:
-            return "err core mega65|slot1|c64|amiga|x16|toggle"
+            extra = "".join("|" + k.name for k in self.registry().jtag_cores())
+            return "err core mega65|slot1|c64|amiga|x16|toggle" + extra
         if target != "mega65" and target != self.slot1:
             return "err flash slot 1 holds the %s core (M65_SLOT1 in m65d.env)" % self.slot1
         want, addr = self.CORE_IDS[target], (0x000000 if target == "mega65" else 0x800000)
-        if want == cur:
+        if want == cur and not jt:              # (a JTAG build with the same id: reload the flash one)
             return "ok already %s" % target
+        self.jtag_loaded = None
         if cur == 1 or addr == 0:
             print("m65d: core %s -> %s (flash 0x%06x)" % (names.get(cur, cur), target, addr), flush=True)
         self.via_mega65 = None
@@ -1067,6 +1285,9 @@ class Daemon:
         if act in ("kbdmap", "kbdmap off"):     # Ctrl+Alt+K / the key that closes the map
             r = self.kbdmap("toggle" if act == "kbdmap" else "off")
             print("m65d: " + r, flush=True)
+            return
+        if self.jtag and not (act.startswith("core ") or act == "poweroff"):
+            print("m65d: hotkey %s ignored: %s" % (act, self.jtag_busy()[4:]), flush=True)
             return
         self.kbdmap_close("hotkey " + act)      # any other hotkey: the map goes first
         if act == "poweroff":
@@ -1401,6 +1622,10 @@ class Daemon:
             return "ok"
         cmd, rest = p[0].lower(), (p[1] if len(p) > 1 else "")
         a = rest.split()
+        if self.jtag and cmd not in JTAG_OK_CMDS:
+            return self.jtag_busy()
+        if cmd == "cores":
+            return self.cores_json()
         if cmd == "caps":
             # what this daemon supports (the browser viewer hides the rest)
             return "ok caps " + " ".join([
@@ -1412,7 +1637,7 @@ class Daemon:
                 "x16prg=%d" % self.x16_feature("prg"), "x16keys=type,key,keys,pckeys", "pckeys=5",
                 "x16nmi=%d" % self.x16_feature("nmi"), "x16pads=1",
                 "x16nvram=1", "x16peek=%d" % self.x16_feature("peek"), "x16state=1", "x16keylog=1",
-                "x16cardpath=rest"])
+                "x16cardpath=rest", "corelist=1", "jtag=" + ("cable" if cable_present() else "nocable")])
         if cmd == "x16peek":
             # x16peek ADDR [N]: N (1..256, default 1) bytes of low RAM from ADDR (hex: $037B, 0x037B,
             # 037B), read from the core's shadow of low RAM: the machine is not touched
@@ -1528,8 +1753,13 @@ class Daemon:
                                            " ".join("%02x" % c for c in self.inp.matrix()))
         if cmd == "core":
             if not a:
+                if self.jtag:                   # the FPGA is being configured: no bridge to ask
+                    return "ok core=None slot1=%s loading=%s" % (self.slot1, self.jtag["name"])
                 c = self.br.core_id()
-                return "ok core=%s slot1=%s" % (self.CORE_NAMES.get(c, c), self.slot1)
+                r = "ok core=%s slot1=%s" % (self.core_name(c), self.slot1)
+                if c is not None and self.jtag_loaded and self.jtag_loaded[1] == c:
+                    r += " jtag=" + self.jtag_loaded[0]
+                return r
             return self.switch_core(a[0].lower())
         if cmd == "hold_reset":
             self.ctrl = (self.ctrl | 1) if a and a[0] == "1" else (self.ctrl & ~1)
@@ -1672,6 +1902,54 @@ class Daemon:
             return "ok %d keys" % len(text)
         return "err unknown command"
 
+    def step_loading(self, now):
+        """while the FPGA is configured over JTAG: USB input is read (hotkeys: core requests are queued),
+        nothing goes to the FPGA, control commands are answered"""
+        while self.inp.actions:
+            self.system_action(self.inp.actions.pop(0))
+        changed, wait = self.inp.maintain(time.monotonic())
+        if changed:
+            self.input_dirty = True
+        evfds = self.inp.fds()
+        out = self.jtag["proc"].stdout
+        socks = [self.ctl_srv] + list(self.ctl_clients) + evfds + [out]
+        r, _, _ = select.select(socks, [], [], min(wait, 0.1))
+        for s in r:
+            if s is out:
+                continue                          # read by jtag_step
+            if isinstance(s, int):
+                if self.inp.handle(s):
+                    self.input_dirty = True
+                continue
+            self.serve_ctl(s)
+
+    def serve_ctl(self, s):
+        """the listening socket or one control client is readable"""
+        if s is self.ctl_srv:
+            c, _ = s.accept()
+            self.ctl_clients[c] = b""
+            return
+        try:
+            d = s.recv(4096)
+        except OSError:
+            d = b""
+        if not d:
+            del self.ctl_clients[s]
+            s.close()
+            return
+        buf = self.ctl_clients[s] + d
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            try:
+                reply = self.command(line.decode("utf-8", "replace"))
+            except Exception as e:  # keep serving
+                reply = "err %s" % e
+            try:
+                s.sendall((reply + "\n").encode())
+            except OSError:
+                pass
+        self.ctl_clients[s] = buf
+
     # ---- main loop
     def loop(self):
         while True:
@@ -1684,6 +1962,11 @@ class Daemon:
 
     def step(self):
         now = time.time()
+        if self.jtag:
+            self.jtag_step(now)
+        if self.jtag:
+            self.step_loading(now)
+            return
         if self.reset_until and now >= self.reset_until:
             self.ctrl &= ~1
             self.input_dirty = True
@@ -1765,30 +2048,9 @@ class Daemon:
                 if self.inp.handle(s):
                     self.input_dirty = True
                 continue
-            if s is self.ctl_srv:
-                c, _ = s.accept()
-                self.ctl_clients[c] = b""
-                continue
-            try:
-                d = s.recv(4096)
-            except OSError:
-                d = b""
-            if not d:
-                del self.ctl_clients[s]
-                s.close()
-                continue
-            buf = self.ctl_clients[s] + d
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                try:
-                    reply = self.command(line.decode("utf-8", "replace"))
-                except Exception as e:  # keep serving
-                    reply = "err %s" % e
-                try:
-                    s.sendall((reply + "\n").encode())
-                except OSError:
-                    pass
-            self.ctl_clients[s] = buf
+            if self.jtag and s is self.jtag["proc"].stdout:
+                continue                          # (a load started by a command in this round)
+            self.serve_ctl(s)
 
 
 def main():
