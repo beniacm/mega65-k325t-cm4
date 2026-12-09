@@ -50,6 +50,8 @@ class FakeSpi:
                 r[2 + 61] = 2
                 r[2 + 64] = ord("N") if bridge["core"] == 6 else ord("X") if bridge["core"] == 5 else 0
                 r[2 + 65] = 1 if bridge["core"] == 6 else 6 if bridge["core"] == 5 else 0
+                if len(r) > 2 + 84:
+                    r[2 + 84] = 0x02
             elif len(r) > 2 + 52:
                 r[2 + 52] = bridge["core"]
         return r
@@ -192,6 +194,7 @@ check(r == "ok zxn audio_bypass 1" and puts(t, 0x06) == [bytes([6, 1])], "zxn au
 r = d.command("zxn status")
 check(r.startswith("ok zxn ") and "magic=N" in r and "free=2" in r and "n_reset=" in r and "n_zero=" in r,
       "zxn status decodes STATUS incl. the reset counters (%s)" % r[:60])
+check("clk3m5_adv=1" in r and "audio_bypass=0" in r, "zxn status: STATUS 84 b1 = clk3m5_adv, b0 = audio_bypass")
 c = d.command("caps")
 check("zxn=" in c and "zxncard=" in c, "caps lists zxn and zxncard")
 check(d.command("keys 0 0 0 0 0 0 0 0 0").startswith("err"), "keys (MEGA65 matrix) refused on core 6")

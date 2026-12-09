@@ -61,7 +61,7 @@ class Next:
                 # reset diagnosis (bitstreams since 2026-12-09; older ones read 0): STATUS 72..83, 84
                 "n_lock": r[72] << 8 | r[73], "n_ctrl0": r[74] << 8 | r[75], "n_sw": r[76] << 8 | r[77],
                 "n_hard": r[78] << 8 | r[79], "n_reset": r[80] << 8 | r[81], "n_zero": r[82] << 8 | r[83],
-                "audio_bypass": r[84] & 1}
+                "audio_bypass": r[84] & 1, "clk3m5_adv": r[84] >> 1 & 1}
 
     def _send(self, payloads, timeout=1.0):
         ok = True
