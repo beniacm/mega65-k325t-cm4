@@ -7,7 +7,8 @@
  *   T1 core 6 reads its image file           T2 core 6 writes land in its image (acked)
  *   T3 core 6 write past the image end: refused with SD_WNAK, nothing written
  *   T4 core 6 read past the end: read error  T5 core 6 without an image: no card
- *   T6 an unknown core id (9): no card -- reads 0x13, writes neither acked nor written nor NAKed
+ *   T6 an unknown core id (9): no card -- reads 0x13, writes neither acked nor written nor NAKed; the
+ *      refusal is counted (nocard_starts / nocard_rd / nocard_wr in the stats)
  *   T7 core 1 (MEGA65): the shared card, read + write; a write past its end acked and dropped
  *   T8 core 5 (X16) with M65_X16_IMAGE: its image, unchanged
  *   T9 core 6, CMD18 block requests: the read-ahead sends SD_PREF (M65IO_NOPF18: none)
@@ -205,6 +206,7 @@ int main(int argc, char **argv)
 	CHECK(br.errs == 1 && br.puts == 0, "T4 core 6 read past the end: read error (errs %d puts %d)", br.errs, br.puts);
 
 	/* T6 an unknown core id: no card */
+	unsigned long ns0 = st.nocard_starts, nr0 = st.nocard_rd, nw0 = st.nocard_wr;
 	use_core(9, 0, 0);
 	b = rd_req(0, 5, 17);
 	serve_sd(&b);
@@ -222,6 +224,9 @@ int main(int argc, char **argv)
 		CHECK(br.acks == 0 && br.naks == 0 && !memcmp(before, m, 512),
 		      "T6 unknown core: write not acked, not NAKed, shared card unchanged (acks %d naks %d)", br.acks, br.naks);
 	}
+	CHECK(st.nocard_starts == ns0 + 1 && st.nocard_rd == nr0 + 1 && st.nocard_wr == nw0 + 1,
+	      "T6 unknown core: refusal visible in the stats (nocard_starts +%lu, nocard_rd +%lu, nocard_wr +%lu)",
+	      st.nocard_starts - ns0, st.nocard_rd - nr0, st.nocard_wr - nw0);
 
 	/* T7 core 1: the shared card */
 	use_core(1, 0, 0);

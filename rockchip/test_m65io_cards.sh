@@ -7,6 +7,7 @@
 #   no_nak6    no SD_WNAK on core 6
 #   no_pf18    CMD18 block requests do not feed the read-ahead
 #   pf18_all   CMD18 feeds the read-ahead on every core (not only core 6)
+#   silent     the no-card refusal is not counted (the stats would not show it)
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=${1:?work dir}
@@ -38,4 +39,7 @@ run no_pf18 "$W/c_no_pf18.c" FAIL
 sed 's/(rc == 18 \&\& pf_cmd18 \&\& served_core == ZXN_CORE_ID)/(rc == 18 \&\& pf_cmd18)/' "$HERE/m65io.c" > "$W/c_pf18_all.c"
 cmp -s "$HERE/m65io.c" "$W/c_pf18_all.c" && { echo "pf18_all: sed did not apply"; rc=1; }
 run pf18_all "$W/c_pf18_all.c" FAIL
+sed 's/^\t\tst.nocard_starts++;$/\t\t;/' "$HERE/m65io.c" > "$W/c_silent.c"
+cmp -s "$HERE/m65io.c" "$W/c_silent.c" && { echo "silent: sed did not apply"; rc=1; }
+run silent "$W/c_silent.c" FAIL
 exit $rc

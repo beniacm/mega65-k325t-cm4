@@ -187,6 +187,9 @@ static struct {
 	unsigned long st_insane, wr_refused, wr_wait, wr_unconf, wr_dmis, wr_implaus, wr_stale, rd_unconf,
 		inval_retry;
 	unsigned long io_err, wr_err, wr_nak;   /* device read errors (rd and read-ahead); writes refused: ro / error */
+	/* no card for the running core (an unknown core id, or core 5 / 6 without its card): bitstream
+	 * starts served nothing, reads answered "out of range", writes refused */
+	unsigned long nocard_starts, nocard_rd, nocard_wr;
 } st;
 static uint8_t m65_mac[6];
 static int m65_mac_known;
@@ -839,6 +842,8 @@ static int serve_write(const struct bstat *b)
 	} else if (own_card) {
 		/* cores 5 / 6 / unknown: nothing exists outside their own card -- refused like an I/O error
 		 * (never acked: the core times out and reports a write error), never written anywhere */
+		if (!img_sectors)
+			st.nocard_wr++;
 		char what[64];
 		snprintf(what, sizeof what, "write outside %s", own_name);
 		io_note(what, b->lba, EINVAL);
@@ -884,6 +889,8 @@ static int serve_sd(const struct bstat *b)
 			tx[0] = 0x13;
 			xfer(tx, rx, 1);
 			st.rd_err++;
+			if (!img_sectors)
+				st.nocard_rd++;
 			return 1;
 		}
 		tx[0] = 0x10;
@@ -1098,7 +1105,7 @@ static void write_stats(const char *path, const struct bstat *b)
 		"st_insane=%lu wr_refused=%lu wr_wait=%lu wr_unconf=%lu wr_dmis=%lu wr_implaus=%lu "
 		"wr_stale=%lu rd_unconf=%lu inval_retry=%lu link_run=%lu link_verified=%d "
 		"img=%s img_sectors=%llu img_ro=%d io_err=%lu wr_err=%lu wr_nak=%lu x16_ifver=%d zxn_ifver=%d "
-		"core=%d\n",
+		"core=%d nocard_starts=%lu nocard_rd=%lu nocard_wr=%lu\n",
 		st.rd, st.wr, st.rd_err, st.wr_drop, st.mon_in, st.mon_out,
 		st.bridge_down, st.polls, spi_hz, b->ver, b->flags, b->seq, b->lba,
 		st.eth_out, st.eth_in, st.eth_badfcs, st.eth_big, st.eth_fpga_drops,
@@ -1107,7 +1114,7 @@ static void write_stats(const char *path, const struct bstat *b)
 		st.st_insane, st.wr_refused, st.wr_wait, st.wr_unconf, st.wr_dmis, st.wr_implaus,
 		st.wr_stale, st.rd_unconf, st.inval_retry, good_run, link_verified(),
 		img_name, (unsigned long long)img_sectors, ro, st.io_err, st.wr_err, st.wr_nak, x16_ifver,
-		zxn_ifver, served_core);
+		zxn_ifver, served_core, st.nocard_starts, st.nocard_rd, st.nocard_wr);
 	fclose(f);
 	rename(tmp, path);
 }
@@ -1341,6 +1348,13 @@ static void serve_for_core(int core, int force)
 	inval_pending = pf_on;
 	prot_load();
 	logmsg("m65io: core %d: serving %s (%llu sectors)\n", core, img_name, (unsigned long long)img_sectors);
+	if (!img_sectors && own_card) {
+		st.nocard_starts++;
+		logmsg("m65io: core %d gets NO card (%s): reads answered out of range, writes refused "
+		       "(nocard_starts=%lu)\n", core, shared_card_core(core) || core == X16_CORE_ID ||
+		       core == ZXN_CORE_ID ? "its own card is missing" : "core id unknown to m65io",
+		       st.nocard_starts);
+	}
 }
 
 int main(int argc, char **argv)
