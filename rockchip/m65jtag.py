@@ -9,13 +9,18 @@ Xilinx Platform Cable USB II (or a clone of it) on the module's USB port.
                                      configuration is NOT touched (the running core keeps running)
   m65jtag.py load FILE.bit [--expect-core ID] [--bridge-timeout S] [--speed HZ]
                                      SRAM configuration, then the success rule below
+  m65jtag.py reboot [--expect-core 1]  JPROGRAM alone: the FPGA clears its configuration and loads
+                                     flash slot 0 by itself (master SPI mode), as at power-on; the
+                                     way back from a core without the bridge's IPROG, or from an
+                                     unconfigured FPGA.  Success = DONE (+ the bridge, as for load)
 
 Success of `load` = all of: the file passes `check` before JPROGRAM; the chain is one XC7K325T;
 after JSTART the IR capture shows DONE = 1; the STAT register shows DONE and neither CRC_ERROR nor
 ID_ERROR; and with --expect-core the bridge (rk_bridge, /dev/spidev3.0) answers STATUS with 'Me'
 and that core id (byte 52) within --bridge-timeout seconds.  Exit codes: 0 ok, 2 usage, 3 file
 refused, 4 no cable / tool problem (FPGA untouched), 5 configuration failed (DONE low, CRC / ID
-error: the FPGA is unconfigured), 6 busy (another m65jtag runs), 7 timeout, 8 configured but the
+error; the loader then sends JPROGRAM alone, so the FPGA loads flash slot 0 by itself: "recovered=1"
+in the result line, unless --no-recover), 6 busy (another m65jtag runs), 7 timeout, 8 configured but the
 bridge did not answer as expected.  Output: "m65jtag: ..." lines, "progress N" (percent) during the
 load, and a last line "result ok|fail ..." with the figures.  One run at a time (flock on
 /run/m65/jtag.lock).
@@ -502,6 +507,22 @@ def program(jt, data, progress=None, init_timeout=2.0):
     return cap, read_stat(jt)
 
 
+def reboot(jt, timeout=15.0):
+    """JPROGRAM only (no CFG_IN): the FPGA reconfigures itself from the flash (slot 0, master SPI);
+    returns (IR capture, STAT) once DONE is up or the timeout has passed"""
+    jt.reset()
+    jt.ir(IR_JPROGRAM)
+    jt.reset()
+    t0 = time.time()
+    while True:
+        time.sleep(0.2)
+        cap = jt.ir(IR_BYPASS)
+        jt.reset()
+        if cap & CAP_DONE or time.time() - t0 > timeout:
+            break
+    return cap, read_stat(jt)
+
+
 # ---------------------------------------------------------------- the bridge after a load
 def bridge_core(timeout, hz=10000000, expect=None):
     """poll rk_bridge STATUS until it answers 'Me' (and core id `expect`); returns the core id or None"""
@@ -614,7 +635,9 @@ def cmd_load(args, cable_factory, bridge=bridge_core):
         t2 = time.time()
     except (UsbError, RuntimeError) as e:
         log("%s: %s" % ("FAILED during configuration" if stage == "program" else "cable", e))
-        result(False, why=stage, detail="'%s'" % e, seconds="%.1f" % (time.time() - t0))
+        c.close()
+        extra = recover(args, cable_factory, bridge) if stage == "program" else {}
+        result(False, why=stage, detail="'%s'" % e, seconds="%.1f" % (time.time() - t0), **extra)
         return EXIT_FAILED if stage == "program" else EXIT_CABLE
     finally:
         c.close()
@@ -625,6 +648,7 @@ def cmd_load(args, cable_factory, bridge=bridge_core):
     figs = dict(seconds="%.1f" % (t2 - t0), data_seconds="%.1f" % (t2 - t1), done=int(done),
                 stat="0x%08x" % st)
     if not good:
+        figs.update(recover(args, cable_factory, bridge))
         result(False, why="not_configured", **figs)
         return EXIT_FAILED
     if args.expect_core is not None:
@@ -637,6 +661,65 @@ def cmd_load(args, cable_factory, bridge=bridge_core):
             return EXIT_BRIDGE
         figs["core"] = core
         log("bridge answers: core id %d" % core)
+    result(True, **figs)
+    return EXIT_OK
+
+
+def recover(args, cable_factory, bridge):
+    """after a failed load the FPGA is unconfigured (no bridge, no picture): JPROGRAM makes it load flash
+    slot 0 (the MEGA65) by itself.  Returns the figures for the result line (recovered=1|0)"""
+    if getattr(args, "no_recover", False):
+        log("left unconfigured (--no-recover)")
+        return {"recovered": 0}
+    log("recovering: JPROGRAM, the FPGA loads flash slot 0")
+    try:
+        c = cable_factory()
+        try:
+            cap, st = reboot(Jtag(c))
+        finally:
+            c.close()
+    except (UsbError, RuntimeError) as e:
+        log("recovery FAILED: %s" % e)
+        return {"recovered": 0}
+    ok = bool(cap & CAP_DONE and st & STAT_DONE and not st & (STAT_CRC_ERROR | STAT_ID_ERROR))
+    core = bridge(args.bridge_timeout, expect=1) if ok else None
+    log("recovery: flash slot 0 %s (STAT %s, bridge core %s)" % ("running" if ok else "NOT configured",
+                                                                    stat_text(st), core))
+    return {"recovered": int(ok and core == 1)}
+
+
+def cmd_reboot(args, cable_factory, bridge=bridge_core):
+    t0 = time.time()
+    c = cable_factory()
+    try:
+        log(cable_info(c))
+        jt = Jtag(c)
+        idc, single = chain_idcodes(jt)
+        if idc & ID_MASK != IDCODE or not single:
+            log("refused: the chain is not one XC7K325T (IDCODE 0x%08x%s)" % (idc, "" if single else " + more"))
+            result(False, why="chain_not_one_xc7k325t", idcode="0x%08x" % idc)
+            return EXIT_CABLE
+        cap, st = reboot(jt)
+    except (UsbError, RuntimeError) as e:
+        log("FAILED: %s" % e)
+        result(False, why="reboot", detail="'%s'" % e, seconds="%.1f" % (time.time() - t0))
+        return EXIT_FAILED
+    finally:
+        c.close()
+    t2 = time.time()
+    done = cap & CAP_DONE != 0
+    log("reboot from flash: IR capture 0x%02x (DONE=%d), STAT %s; %.1f s" % (cap, done, stat_text(st), t2 - t0))
+    figs = dict(seconds="%.1f" % (t2 - t0), done=int(done), stat="0x%08x" % st)
+    if not (done and st & STAT_DONE and not st & (STAT_CRC_ERROR | STAT_ID_ERROR)):
+        result(False, why="not_configured", **figs)
+        return EXIT_FAILED
+    if args.expect_core is not None:
+        core = bridge(args.bridge_timeout, expect=args.expect_core)
+        if core is None:
+            log("configured from flash, but the bridge did not answer with core id %d" % args.expect_core)
+            result(False, why="bridge", **figs)
+            return EXIT_BRIDGE
+        figs["core"] = core
     result(True, **figs)
     return EXIT_OK
 
@@ -656,6 +739,11 @@ def main(argv=None, cable_factory=None, bridge=bridge_core):
     p.add_argument("--bridge-timeout", type=float, default=15.0)
     # test control only: send a truncated file anyway (the FPGA must end up reported as failed)
     p.add_argument("--unchecked-length", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--no-recover", action="store_true",
+                   help="after a failed load leave the FPGA unconfigured (default: JPROGRAM, slot 0 loads)")
+    p = sub.add_parser("reboot", help="JPROGRAM: the FPGA reloads flash slot 0 by itself")
+    p.add_argument("--expect-core", type=int, default=None)
+    p.add_argument("--bridge-timeout", type=float, default=15.0)
     for q in sub.choices.values():
         q.add_argument("--speed", type=int, default=12000000, help="TCK in Hz (12/6/3/1.5/0.75 MHz)")
         q.add_argument("--firmware", default=FW_DEFAULT)
@@ -683,6 +771,8 @@ def main(argv=None, cable_factory=None, bridge=bridge_core):
                     log("cable: %s" % e)
                     result(False, why="cable", detail="'%s'" % e)
                     return EXIT_CABLE
+            if args.cmd == "reboot":
+                return cmd_reboot(args, factory, bridge)
             return cmd_load(args, factory, bridge)
     except BlockingIOError as e:
         log("busy: %s" % e)

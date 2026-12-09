@@ -2,7 +2,7 @@
 # One core per line:  NAME  ID  SOURCE  [TITLE ...]
 #   NAME    a-z, 0-9, _ (starts with a letter, up to 16)
 #   ID      the core id the bitstream's bridge reports (STATUS byte 52): 1 MEGA65, 2 C64, 3 Amiga,
-#           4 VIXEN-32, 5 X16, 6 ZX Spectrum Next, ...
+#           4 VIXEN-32, 5 X16, 6 Next-compatible core, ...
 #   SOURCE  flash:0 / flash:1 (configuration flash slots) or jtag:/root/m65/bit/FILE.bit (loaded into
 #           the FPGA over the JTAG cable on the module's USB port, volatile; rockchip/m65jtag.py)
 #   TITLE   the name the viewer shows (default NAME)
@@ -11,5 +11,5 @@
 #
 #mega65  1  flash:0  MEGA65
 #x16     5  flash:1  X16
-#next    6  jtag:/root/m65/bit/zxnext_k325t_radxacm3.bit  ZX Spectrum Next
+#next    6  jtag:/root/m65/bit/zxnext_k325t_radxacm3.bit  Next-compatible core
 #x16old  5  jtag:/root/m65/bit/x16_k325t_radxacm3_t3h.bit X16 (t3h)

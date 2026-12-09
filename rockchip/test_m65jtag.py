@@ -69,6 +69,8 @@ class FakeFpga:
         self.cfg_bits = []
         self.sr = []
         self.shifts = 0
+        self.flash_pending = False
+        self.from_flash = False
 
     def capture_ir(self):
         return 0x01 | self.init << 4 | self.done << 5
@@ -99,6 +101,9 @@ class FakeFpga:
         self.state = NEXT[self.state][tms]
         if self.state == TLR:
             self.ir = J.IR_IDCODE
+            if self.flash_pending:          # JPROGRAM, then no CFG_IN: master SPI loads flash slot 0
+                self.flash_pending = False
+                self.done, self.from_flash = 1, True
         elif self.state == CIR:
             c = self.capture_ir()
             self.sr = [(c >> i) & 1 for i in range(J.IR_LEN)]
@@ -110,7 +115,10 @@ class FakeFpga:
             self.ir = sum(b << i for i, b in enumerate(self.sr[-J.IR_LEN:]))
             self.irs.append(self.ir)
             if self.ir == J.IR_JPROGRAM:
-                self.done, self.cfg = 0, bytearray()
+                self.done, self.cfg, self.from_flash = 0, bytearray(), False
+                self.flash_pending = True
+            elif self.ir != J.IR_BYPASS:
+                self.flash_pending = False
             if self.ir == J.IR_JSTART and bytes(self.cfg) == self.expect:
                 self.done = 1
         elif self.state == UDR and self.ir == J.IR_CFG_IN:
@@ -252,9 +260,25 @@ check(J.IR_CFG_OUT in f.irs and f.irs.index(J.IR_JPROGRAM) < f.irs.index(J.IR_JS
 trunc = os.path.join(WORK, "trunc.bit")
 bitfile(trunc, truncate=700)
 f = FakeFpga(gdata)
+rc, out = run(["load", trunc, "--expect-core", "5", "--unchecked-length", "--no-recover"], f)
+check(rc == J.EXIT_FAILED and f.done == 0 and "why=not_configured" in out and "done=0" in out
+      and "recovered=0" in out, "truncated data forced through, --no-recover: DONE 0, exit 5, left unconfigured")
+f = FakeFpga(gdata)
 rc, out = run(["load", trunc, "--expect-core", "5", "--unchecked-length"], f)
-check(rc == J.EXIT_FAILED and f.done == 0 and "why=not_configured" in out and "done=0" in out,
-      "truncated data forced through: DONE 0, exit 5, reported not_configured")
+check(rc == J.EXIT_FAILED and f.done == 1 and f.from_flash and "recovered=1" in out,
+      "truncated data forced through: exit 5, then JPROGRAM alone: flash slot 0 runs (recovered=1)")
+f = FakeFpga(gdata)
+rc, out = run(["load", trunc, "--expect-core", "5", "--unchecked-length"], f,
+              bridge=lambda t, expect=None: None)
+check(rc == J.EXIT_FAILED and "recovered=0" in out,
+      "control: recovery whose bridge never answers is not reported as recovered")
+f = FakeFpga(gdata)
+rc, out = run(["load", good, "--expect-core", "5"], f)
+after_load = f.from_flash
+rc2, out2 = run(["reboot", "--expect-core", "1"], f)
+check(rc == 0 and not after_load and rc2 == 0 and f.from_flash and "core=1" in out2,
+      "reboot after a JTAG load: JPROGRAM alone, the flash configuration runs (exit %d)" % rc2)
+check(not FakeFpga(gdata).from_flash, "control: a fresh model is not marked as loaded from flash")
 f = FakeFpga(gdata)
 rc, out = run(["load", good, "--expect-core", "6"], f, bridge=lambda t, expect=None: None)
 check(rc == J.EXIT_BRIDGE and f.done == 1 and "why=bridge" in out,
@@ -280,7 +304,7 @@ cores, probs = R.parse("", "x16")
 check([(c.name, c.id, c.src) for c in cores] == [("mega65", 1, "flash:0"), ("x16", 5, "flash:1")] and not probs,
       "no file: mega65 flash:0 and the M65_SLOT1 core flash:1")
 text = """# comment
-next 6 jtag:/root/m65/bit/zxnext.bit ZX Spectrum Next
+next 6 jtag:/root/m65/bit/zxnext.bit Next-compatible core
 x16  5 flash:1  Commander X16
 x16old 5 jtag:/root/m65/bit/x16_t3h.bit
 c64  2 flash:1
@@ -297,7 +321,7 @@ short 7
 cores, probs = R.parse(text, "x16")
 names = [(c.name, c.id, c.src, c.title) for c in cores]
 check(names == [("mega65", 1, "flash:0", "MEGA65"), ("x16", 5, "flash:1", "Commander X16"),
-                ("next", 6, "jtag:/root/m65/bit/zxnext.bit", "ZX Spectrum Next"),
+                ("next", 6, "jtag:/root/m65/bit/zxnext.bit", "Next-compatible core"),
                 ("x16old", 5, "jtag:/root/m65/bit/x16_t3h.bit", "x16old")],
       "registry: JTAG lines in file order, a flash line gives a title, ids may repeat: %s" % names)
 check(len(probs) == 10, "registry: the 10 bad lines are reported (%d): %s" % (len(probs), probs))
@@ -311,9 +335,9 @@ if os.path.exists(conf):
     os.remove(conf)
 reg = R.Registry(conf, slot1=lambda: "x16")
 check([c.name for c in reg.refresh()] == ["mega65", "x16"], "Registry without the file: the flash cores")
-open(conf, "w").write("next 6 jtag:/root/m65/bit/zxnext.bit ZX Next\n")
+open(conf, "w").write("next 6 jtag:/root/m65/bit/zxnext.bit Next-compatible core\n")
 check(reg.get("next") is not None and reg.get("next").id == 6, "Registry re-reads the file once it appears")
-open(conf, "w").write("next2 6 jtag:/root/m65/bit/zxnext.bit ZX Next 2\n")
+open(conf, "w").write("next2 6 jtag:/root/m65/bit/zxnext.bit Next-compatible 2\n")
 check(reg.get("next") is None and reg.get("next2") is not None, "Registry re-reads a changed file")
 
 print("%d FAIL" % len(fails) if fails else "all PASS")
