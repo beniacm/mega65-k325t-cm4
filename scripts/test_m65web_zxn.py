@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -179,6 +180,41 @@ try:
 finally:
     p.terminate()
     p.wait()
+
+# ---- the picture 1:1: ffmpeg's test source at the capture profile; /frame.png without size= is the
+# native size on the Next (720x480 at 60 Hz), 720x576 on the MEGA65 as before; the page fits it by
+# integer multiples
+if shutil.which("ffmpeg"):
+    fake.core, fake.hz = "zx", 60
+    port = free_port()
+    p = subprocess.Popen([sys.executable, WEB, "--bind", "127.0.0.1:%d" % port, "--m65", "127.0.0.1",
+                          "--ctl-port", str(fake.port), "--video", "testsrc", "--spool", work,
+                          "--mon-port", str(free_port())], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    base = "http://127.0.0.1:%d" % port
+
+    def png_size(b):
+        return struct.unpack(">II", b[16:24]) if b[:8] == b"\x89PNG\r\n\x1a\n" else None
+    try:
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(base + "/state", timeout=1).read()
+                break
+            except OSError:
+                time.sleep(0.2)
+        time.sleep(3)
+        b = urllib.request.urlopen(base + "/frame.png", timeout=15).read()
+        check(png_size(b) == (720, 480), "Next at 60 Hz: /frame.png without size= is 720x480 (got %s)" % (png_size(b),))
+        fake.core = "mega65"
+        time.sleep(3)
+        b = urllib.request.urlopen(base + "/frame.png", timeout=15).read()
+        n = urllib.request.urlopen(base + "/frame.png?size=native", timeout=15).read()
+        check(png_size(b) == (720, 576), "MEGA65: /frame.png default still 720x576 (got %s)" % (png_size(b),))
+        page = urllib.request.urlopen(base + "/", timeout=5).read().decode()
+        check("function fitNative()" in page and "#scr.native{" in page and "Math.floor(Math.min(" in page,
+              "the page fits the Next's picture by integer multiples (fitNative, .native)")
+    finally:
+        p.terminate()
+        p.wait()
 shutil.rmtree(work, ignore_errors=True)
 print("%d FAIL" % len(fails) if fails else "all PASS")
 sys.exit(1 if fails else 0)

@@ -2040,6 +2040,7 @@ body:not([data-fam=zxn]) .zxnonly,body[data-fam=zxn] .m65only{display:none}
 #wrap{flex:1;min-height:0;display:flex;justify-content:center;align-items:center}
 #scr{height:100%;aspect-ratio:4/3;max-width:100%;object-fit:fill;image-rendering:auto;background:#111}
 #scr.sharp{image-rendering:pixelated}
+#scr.native{aspect-ratio:auto;max-width:none;max-height:none;object-fit:none;image-rendering:pixelated}
 #kbd{position:fixed;left:50%;transform:translateX(-50%);bottom:6px;width:min(98vw,900px);display:none;
  background:#101014e0;border:1px solid #444;border-radius:6px;padding:6px;box-sizing:border-box;user-select:none;touch-action:none}
 #kbd .row{display:flex;gap:3px;margin:3px 0}
@@ -2776,6 +2777,22 @@ document.getElementById('bklog').onclick = async () => {
 document.getElementById('ftype').onclick = () => { const t = document.getElementById('ftext').value; if (t) job({op: 'type', text: t}); };
 let lastseq = -1, stalled = 0;
 function startStream(){ scr.src = '/stream?' + Date.now(); }
+// the Next-compatible core: its picture 1:1 (the capture follows its HDMI timing, 720x576 or 720x480),
+// shown at the largest integer multiple of that size that fits, never stretched to another shape
+const wrapEl = document.getElementById('wrap');
+function fitNative(){
+  const nw = scr.naturalWidth, nh = scr.naturalHeight;
+  if (pageFam != 'zxn' || !nw || !nh) {
+    if (scr.classList.contains('native')) { scr.classList.remove('native'); scr.style.width = scr.style.height = ''; }
+    return;
+  }
+  const k = Math.max(1, Math.floor(Math.min(wrapEl.clientWidth / nw, wrapEl.clientHeight / nh)));
+  scr.classList.add('native');
+  const w = nw * k + 'px', h = nh * k + 'px';
+  if (scr.style.width != w || scr.style.height != h) { scr.style.width = w; scr.style.height = h; }
+}
+addEventListener('resize', fitNative);
+scr.addEventListener('load', fitNative);
 startStream();
 setInterval(async () => {
   try {
@@ -2791,6 +2808,7 @@ setInterval(async () => {
     if (js) t = js + ' | ' + t;
     else if (s.switching) t = 'core switch in progress (the FPGA is loading) | ' + t;
     applyCore();
+    fitNative();
     if (Date.now() > noteUntil) st.textContent = t;
     if (s.core !== undefined && (s.core != mCore || (s.ports || '') != mPorts)) { mCore = s.core; mPorts = s.ports || ''; mPaint(); }
     if (s.seq == lastseq && s.paused <= 0) { if (++stalled >= 3) { stalled = 0; startStream(); } } else stalled = 0;
@@ -2916,10 +2934,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def frame(self, png):
         """GET /frame.png|jpg[?size=WxH|native][&download=1]: a fresh frame; without size= 720x576 as
-        before (tools written for the MEGA65 picture keep working on every core), native = the live
-        capture size, WxH = scaled to that (16..1920 x 16..1200)"""
+        before (tools written for the MEGA65 picture keep working on every core) -- except on the
+        Next-compatible core: its native size --, native = the live capture size, WxH = scaled to that
+        (16..1920 x 16..1200)"""
         q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-        want = q.get("size", [self.FRAME_DEFAULT])[0]
+        # the Next-compatible core: its own HDMI size by default (720x480 at 60 Hz is not rescaled to 576)
+        want = q.get("size", ["native" if self.coreinfo.fam == "zxn" else self.FRAME_DEFAULT])[0]
         if want != "native" and not re.match(r"^\d{2,4}x\d{2,4}$", want):
             self.reply(400, json.dumps({"error": "size=WxH or size=native"}))
             return
