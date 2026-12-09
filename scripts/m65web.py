@@ -3093,7 +3093,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if c == "zxn":                      # the Next's buttons: an m65d `zxn` action
                 what = body.get("what")
                 if what not in ZXN_SPECIALS or self.coreinfo.fam != "zxn":
-                    self.reply(400, json.dumps({"reply": "not on this core"}))
+                    self.reply(400, json.dumps({"reply": "unknown action" if what not in ZXN_SPECIALS
+                                                else "not on this core"}))
                     return
                 self.keys.release()
                 self.m65.send("zxn " + what)
