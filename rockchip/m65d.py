@@ -755,9 +755,12 @@ class Daemon:
     def picture_core(self):
         """(running core id, True if the carrier's HDMI output can show the module's picture now):
         the module sends it (hdmi fpga) and the bitstream has the receiver"""
-        core, cap = self.br.core_caps()
+        core = self.br.core_id()
         if core is None:
             core, cap = self.core, self.core_cap
+        else:
+            c2, cap = self.br.core_caps()
+            cap = cap if c2 == core else 0      # (another frame: a core switch in between)
         return core, self.hdmi == "fpga" and has_linux_picture(core, cap, self.LINUX_PICTURE_CORES)
 
     @property
