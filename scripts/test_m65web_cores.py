@@ -3,8 +3,8 @@
 
   python3 scripts/test_m65web_cores.py
 
-A fake m65d on 127.0.0.1 (core / cores / caps / inputs; `core next` "loads" for 5 s with progress,
-then core 6 runs) and scripts/m65web.py --no-capture against it.  Checks with failing controls:
+A fake m65d on 127.0.0.1 (core / cores / caps / inputs; `core other` "loads" for 5 s with progress,
+then core 9 runs) and scripts/m65web.py --no-capture against it.  Checks with failing controls:
 /state carries the registry (cores) and the load's progress; /cmd core accepts a registry name and
 refuses an unknown one (400) and, with an m65d without the registry (no corelist in caps), refuses
 the JTAG name while mega65 / slot1 still pass; the page's script parses (node --check, when node is
@@ -64,9 +64,9 @@ class FakeM65d:
             return "ok " + json.dumps({
                 "cores": [{"name": "mega65", "id": 1, "source": "flash", "title": "MEGA65", "slot": 0},
                           {"name": "x16", "id": 5, "source": "flash", "title": "X16", "slot": 1},
-                          {"name": "next", "id": 6, "source": "jtag", "title": "Next-compatible core",
-                           "file": "next.bit", "present": True, "estimate": 3.0}],
-                "slot1": "x16", "cable": True, "problems": [], "jtag_loaded": self.core if self.core == "next" else None,
+                          {"name": "other", "id": 9, "source": "jtag", "title": "Other core",
+                           "file": "other.bit", "present": True, "estimate": 3.0}],
+                "slot1": "x16", "cable": True, "problems": [], "jtag_loaded": self.core if self.core == "other" else None,
                 "last": self.last, "running": None if ld else self.core,
                 "loading": {"name": self.load_name, "kind": "load", "elapsed": time.time() - self.load_t0,
                             "estimate": 3.0, "progress": int((time.time() - self.load_t0) * 20)} if ld else None})
@@ -74,10 +74,10 @@ class FakeM65d:
             if len(a) == 1:
                 if self.loading():
                     return "ok core=None slot1=x16 loading=%s" % self.load_name
-                return "ok core=%s slot1=x16%s" % (self.core, " jtag=next" if self.core == "next" else "")
-            if a[1] == "next" and self.registry:
-                self.load_t0, self.load_name = time.time(), "next"
-                return "ok loading next over JTAG (about 5 s)"
+                return "ok core=%s slot1=x16%s" % (self.core, " jtag=other" if self.core == "other" else "")
+            if a[1] == "other" and self.registry:
+                self.load_t0, self.load_name = time.time(), "other"
+                return "ok loading other over JTAG (about 5 s)"
             self.core = "mega65" if a[1] == "mega65" else "x16"
             return "ok switching to %s" % self.core
         return "err unknown command"
@@ -144,20 +144,20 @@ try:
     time.sleep(2.5)                                    # caps known (second query)
     st = get(base, "/state")
     names = [c["name"] for c in (st.get("cores") or {}).get("cores", [])]
-    check(names == ["mega65", "x16", "next"], "/state carries the registry: %s" % names)
+    check(names == ["mega65", "x16", "other"], "/state carries the registry: %s" % names)
     code, r = post(base, "/cmd", {"cmd": "core", "to": "bogus"})
     check(code == 400 and not any(l == "core bogus" for l in fake.lines), "an unknown core name: 400, nothing sent")
-    code, r = post(base, "/cmd", {"cmd": "core", "to": "next"})
-    check(code == 200 and r.get("reply", "").startswith("ok loading next"), "core next: %s" % r)
+    code, r = post(base, "/cmd", {"cmd": "core", "to": "other"})
+    check(code == 200 and r.get("reply", "").startswith("ok loading other"), "core other: %s" % r)
     time.sleep(2.6)
     st = get(base, "/state")
     ld = (st.get("cores") or {}).get("loading") or {}
-    check(st.get("switching") is True and ld.get("name") == "next" and ld.get("progress", 0) > 0,
-          "/state during the load: switching, loading next %s%%" % ld.get("progress"))
+    check(st.get("switching") is True and ld.get("name") == "other" and ld.get("progress", 0) > 0,
+          "/state during the load: switching, loading other %s%%" % ld.get("progress"))
     time.sleep(3.5)
     st = get(base, "/state")
-    check(st.get("core") == "next" and (st.get("cores") or {}).get("last", {}).get("ok") is True,
-          "after the load: core next, last ok")
+    check(st.get("core") == "other" and (st.get("cores") or {}).get("last", {}).get("ok") is True,
+          "after the load: core other, last ok")
     code, r = post(base, "/cmd", {"cmd": "core", "to": "mega65"})
     check(code == 200 and r.get("reply", "").startswith("ok switching to mega65"), "core mega65 from the page: %s" % r)
     page = urllib.request.urlopen(base + "/", timeout=5).read().decode()
@@ -183,8 +183,8 @@ try:
     time.sleep(2.5)
     st = get(base, "/state")
     check(st.get("cores") is None, "old m65d: no registry in /state")
-    code, r = post(base, "/cmd", {"cmd": "core", "to": "next"})
-    check(code == 400 and not any(l.startswith("core next") for l in fake2.lines),
+    code, r = post(base, "/cmd", {"cmd": "core", "to": "other"})
+    check(code == 400 and not any(l.startswith("core other") for l in fake2.lines),
           "old m65d: a JTAG name is refused (400), nothing sent")
     code, r = post(base, "/cmd", {"cmd": "core", "to": "slot1"})
     check(code == 200 and "core slot1" in fake2.lines, "old m65d: slot1 still passes")

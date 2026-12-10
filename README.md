@@ -669,17 +669,18 @@ the MEGA65.  At power-on the module resets the MEGA65 once the card is served
 ## Cores loaded over JTAG from the module
 
 With a Xilinx Platform Cable USB II on one of the carrier's USB-A ports, m65d loads further cores
-into the FPGA's configuration memory (volatile; the flash slots stay as they are).
+into the FPGA's configuration memory (volatile; the flash slots stay as they are).  Registry cores
+need that cable: `m65jtag.py` drives only Xilinx (03fd) cables, not Digilent ones.
 
 - **Registry** `/root/m65/cores.conf` (`M65_CORES`), one core per line, re-read when it changes:
   ```
-  # NAME  ID  SOURCE                                TITLE
-  next    6   jtag:/root/m65/bit/next_k325t.bit     Next-compatible core
+  # NAME   ID  SOURCE                               TITLE
+  m65test  1   jtag:/root/m65/bit/mega65_test.bit   MEGA65 test build
   ```
   `ID` is the core id the bitstream's bridge reports (STATUS byte 52); `SOURCE` is `flash:0`,
   `flash:1` or `jtag:<file.bit>`.  The flash cores (`mega65`, the `M65_SLOT1` core) are there without
   a line.  Adding a core = the bitstream in `/root/m65/bit/` and one line.
-- **Use:** `m65ctl.py core next` (follows the load), `m65ctl.py cores`, the viewer's core buttons
+- **Use:** `m65ctl.py core m65test` (follows the load), `m65ctl.py cores`, the viewer's core buttons
   (one per registry core; the status line shows the load's progress and its result).  While a load
   runs m65d sends nothing to the FPGA; other commands answer `err busy`, core requests are queued.
   Leaving a JTAG core: cores 1..5 as before (IPROG / the MEGA65's reconfig); any other id, or an
@@ -693,8 +694,8 @@ into the FPGA's configuration memory (volatile; the flash slots stay as they are
   time (lock in `/run/m65`).  There is no flash access in it: flash writes stay with `m65flash.py`.
   It uploads the cable firmware itself when the cable shows up as 03fd:0013 (no udev rule, no fxload).
 - **Times** (Radxa rig, cable at high USB speed, 0.51 MB/s of bitstream): X16 bitstream 5.3 MB
-  10.5 s, Next-compatible core 4.6 MB 9.0 s (m65d's `core` until the core answers: 13 / 12 s);
-  JPROGRAM back to slot 0 0.5 s.  At full USB speed: 25 s / 21 s.
+  10.5 s (m65d's `core` until the core answers: 13 s); JPROGRAM back to slot 0 0.5 s.  At full USB
+  speed: 25 s.
 - Tests without hardware: `rockchip/test_m65jtag.py` (loader against a TAP model, registry),
   `rockchip/test_m65d_jtag.py` (m65d with a fake loader; the flash-core switching compared with the
   m65d before JTAG cores), `scripts/test_m65web_cores.py` (viewer).
