@@ -9,7 +9,7 @@ Needs m65io running (monitor pipe on TCP 4510).
 
     scripts/attic_test.py [size_mb]     default 64 (the K325T bitstream); 8 = a real MEGA65"""
 import os, random, re, socket, sys, time
-HOST = os.environ.get("M65_HOST", "192.168.1.143")
+HOST = os.environ.get("M65_HOST") or sys.exit("set M65_HOST=<module> (the Linux module's address)")
 
 def mon(cmd, wait=0.6):
     with socket.create_connection((HOST, 4510), timeout=5) as s:

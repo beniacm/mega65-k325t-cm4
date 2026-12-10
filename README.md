@@ -295,8 +295,7 @@ Stream a log to the PC to keep it: `ssh root@<module> tail -F /run/m65/m65d.log 
 
 `scripts/m65ctl.py <command>` sends one line to m65d (TCP 4511) and prints the reply (`ok ...` /
 `err ...`); `scripts/m65ctl.py mon <cmd>` talks to the MEGA65 serial monitor (TCP 4510).  The host is
-`$M65_HOST`: set it (`export M65_HOST=<module>`); the built-in default 192.168.1.143 is the old
-reference module.
+`$M65_HOST` (required: `export M65_HOST=<module>`).
 
 | command | does |
 |---|---|

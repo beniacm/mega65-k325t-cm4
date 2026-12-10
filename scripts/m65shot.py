@@ -6,7 +6,7 @@ RAM, colour RAM, the character set and the palette, and renders the text display
 as the 720x576 PAL picture the HDMI output shows (VIC-IV x 40..760, y 17..593 -- measured on
 dongle captures).  The CPU keeps running (~0.3 s of reads; fast-changing screens may tear).
 
-    scripts/m65shot.py [-o file.png] [--host 192.168.1.143] [--text]
+    scripts/m65shot.py [-o file.png] [--host <module>] [--text]
         --text   also print the screen as text (screen codes -> ASCII)
 
 Rendered: text modes (40/80+ columns, any rows; CHRCOUNT/LINESTEP/DISPROWS, CHRXSCL/CHRYSCL),
@@ -79,9 +79,11 @@ def nib(v):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-o", "--output")
-    ap.add_argument("--host", default=os.environ.get("M65_HOST", "192.168.1.143"))
+    ap.add_argument("--host", default=os.environ.get("M65_HOST"), help="the Linux module (default $M65_HOST)")
     ap.add_argument("--text", action="store_true")
     a = ap.parse_args()
+    if not a.host:
+        ap.error("set M65_HOST=<module> or --host")
     m = Monitor(a.host)
     t0 = time.time()
     r = m.read(VIC, 0x80)

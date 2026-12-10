@@ -2,7 +2,7 @@
 # build_llvm_mos.sh -- run ON THE PC (x86_64 Linux): cross-build llvm-mos for the Rockchip
 # (aarch64, Debian 10 buster, glibc 2.28) and install it to /opt/llvm-mos on the board.
 #
-#   rockchip/deploy/build_llvm_mos.sh [SDK_TAG] [root@HOST]      default: v23.4.0, root@192.168.1.143
+#   rockchip/deploy/build_llvm_mos.sh [SDK_TAG] [root@HOST]      default: v23.4.0, root@$M65_HOST
 #
 # The llvm-mos SDK is released only for x86_64/macOS/Windows.  Its MOS parts (runtime, headers,
 # platform libraries such as mos-platform/mega65, the mos-*-clang links and .cfg files) are
@@ -14,7 +14,7 @@
 # Debian archive; only unpacked on the PC, nothing is installed on the board).
 set -euo pipefail
 TAG=${1:-v23.4.0}
-HOST=${2:-root@192.168.1.143}
+HOST=${2:-root@${M65_HOST:?set M65_HOST=<module> or name root@HOST}}
 WORK=${WORK:-/tmp/llvm-mos-cross}
 TOOLS="llvm-addr2line;llvm-ar;llvm-cxxfilt;llvm-dwarfdump;llvm-mc;llvm-mlb;llvm-nm;llvm-objcopy;llvm-objdump;llvm-ranlib;llvm-readelf;llvm-readobj;llvm-size;llvm-strings;llvm-strip;llvm-symbolizer"
 mkdir -p "$WORK"; cd "$WORK"

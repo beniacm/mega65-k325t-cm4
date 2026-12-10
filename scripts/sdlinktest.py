@@ -7,7 +7,7 @@ compared with the same sectors read directly from card.img on the Rockchip.  Thi
 whole read path: m65io -> SPI (SD_PUT) -> rk_bridge -> sd_emu -> SdCardCtrl.  Read-only for the
 card; $D689 is restored.  The MEGA65 should be idle (BASIC READY).
 
-    scripts/sdlinktest.py [n] [--seq] [--host 192.168.1.143]
+    scripts/sdlinktest.py [n] [--seq] [--host <module>]
         --seq   n CONSECUTIVE sectors from a random start: the pattern the bridge's read cache
                 (v4) prefetches, so these are mostly answered from the cache; the cache hits
                 are reported from m65io.stats
@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 
-HOST = os.environ.get("M65_HOST", "192.168.1.143")
+HOST = os.environ.get("M65_HOST") or sys.exit("set M65_HOST=<module> (the Linux module's address)")
 IMAGE = "/root/m65/card.img"
 
 

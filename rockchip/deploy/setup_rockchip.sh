@@ -9,7 +9,7 @@
 #           no SSH: write the files install puts on a module into DIR (DIR/root/m65, DIR/etc/..., ...),
 #           for comparisons; nothing is built, enabled or removed
 #
-# Default host: root@$M65_HOST, else root@192.168.1.143.
+# Host: the argument, else root@$M65_HOST; one of them is required.
 # install never writes card images, ROM files, NVRAM files or bitstreams, and never replaces
 # $DEST/m65d.env: a module without one gets rockchip/m65d.env.example as m65d.env.  In m65d.env it
 # changes only the lines asked for:
@@ -43,7 +43,8 @@
 # nothing: reboot afterwards (or sh /root/m65/m65d_restart.sh).
 set -u
 MODE=${1:-check}
-HOST=${2:-root@${M65_HOST:-192.168.1.143}}
+HOST=${2:-${M65_HOST:+root@$M65_HOST}}
+case "$MODE" in check|install) [ -n "$HOST" ] || { echo "$MODE: name the module: $0 $MODE root@<module> (or M65_HOST=<module>)"; exit 1; };; esac
 TZ=${M65_TZ:-Europe/Bratislava}                    # the MEGA65's RTC is set in local time
 HERE=$(cd "$(dirname "$0")/.." && pwd)            # .../rockchip
 DEST=/root/m65

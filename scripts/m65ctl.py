@@ -6,9 +6,9 @@
    scripts/m65ctl.py mon 'h'        # raw serial-monitor command, prints the reply
    scripts/m65ctl.py cores          # the core registry, a JTAG load in progress, the last outcome
    scripts/m65ctl.py core NAME      # a JTAG core: follows the load until it has ended (--nowait: not)
-Host via $M65_HOST (default 192.168.1.143)."""
+Host via $M65_HOST (required)."""
 import json, os, socket, sys, time
-HOST = os.environ.get("M65_HOST", "192.168.1.143")
+HOST = os.environ.get("M65_HOST") or sys.exit("set M65_HOST=<module> (the Linux module's address)")
 
 def ctl(line):
     with socket.create_connection((HOST, 4511), timeout=10) as s:

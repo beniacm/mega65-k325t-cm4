@@ -103,7 +103,7 @@ def load(addr, data):
     """binary load through the serial monitor ('l', as m65run does: ~190 KB/s)"""
     import socket
     import time
-    s = socket.create_connection((os.environ.get("M65_HOST", "192.168.1.143"), 4510), timeout=5)
+    s = socket.create_connection((os.environ.get("M65_HOST") or sys.exit("set M65_HOST=<module> (the Linux module's address)"), 4510), timeout=5)
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     data = bytes(data)
     for o in range(0, len(data), 4096):

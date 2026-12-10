@@ -12,12 +12,11 @@ system is unmounted or read-only) sends UDP "halted".  The plug is cut
     after sshd has stopped, so silence here means halted, not just "sshd gone".)
 
 If the Rockchip still answers after LIMIT s, the plug is NOT cut (shutdown hung: eMMC risk).
-Only requests from the rig modules' addresses are accepted (an allow-list, no wildcard: the
-Luckfox Core3566 192.168.1.143 and the Radxa CM3 192.168.1.215); "halted" and the liveness check
-are then taken from the module that asked.
+Only requests from the rig modules' addresses are accepted (an allow-list, no wildcard: ROCK_IP,
+required); "halted" and the liveness check are then taken from the module that asked.
 
-    scripts/plugd.py                 (ROCK_IP = "a b ..." (space/comma separated), PLUGD_PORT, PLUG
-                                      override the defaults)
+    ROCK_IP="<module> ..." scripts/plugd.py   (space/comma separated; PLUGD_PORT, PLUG override
+                                              the defaults)
     echo status | nc HOST 4530       last result
 """
 import os
@@ -27,7 +26,7 @@ import subprocess
 import sys
 import time
 
-ROCK_IPS = os.environ.get("ROCK_IP", "192.168.1.143 192.168.1.215").replace(",", " ").split()
+ROCK_IPS = (os.environ.get("ROCK_IP") or sys.exit("set ROCK_IP=<module> [...]")).replace(",", " ").split()
 PORT = int(os.environ.get("PLUGD_PORT", "4530"))
 PLUG = os.environ.get("PLUG", os.path.expanduser("~/matter-plug/plug"))
 SILENCE = 15          # s of no answer at all from the Rockchip kernel

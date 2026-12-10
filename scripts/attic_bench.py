@@ -4,7 +4,7 @@ Switches to C64 mode (GO64), pokes a 45GS02 loop to $C000 that reads $8000000-$8
 with LDA [$FB],Z (32-bit pointer), starts it with the monitor's 'g', and times it until the
 loop sets $C102 = $42.  Afterwards the machine is reset back to BASIC 65."""
 import os, re, socket, subprocess, sys, time
-HOST = os.environ.get("M65_HOST", "192.168.1.143")
+HOST = os.environ.get("M65_HOST") or sys.exit("set M65_HOST=<module> (the Linux module's address)")
 CTL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "m65ctl.py")
 
 def mon(cmd, wait=0.3):

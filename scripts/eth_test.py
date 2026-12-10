@@ -11,7 +11,7 @@ and ordinary UDP sockets on the host (no root needed).
 """
 import os, re, socket, struct, sys, time
 
-HOST = os.environ.get("M65_HOST", "192.168.1.143")
+HOST = os.environ.get("M65_HOST") or sys.exit("set M65_HOST=<module> (the Linux module's address)")
 MAC = bytes.fromhex("02654D454741")           # locally administered: 02:65:'M''E''G''A'
 M65_IP = "192.168.1.65"                        # source IP we put into the test frame
 

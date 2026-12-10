@@ -9,7 +9,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 B65_DIR="${B65_DIR:-$HOME/projects/bbcbasic65}"
-HOST="${M65_HOST:-192.168.1.143}"
+HOST="${M65_HOST:?set M65_HOST=<module>}"
 BAS="${1:?usage: bas65_run.sh prog.bas [--no-reset]}"
 [ -f "$B65_DIR/tools/tok65.py" ] || { echo "tok65.py not found: set B65_DIR (git clone https://github.com/beniacm/b65-basic)"; exit 1; }
 PRG="$(mktemp /tmp/bas65_XXXXXX.prg)"

@@ -3,7 +3,7 @@
 #   scripts/b65_run.sh                 # build if needed, load build/b65.prg, fresh reset, RUN
 #   scripts/b65_run.sh demo FILE.bas   # the same, then type the program (lower case: B65 swaps
 #                                      #   the case of letters like a BBC Micro) and RUN it
-# B65_DIR = the checkout (default ~/projects/bbcbasic65); M65_HOST = the Rockchip (192.168.1.143).
+# B65_DIR = the checkout (default ~/projects/bbcbasic65); M65_HOST = the Rockchip (required).
 # The loader is the B65 repo's tests/board.py (scp + m65run --reset --run on the Rockchip).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

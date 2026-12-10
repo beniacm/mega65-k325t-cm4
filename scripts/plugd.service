@@ -7,6 +7,7 @@ After=matter-server.service
 Wants=matter-server.service
 
 [Service]
+# the modules allowed to ask (required): Environment=ROCK_IP=<module> [<module> ...]
 ExecStart=/usr/bin/python3 -u %h/projects/mega65/scripts/plugd.py
 Restart=on-failure
 RestartSec=5

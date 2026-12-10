@@ -17,7 +17,7 @@ import socket
 import sys
 import time
 
-HOST = os.environ.get("M65_HOST", "192.168.1.143")
+HOST = os.environ.get("M65_HOST") or sys.exit("set M65_HOST=<module> (the Linux module's address)")
 XCTL = 0xFFD71F0
 
 
