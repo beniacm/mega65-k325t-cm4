@@ -20,15 +20,17 @@ affiliated with the MEGA e.V., the C64MEGA65 authors or the X16 project.
 | [`beniacm/c64mega65-k325t-cm4`](https://github.com/beniacm/c64mega65-k325t-cm4) | C64MEGA65 V5.2 fork with the `K325T/` port |
 | [`beniacm/x16-k325t`](https://github.com/beniacm/x16-k325t) | X16-compatible core for this carrier |
 | [`beniacm/2RX16`](https://github.com/beniacm/2RX16) | fork of Second Reality X16 with the port to the MEGA65 core's VERA-compatible extension |
+| [`beniacm/anotherx16`](https://github.com/beniacm/anotherx16) | fork of AnotherX16 (Another World, X16 version) with the port to the MEGA65 core's VERA-compatible extension |
 
 The combination running on the reference rig (Radxa CM3), tested together:
 
 | part | version |
 |---|---|
 | this repository | tag `rig-2026-12-10` |
-| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` tag `rig-2026-12-10` (built at commit `888a0ef6c` with the pinned command in that repository's README; clean-up of bench scripts and documentation on top), target `qmtech-k325t-cm4-radxacm3` with the 54 MHz CPU mode, without the module picture, with the VERA-compatible extension (off by default; configuration data 7,674,156 bytes as `m65flash.py` counts, md5 fdc3e79fbead5c88e371069e8aff479f). The build before it, without the extension: tag `rig-2026-12-09` (md5 5237d38eaaa010c16e8a27d713164bb7) |
+| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` tag `rig-2026-12-11` (built at commit `5ba87f7cf` with the pinned command in that repository's README; documentation on top), target `qmtech-k325t-cm4-radxacm3` with the 54 MHz CPU mode, without the module picture, with the VERA-compatible extension and its turbo access mode (both off by default; configuration data 8,035,144 bytes as `m65flash.py` counts, md5 0321529f85efb33da51f398d729342ab). The builds before it: tag `rig-2026-12-10` (the extension without the turbo access mode, md5 fdc3e79fbead5c88e371069e8aff479f), tag `rig-2026-12-09` (without the extension, md5 5237d38eaaa010c16e8a27d713164bb7) |
 | MEGA65 freezer | `FREEZER.M65` with the 54 MHz entry, `patches/freezer/` (md5 e13de3bdda774c422dcc94b6aaf8cf4a) |
 | Second Reality X16 for the MEGA65 (`2RX16M65.D81`, `REALITY.M65`) | [`beniacm/2RX16`](https://github.com/beniacm/2RX16) tag `rig-2026-12-10`, built with `make blob TARGET=m65 GIT_REV=e70f262c` (`REALITY.M65` sha256 489536e2..., loader `SECOND.M65` sha256 70d1806e...) |
+| Another World for the MEGA65 (`AW65.D81`; data file `ANOTHER.M65` built from your own copy of the MS-DOS version) | [`beniacm/anotherx16`](https://github.com/beniacm/anotherx16) commit `b2ae508`, built with `make TARGET=m65 d81` |
 | X16 core, flash slot 1 | `x16-k325t` tag `rig-2026-12-09` (bitstream "t4b": 1 MB banked RAM, no module picture; configuration data md5 d5f293f85196e603fff9ada848a8cd85, X16 interface version 6) |
 | C64 core (optional, slot 1 instead of the X16) | `c64mega65-k325t-cm4` branch `qmtech-k325t-cm4`, commit `88c11ff`, `K325T/build.sh radxacm3` |
 | module OS | Radxa Debian 12 image `radxa-cm3-rpi-cm4-io_bookworm_kde_r2`, kernel 6.1.84-18-rk2410-nocsf |
@@ -155,7 +157,7 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
    repositories inside this one's directory (git-ignored here).
 2. **Bitstreams.**  MEGA65 (slot 0 build, 54 MHz CPU mode):
    ```
-   K325T_CPU_HZ=54000000 K325T_CLKSW=1 K325T_IMPL=extratiming K325T_PLACE=EarlyBlockPlacement \
+   K325T_CPU_HZ=54000000 K325T_CLKSW=1 K325T_IMPL=extratiming K325T_PLACE=ExtraPostPlacementOpt \
      K325T_THREADS=4 scripts/build.sh qmtech-k325t-cm4-radxacm3
    ```
    → `mega65-core/bin/qmtech-k325t-cm4-radxacm3.bit`; without the variables the build has the 40.5 MHz
@@ -678,14 +680,18 @@ shuts the module down on the machine's power-off request (`M65_X16_POWEROFF=powe
 go to the core as PC key numbers, pads as SNES pads, the mouse as PS/2 packets.  The card is the
 X16 partition above.  `m65flash.py` works while this core runs.
 
-### VERA-compatible extension and Second Reality X16
+### VERA-compatible extension, Second Reality X16, Another World
 
 The MEGA65 core carries the X16's video chip VERA and a YM2151 as an extension, off after every
 reset and switched on by XCTL2 bit 2 (`$FFD71F1`, read-modify-write); then VERA is at
 `$DF20-$DF3F` (X16 order) and the YM2151 at `$DF40` / `$DF41`.  The picture is the VIC-IV's or
 VERA's (VERA only in the NTSC raster); the sound is added to the MEGA65's.  Register map and
 limits: `docs/k325t-vera65.md` in
-[`beniacm/mega65-core-k325t-cm4`](https://github.com/beniacm/mega65-core-k325t-cm4).
+[`beniacm/mega65-core-k325t-cm4`](https://github.com/beniacm/mega65-core-k325t-cm4).  Since tag
+`rig-2026-12-11` (VERSION `$03` at `$DF46`) the extension also has TURBO (`$DF4B` bit 0, opt-in:
+VERA at its own speed instead of the X16's bus timing; DMA fill 10.1 / 12.6 MB/s at 40.5 / 54 MHz,
+X16-timed 1.93) and GEOMETRY (`$DF4C`: pixel-exact by default, optional 4:3 stretch); a machine
+reset clears both (same document).
 
 The demo Second Reality X16 runs on it with the MEGA65's CPU:
 [`beniacm/2RX16`](https://github.com/beniacm/2RX16) (build and port notes in its `M65.md`).  It
@@ -700,6 +706,16 @@ needs the extension, 1 MB chip RAM (the loader switches it on), attic RAM and ME
 - Self-test: `RUN "M65TEST"` from the same disk: one line per check (extension registers, VRAM,
   palette, frame and IRQ timing, PCM, YM2151, DMA, picture switch), then "ALL PASS" or the number
   of failures.
+
+The X16 version of Another World runs on it the same way:
+[`beniacm/anotherx16`](https://github.com/beniacm/anotherx16) (build, data file, controls and limits
+in its `M65.md`).  It needs the extension, 1 MB chip RAM, attic RAM, MEGA65 ROM 920413 and the
+game's data from your own copy of the MS-DOS version (`make TARGET=m65 blob` turns it into
+`ANOTHER.M65`).
+- Card: `ANOTHER.M65` in the root of the MEGA65's FAT32 partition, the disk image `AW65.D81` next to it.
+- Start in BASIC 65: `MOUNT "AW65.D81"`, then `RUN "ANOTHER"`.  The loader switches the turbo access
+  mode on where the core has it (VERSION `$03`) and runs X16-timed on older builds; RUN/STOP leaves
+  the game (the machine restarts).
 
 ## Flash slots and core switching
 
