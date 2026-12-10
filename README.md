@@ -131,7 +131,7 @@ the module's single USB pair between the PC and the carrier's hub).  Use ssh whi
 | `21` | cmd, dummy, N bytes | from the monitor's TX FIFO (16 KiB) |
 | `30` | cmd, ctrl, joyA, joyB, col0..8 [, 4 POT bytes] | ctrl b0 reset, b1 RESTORE, b2 CAPS, b4/b5 cursor up/left, b6 hide the J12 card, b7 Ethernet remote control |
 | `40` / `41` | frame out / in | Ethernet (MEGA65 MAC ↔ module) |
-| `50` | cmd, len_hi, len_lo, data, 2 pads | configuration flash pass-through (MEGA65 and C64 cores; not in the X16 core) |
+| `50` | cmd, len_hi, len_lo, data, 2 pads | configuration flash pass-through (MEGA65, C64 and X16 cores; X16 builds before "t3g": not) |
 | `60` | cmd, addr[4], `A5` | reboot the FPGA into the bitstream at that flash address |
 | `70` | cmd, sel | VIDEO: b0 the module's picture instead of the core's, b1 capture edge |
 | `90` | cmd, len_hi, len_lo, payload | X16 core mailbox (ROM, keys, mouse, RTC, pads, NVRAM, RAM write, peek) |
@@ -709,7 +709,7 @@ needs the extension, 1 MB chip RAM (the loader switches it on), attic RAM and ME
 
 `rockchip/m65flash.py write <slot> <file.bit>` erases, programs and verifies (slot 1 gets the 4 KB of
 `$FF` in front, so HYPPO sees the slot as empty and never auto-starts it).  It needs a core with the
-flash pass-through (MEGA65 or C64).  Switching: from the MEGA65 through its monitor (`$D6C8-$D6CF`);
+flash pass-through (MEGA65, C64 or X16).  Switching: from the MEGA65 through its monitor (`$D6C8-$D6CF`);
 from the other cores through the bridge's reconfiguration command to slot 0, then on to slot 1 via
 the MEGA65.  At power-on the module resets the MEGA65 once the card is served
 (`m65-bootreset.service`).
