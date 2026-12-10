@@ -305,7 +305,7 @@ check([(c.name, c.id, c.src) for c in cores] == [("mega65", 1, "flash:0"), ("x16
       "no file: mega65 flash:0 and the M65_SLOT1 core flash:1")
 text = """# comment
 next 6 jtag:/root/m65/bit/next.bit Next-compatible core
-x16  5 flash:1  Commander X16
+x16  5 flash:1  X16
 x16old 5 jtag:/root/m65/bit/x16_t3h.bit
 c64  2 flash:1
 bad-name 7 jtag:/root/m65/bit/a.bit
@@ -320,7 +320,7 @@ short 7
 """
 cores, probs = R.parse(text, "x16")
 names = [(c.name, c.id, c.src, c.title) for c in cores]
-check(names == [("mega65", 1, "flash:0", "MEGA65"), ("x16", 5, "flash:1", "Commander X16"),
+check(names == [("mega65", 1, "flash:0", "MEGA65"), ("x16", 5, "flash:1", "X16"),
                 ("next", 6, "jtag:/root/m65/bit/next.bit", "Next-compatible core"),
                 ("x16old", 5, "jtag:/root/m65/bit/x16_t3h.bit", "x16old")],
       "registry: JTAG lines in file order, a flash line gives a title, ids may repeat: %s" % names)
