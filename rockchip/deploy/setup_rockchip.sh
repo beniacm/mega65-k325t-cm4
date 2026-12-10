@@ -203,7 +203,7 @@ board() {
 
 check() {
   local bad=0 out f B; B=$(board); echo "board $B"
-  out=$(rsh "cd $DEST 2>/dev/null; md5sum $(echo $FILES) 2>/dev/null; echo CFG \$(cat /boot/config.txt 2>/dev/null | md5sum | cut -d' ' -f1);
+  out=$(rsh "cd $DEST 2>/dev/null; md5sum $(echo $FILES) 2>/dev/null; echo NOTROOT \$(find $(echo $FILES) ! -user root 2>/dev/null | wc -l); echo CFG \$(cat /boot/config.txt 2>/dev/null | md5sum | cut -d' ' -f1);
     for u in $UNITS; do echo UNIT \$u \$(md5sum 2>/dev/null < /etc/systemd/system/\$u | cut -d' ' -f1) \$(stat -c %a /etc/systemd/system/\$u 2>/dev/null) \$(systemctl is-enabled \$u 2>/dev/null) \$(systemctl is-active \$u 2>/dev/null); done;
     echo GOV \$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor);
     if [ -e /dev/block/by-name/boot ]; then echo BOOT \$(head -c $BOOT_LEN /dev/block/by-name/boot | sha256sum | cut -d' ' -f1);
@@ -260,6 +260,8 @@ check() {
   for f in $FILES; do
     if echo "$out" | grep -q "^$(md5l "$HERE/$f")  $f\$"; then echo "ok    $DEST/$f"; else echo "DIFF  $DEST/$f"; bad=1; fi
   done
+  [ "$(echo "$out" | awk '$1=="NOTROOT" {print $2}')" = 0 ] && echo "ok    $DEST files owned by root" \
+    || { echo "DIFF  $DEST: files not owned by root (install)"; bad=1; }
   for f in $PRESETS; do
     local pm; pm=$(echo "$out" | awk -v f=$f '$1=="PRESET" && $3==f {print $2}')
     if [ ! -f "$AEXP_SRC/$f" ]; then echo "info  $PRESET_DIR/$f ${pm:+present}${pm:-missing} (no $AEXP_SRC/$f to compare: M65_AEXP=<core repo>)"
@@ -523,7 +525,7 @@ install() {
   echo "copying to $HOST:$DEST"
   T=$(mktemp); trap 'rm -f "$T"; [ -z "${DTBO_TMP:-}" ] || rm -rf "$DTBO_TMP"' EXIT
   tar -C "$HERE" -cf "$T" $FILES $UNITS deploy/config.txt ide m65-safe.shutdown journald-m65.conf tmpfiles-m65.conf timesyncd-m65.conf m65-nm-ram.sh $RADXA_NMRAM_UNIT $RADXA_TMP_UNIT $RADXA_LEDS $vtar &&
-    rshf "$T" "mkdir -p $DEST && tar -C $DEST -xf - && cd $DEST && chmod 644 $(echo $FILES) && rm -f /usr/local/bin/m65run && install -m 755 m65run /usr/local/bin/m65run && rm -f m65io &&
+    rshf "$T" "mkdir -p $DEST && tar -C $DEST --no-same-owner -xf - && cd $DEST && chmod 644 $(echo $FILES) && rm -f /usr/local/bin/m65run && install -m 755 m65run /usr/local/bin/m65run && rm -f m65io &&
          for u in $UNITS; do install -m 644 \$u /etc/systemd/system/\$u && rm \$u || exit 1; done &&
          $spi && $penv &&
          rm -r deploy && gcc -O2 -Wall -o m65io m65io.c &&
@@ -551,7 +553,7 @@ install() {
     # from this repo, hddsrv's sources from the core repo (built on the module at the service start)
     local hsrc=${M65_HDDSRV:-$HOME/projects/mega65/aexp-lx/K325T/hddsrv}
     tar -cf "$T" -C "$HERE/hdd" m65hdd.py -C "$HERE" m65hdd.service -C "$hsrc" hddsrv_core.c hddsrv_core.h hddsrv_linux.c &&
-      rshf "$T" "mkdir -p $DEST/hdd && tar -C $DEST/hdd -xf - && install -m 644 $DEST/hdd/m65hdd.service /etc/systemd/system/m65hdd.service &&
+      rshf "$T" "mkdir -p $DEST/hdd && tar -C $DEST/hdd --no-same-owner -xf - && install -m 644 $DEST/hdd/m65hdd.service /etc/systemd/system/m65hdd.service &&
            rm $DEST/hdd/m65hdd.service && rm -f $DEST/hdd/hddsrv && systemctl daemon-reload && systemctl enable -q m65hdd.service &&
            echo 'm65hdd.service installed and enabled (it runs once $DEST/hdd/aexp.hdf exists)'" || { echo "hdd install FAILED"; exit 1; }
   fi
