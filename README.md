@@ -42,6 +42,7 @@ The combination running on the reference rig (Radxa CM3), tested together:
 | X16 ROM (`rom.bin`, 256 KB) | the open X16 ROM project, [X16Community/x16-rom](https://github.com/X16Community/x16-rom); the rig runs release R49 |
 | Amiga Kickstart ROMs | your own dumps |
 | bitstreams | built from the core repositories above (Vivado; the builds here used 2025.2.1) |
+| JTAG cable firmware (`xusb_xp2.hex`) | a Vivado installation (`data/xicom/`), copied to the module by `setup_rockchip.sh` (`M65_JTAG_FW=`) |
 | card contents (games, disks, demos) | yours |
 | MEGA65 host tools `m65`, `mega65_ftp`, `etherload` | [MEGA65/mega65-tools](https://github.com/MEGA65/mega65-tools), built by you |
 
@@ -185,8 +186,11 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
    `rockchip/m65d.env.example`, only if there is none).  Reboot the module.  Re-running `install` is
    safe; it never touches card images, ROMs, NVRAM or bitstreams, and in an existing m65d.env it
    changes only the lines named here.
-5. **First bitstream over JTAG** (volatile): `scripts/jtag/setup_jtag_udev.sh` once, then
-   `scripts/program.sh mega65-core/bin/qmtech-k325t-cm4-radxacm3.bit`.
+5. **First bitstream over JTAG** (volatile).  Cable on the module's USB port: install with
+   `M65_JTAG_FW=<Vivado>/data/xicom/xusb_xp2.hex`, copy the bitstream to `/root/m65/bit/`, then
+   (module) `python3 /root/m65/m65jtag.py load /root/m65/bit/qmtech-k325t-cm4-radxacm3.bit`
+   ("Cores loaded over JTAG from the module").  Cable on the PC: `scripts/jtag/setup_jtag_udev.sh`
+   once, then `scripts/program.sh mega65-core/bin/qmtech-k325t-cm4-radxacm3.bit`.
 6. **Flash** (module), while the MEGA65 or the X16 core runs (both pass the flash through; X16
    builds before "t3g" did not).  Copy the bitstreams to `/root/m65/bit/` first.
    ```
@@ -228,6 +232,7 @@ Optional on the module: `apt install evtest ethtool xxd wget libdrm-tests`; cc65
 | `m65x16.py`, `m65x16card.py`, `x16/x16part.py` | X16 core: bridge mailbox, card file operations, partition tool |
 | `lxshell/` | the Amiga core's menu, run on the module for Linux-menu bitstreams |
 | `m65flash.py` | configuration flash: `id`, `read`, `backup`, `write`, `verify`, `boot` |
+| `m65jtag.py`, `m65cores.py`, `cores.conf.example` | JTAG cores: SRAM loader for the cable on the module's USB port; the core registry (`/root/m65/cores.conf`) |
 | `m65_bootreset.py` | once per boot: reset the core when the card is served |
 | `m65d_restart.sh`, `m65d_stop.sh` | restart / stop both daemons |
 | `m65d.service`, `m65io.service`, `m65-bootreset.service` | systemd units (m65d runs SCHED_FIFO with the performance governor) |
@@ -249,7 +254,8 @@ Stream a log to the PC to keep it: `ssh root@<module> tail -F /run/m65/m65d.log 
 | command | does |
 |---|---|
 | `status`, `temps` | bridge status + m65io counters; module and FPGA temperatures |
-| `core [mega65\|slot1\|c64\|amiga\|x16\|toggle]` | show or switch the core; a request during a switch is queued |
+| `core [mega65\|slot1\|c64\|amiga\|x16\|toggle\|NAME]` | show or switch the core; a request during a switch or a JTAG load is queued; `NAME` = a registry core |
+| `cores` | the core registry, a JTAG load in progress and the last outcome (JSON; `m65ctl.py cores` prints a table) |
 | `reset`, `hold_reset 0\|1` | CPU reset |
 | `utilmenu` | MEGA65 boot utility menu (CONFIGURE, FDISK+FORMAT, KEYBOARD TEST): ALT held 6 s around a reset |
 | `type <text>`, `typecase <text>` | type text (`\n` = RETURN); `typecase` types capitals with SHIFT |
@@ -328,7 +334,8 @@ transfers, for the MEGA65 core and the X16 core. It needs only the Python standa
   and `/stream` answer, it asks again if the last answer is older than 2 s, so a core loaded behind
   the viewer's back (JTAG, a hotkey at the module) is seen by the next request. Title, buttons,
   help, on-screen keyboard and mouse line change with the core.
-  - "MEGA65" / slot-1 buttons switch the core (each asks first).
+  - "MEGA65" / slot-1 buttons switch the core (each asks first); with an m65d that has the core
+    registry, one button per registry core, JTAG cores included (progress and result in the status line).
   - "Linux picture" sends `view toggle`; "Key map on HDMI" sends `kbdmap toggle`. Both work only in
     cores that show the Linux picture. With the module's own HDMI port in use (caps `hdmi=own`) the
     first button reads "USB keys: Linux" and moves only the module's USB keyboard and mouse (every
@@ -659,6 +666,39 @@ from the other cores through the bridge's reconfiguration command to slot 0, the
 the MEGA65.  At power-on the module resets the MEGA65 once the card is served
 (`m65-bootreset.service`).
 
+## Cores loaded over JTAG from the module
+
+With a Xilinx Platform Cable USB II on one of the carrier's USB-A ports, m65d loads further cores
+into the FPGA's configuration memory (volatile; the flash slots stay as they are).
+
+- **Registry** `/root/m65/cores.conf` (`M65_CORES`), one core per line, re-read when it changes:
+  ```
+  # NAME  ID  SOURCE                                TITLE
+  next    6   jtag:/root/m65/bit/next_k325t.bit     Next-compatible core
+  ```
+  `ID` is the core id the bitstream's bridge reports (STATUS byte 52); `SOURCE` is `flash:0`,
+  `flash:1` or `jtag:<file.bit>`.  The flash cores (`mega65`, the `M65_SLOT1` core) are there without
+  a line.  Adding a core = the bitstream in `/root/m65/bit/` and one line.
+- **Use:** `m65ctl.py core next` (follows the load), `m65ctl.py cores`, the viewer's core buttons
+  (one per registry core; the status line shows the load's progress and its result).  While a load
+  runs m65d sends nothing to the FPGA; other commands answer `err busy`, core requests are queued.
+  Leaving a JTAG core: cores 1..5 as before (IPROG / the MEGA65's reconfig); any other id, or an
+  unconfigured FPGA, by JPROGRAM over the cable: the FPGA loads flash slot 0 itself.
+- **`m65jtag.py`** (module, needs only Python and libusb-1.0): `check FILE`, `selftest` (IDCODE and
+  the STAT register, the configuration untouched), `load FILE [--expect-core ID]`, `reboot`.  It
+  refuses a file whose header is not for the 7k325t part, whose IDCODE packet is wrong or which is
+  truncated, and a chain that is not one XC7K325T, before JPROGRAM.  A load counts as done when DONE
+  is high, STAT has no CRC or ID error and the bridge answers with the expected core id; a failed
+  load is followed by JPROGRAM alone, so the MEGA65 comes back from slot 0 by itself.  One run at a
+  time (lock in `/run/m65`).  There is no flash access in it: flash writes stay with `m65flash.py`.
+  It uploads the cable firmware itself when the cable shows up as 03fd:0013 (no udev rule, no fxload).
+- **Times** (Radxa rig, cable at high USB speed, 0.51 MB/s of bitstream): X16 bitstream 5.3 MB
+  10.5 s, Next-compatible core 4.6 MB 9.0 s (m65d's `core` until the core answers: 13 / 12 s);
+  JPROGRAM back to slot 0 0.5 s.  At full USB speed: 25 s / 21 s.
+- Tests without hardware: `rockchip/test_m65jtag.py` (loader against a TAP model, registry),
+  `rockchip/test_m65d_jtag.py` (m65d with a fake loader; the flash-core switching compared with the
+  m65d before JTAG cores), `scripts/test_m65web_cores.py` (viewer).
+
 ## Power-off
 
 Ctrl+Alt+End (or `m65ctl poweroff`): the MEGA65 shows a red, then a green message, the module shuts
@@ -719,3 +759,7 @@ The PC scripts take the module's address from `M65_HOST` (default 192.168.1.143)
 - The Luckfox has not been re-installed with the current set-up script, and its bitstreams have not
   been rebuilt with the current cores.
 - Bitstreams for one module must not be loaded with the other module fitted.
+- JTAG cores: only the Platform Cable USB II (and the clone on the Radxa rig, which keeps running its
+  uploaded firmware as 03fd:0013).  The clone falls back to full USB speed (12 Mbit/s, about
+  0.21 MB/s of bitstream) after its firmware's reconnect command until it loses power; m65jtag.py
+  never sends that command.  A JTAG core is gone after a power cycle (slot 0 boots).

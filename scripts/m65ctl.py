@@ -4,8 +4,10 @@
    scripts/m65ctl.py type 'PRINT 6*7\n'
    scripts/m65ctl.py key RETURN
    scripts/m65ctl.py mon 'h'        # raw serial-monitor command, prints the reply
+   scripts/m65ctl.py cores          # the core registry, a JTAG load in progress, the last outcome
+   scripts/m65ctl.py core NAME      # a JTAG core: follows the load until it has ended (--nowait: not)
 Host via $M65_HOST (default 192.168.1.143)."""
-import os, socket, sys, time
+import json, os, socket, sys, time
 HOST = os.environ.get("M65_HOST", "192.168.1.143")
 
 def ctl(line):
@@ -33,10 +35,64 @@ def mon(cmd, wait=1.0):
                 pass
         return out.decode("latin-1")
 
+def cores():
+    r = ctl("cores")
+    return json.loads(r[3:]) if r.startswith("ok ") else None
+
+
+def show_cores():
+    c = cores()
+    if c is None:
+        print(ctl("cores"))
+        return
+    for k in c["cores"]:
+        src = "flash slot %s" % k["slot"] if k["source"] == "flash" else "jtag %s%s, about %s s" % (
+            k["file"], "" if k["present"] else " (MISSING)", k.get("estimate"))
+        print("%-10s id %-3d %-40s %s%s" % (k["name"], k["id"], src, k["title"],
+                                             "   <- running" if k["name"] == c["running"] else ""))
+    print("cable: %s; running: %s%s" % ("present" if c["cable"] else "absent", c["running"],
+                                         " (JTAG)" if c.get("jtag_loaded") else ""))
+    if c.get("loading"):
+        print("loading: %(name)s (%(kind)s) %(progress)d%%, %(elapsed).0f of about %(estimate)s s" % c["loading"])
+    if c.get("last"):
+        print("last JTAG %(kind)s of %(name)s: %(ok)s after %(seconds)s s (exit %(rc)s) %(why)s" % c["last"]
+              + (", the FPGA reloaded flash slot 0" if c["last"].get("recovered") else ""))
+    for p in c.get("problems", []):
+        print("cores.conf: " + p)
+
+
+def follow():
+    """a JTAG load / reboot in progress: one line per change until it has ended"""
+    last = None
+    while True:
+        c = cores()
+        if c is None:
+            return
+        ld = c.get("loading")
+        if not ld:
+            break
+        line = "%s %s: %d%% (%.0f of about %s s)" % (ld["kind"], ld["name"], ld["progress"], ld["elapsed"], ld["estimate"])
+        if line.split(" (")[0] != last:
+            print(line, flush=True)
+            last = line.split(" (")[0]
+        time.sleep(1.0)
+    l = c.get("last") or {}
+    print("JTAG %s of %s %s after %s s (exit %s%s)" % (l.get("kind"), l.get("name"), "done" if l.get("ok") else "FAILED",
+          l.get("seconds"), l.get("rc"), ", the FPGA reloaded flash slot 0" if l.get("recovered") else ""))
+    time.sleep(1.0)
+    print(ctl("core"))
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
+    args = [a for a in sys.argv[1:] if a != "--nowait"]
+    if not args:
         sys.exit(__doc__)
-    if sys.argv[1] == "mon":
-        print(mon(" ".join(sys.argv[2:])))
+    if args[0] == "mon":
+        print(mon(" ".join(args[1:])))
+    elif args == ["cores"]:
+        show_cores()
     else:
-        print(ctl(" ".join(sys.argv[1:])))
+        r = ctl(" ".join(args))
+        print(r)
+        if args[0] == "core" and r.startswith("ok loading") and "--nowait" not in sys.argv:
+            follow()

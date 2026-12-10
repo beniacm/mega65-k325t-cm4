@@ -732,6 +732,7 @@ class CoreInfo:
         self.core, self.ports, self.slot1, self.asked = "", "", "", 0.0
         self.switching = False          # m65d answers core=None while the FPGA is being reconfigured
         self.caps, self.caps_at = {}, 0.0
+        self.cores = None               # m65d `cores` (registry, JTAG load, last outcome) when caps corelist=1
         self.active = active
         self.listeners = []             # f(core) on a change
         self.at = self.tried = 0.0      # time of the last answer from m65d / of the last question
@@ -754,6 +755,20 @@ class CoreInfo:
                 out[k] = [x for x in v.split(",") if x]
         return out
 
+    @staticmethod
+    def parse_cores(r):
+        """m65d `cores`: {"cores": [{name, id, source, title, ...}], "loading": {...} | None, "last": ...}"""
+        if not r.startswith("ok {"):
+            return None
+        try:
+            return json.loads(r[3:])
+        except ValueError:
+            return None
+
+    def names(self):
+        """the core names `core` accepts from the page: the two flash buttons, plus the registry's"""
+        return {"mega65", "slot1"} | {c.get("name") for c in (self.cores or {}).get("cores", [])}
+
     def fresh(self, max_age=2.0):
         """the core as m65d says it now (a query when the last answer is older than max_age)"""
         if time.time() - max(self.at, self.tried) > max_age:   # m65d away: one try per max_age only
@@ -771,6 +786,8 @@ class CoreInfo:
             self.at = time.time()
         m = re.search(r"core=(\S+)", r)
         core = m.group(1) if m else ""
+        if "1" in self.caps.get("corelist", []) or "loading=" in r:
+            self.cores = self.parse_cores(ask(self.host, self.port, "cores"))
         if core in ("None", "") and r.startswith("ok"):
             self.switching = True       # no core answering yet: keep the last one, re-open nothing
             return
@@ -2003,6 +2020,7 @@ body:not([data-core=x16]) .x16only,body[data-core=x16] .m65only{display:none}
  <button id="bfiles" title="Programs and files: load and run, SD card, paste text, screenshot">Files</button>
  <button id="bcm" title="Switch the FPGA to the MEGA65 core">MEGA65</button>
  <button id="bcs" title="Switch the FPGA to the core in slot 1">Slot 1</button>
+ <span id="bcores"></span>
  <button id="bview" title="HDMI picture and keyboard: Linux &lt;-&gt; the core (m65d view toggle)">Linux picture</button>
  <button id="bkmap" title="The keyboard map on the machine's HDMI output (m65d kbdmap toggle)">Key map on HDMI</button>
  <span id="mst"></span>
@@ -2418,13 +2436,14 @@ function applyCore(){
   if (c != pageCore) {
     if (down.size) allup();                    // keys held for the old core go up
     pageCore = c; document.body.dataset.core = c;
-    document.title = CORENAME[c] || 'MEGA65';
+    document.title = CORENAME[c] || coreTitle(c) || 'MEGA65';
     kbdFamily(c == 'x16' ? 'x16' : 'm65');
     filesCore();
   }
   const s1 = S.slot1 || '';
   bcs.textContent = CORENAME[s1] || 'Slot 1';
   bcm.classList.toggle('on', c == 'mega65'); bcs.classList.toggle('on', !!c && c != 'mega65');
+  coreButtons();
   if (hasCap('hdmi', 'own')) {
     // the module shows Linux on its own HDMI port: the button moves only the module's USB keyboard and
     // mouse (every core); the key map is drawn on that screen, not on the output captured here
@@ -2440,6 +2459,50 @@ function applyCore(){
   }
   xnmi.disabled = !hasCap('x16nmi', '1');
   xnmi.title = xnmi.disabled ? 'NMI: not in this bitstream / daemon yet' : 'NMI (RESTORE on the X16 keyboard)';
+}
+// the core registry (m65d `cores`, caps corelist=1): one button per core instead of MEGA65 / Slot 1; a JTAG
+// core's button loads its bitstream over the cable on the module (the status line follows the load)
+let coreSig = '', lastAt = null;
+function coreTitle(c){ const k = S.cores && S.cores.cores ? S.cores.cores.find(x => x.name == c) : null; return k ? k.title : ''; }
+function coreButtons(){
+  const box = document.getElementById('bcores'), list = S.cores && S.cores.cores;
+  if (!list) { box.textContent = ''; coreSig = ''; bcm.style.display = bcs.style.display = ''; return; }
+  bcm.style.display = bcs.style.display = 'none';
+  const sig = JSON.stringify(list.map(k => [k.name, k.title, k.source, k.present]));
+  if (sig != coreSig) {
+    coreSig = sig; box.textContent = '';
+    for (const k of list) {
+      const b = document.createElement('button');
+      b.textContent = k.title; b.dataset.core = k.name;
+      b.title = k.source == 'flash' ? 'Switch the FPGA to ' + k.title + ' (flash slot ' + k.slot + ')'
+        : 'Load ' + k.title + ' into the FPGA over JTAG (' + k.file + (k.present ? ', about ' + Math.round(k.estimate) + ' s)' : ': file MISSING)');
+      b.onclick = () => {
+        const how = k.source == 'flash' ? '' : ' It is loaded over JTAG and takes about ' + Math.round(k.estimate) + ' s.';
+        if (confirm('Switch the FPGA to ' + k.title + '? The running machine stops.' + how)) {
+          say(k.source == 'flash' ? 'switching to ' + k.title + ' ...' : 'loading ' + k.title + ' over JTAG ...', 30);
+          cmdReply({cmd: 'core', to: k.name});
+        }
+      };
+      box.append(b);
+    }
+  }
+  const run = S.cores.jtag_loaded || S.core || '', ld = S.cores.loading;
+  for (const b of box.children) {
+    b.classList.toggle('on', b.dataset.core == run || (!S.cores.jtag_loaded && S.core == 'mega65' && b.dataset.core == 'mega65'));
+    b.disabled = !!ld || (b.dataset.core != 'mega65' && list.find(k => k.name == b.dataset.core).present === false);
+  }
+}
+function coreStatus(){
+  const c = S.cores; if (!c) return '';
+  const l = c.last;
+  if (l && l.at != lastAt) {
+    if (lastAt !== null) say('JTAG ' + l.kind + ' of ' + (coreTitle(l.name) || l.name) + (l.ok ? ': done in ' + l.seconds + ' s'
+      : ': FAILED (' + (l.why || 'exit ' + l.rc) + ')' + (l.recovered ? ', the FPGA reloaded flash slot 0 (MEGA65)' : '')), 15);
+    lastAt = l.at;
+  } else if (lastAt === null) lastAt = l ? l.at : 0;
+  const ld = c.loading;
+  return ld ? (ld.kind == 'reboot' ? 'back to the flash (JPROGRAM) ...' : 'loading ' + (coreTitle(ld.name) || ld.name) + ' over JTAG: '
+    + ld.progress + '% (' + Math.round(ld.elapsed) + ' of about ' + Math.round(ld.estimate) + ' s)') : '';
 }
 const bcm = document.getElementById('bcm'), bcs = document.getElementById('bcs'),
   bview = document.getElementById('bview'), bkmap = document.getElementById('bkmap'), xnmi = document.getElementById('xnmi');
@@ -2601,8 +2664,11 @@ setInterval(async () => {
     if (s.size) t += ' ' + s.size + '@' + s.fps;
     if (s.busy) t += ' | busy: ' + s.busy.split('/').pop() + ' owns the MEGA65 (keys wait)';
     if (s.core == 'x16' && s.keypath && s.keypath != 'pckeys') t += ' | X16 keys: ' + s.keypath;
-    if (s.switching) t = 'core switch in progress (the FPGA is loading) | ' + t;
-    S = s; applyCore();
+    S = s;
+    const js = coreStatus();
+    if (js) t = js + ' | ' + t;
+    else if (s.switching) t = 'core switch in progress (the FPGA is loading) | ' + t;
+    applyCore();
     if (Date.now() > noteUntil) st.textContent = t;
     if (s.core !== undefined && (s.core != mCore || (s.ports || '') != mPorts)) { mCore = s.core; mPorts = s.ports || ''; mPaint(); }
     if (s.seq == lastseq && s.paused <= 0) { if (++stalled >= 3) { stalled = 0; startStream(); } } else stalled = 0;
@@ -2660,7 +2726,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ci.fresh(2.0)
             st.update(core=ci.core, switching=ci.switching, ports=ci.ports, slot1=ci.slot1, mouse_cmds=self.mouse.cmds,
                       size=cap.live[0] if cap.proc is not None else "", fps=cap.live[1] if cap.proc is not None else 0,
-                      profile="%s@%s" % (cap.size, cap.fps), caps=ci.caps, tools=self.jobs.tools(),
+                      profile="%s@%s" % (cap.size, cap.fps), caps=ci.caps, cores=ci.cores, tools=self.jobs.tools(),
                       job=self.jobs.state(), busy=self.keys.busy or "", keys_last=self.keys.last_line,
                       keypath=("pckeys" if self.keys.pc_ok else "keys (fallback: some X16 keys missing)"
                                if self.keys.pc_ok is False else "") if ci.core == "x16" else "keys")
@@ -2890,7 +2956,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 line = sync[c]
                 if c == "core":
                     to = body.get("to")
-                    if to not in ("mega65", "slot1"):
+                    if not isinstance(to, str) or to not in self.coreinfo.names():
                         self.reply(400, "{}")
                         return
                     self.keys.release()

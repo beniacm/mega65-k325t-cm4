@@ -34,6 +34,11 @@
 #    image services a headless module does not need are disabled; heartbeat LEDs off.
 #  - Luckfox Core3566 (Debian 10): SPI3 via /boot/config.txt.  Its boot partition (BT1120 DTB) is not
 #    written here: rockchip/boot_dtb/README.md.
+# JTAG cores (README "Cores loaded over JTAG from the module"): m65jtag.py and m65cores.py come with the
+# files; the cable firmware is Xilinx's and never in this repository: M65_JTAG_FW=<xusb_xp2.hex from a
+# Vivado installation, data/xicom/> install copies it to $DEST/jtag/xusb_xp2.hex.  No package and no udev
+# rule is needed (m65d runs as root; libusb-1.0 is part of the image).  check reports the firmware, the
+# cable and cores.conf as info lines: a module without the cable still "matches the repo".
 # Logs and stats are in RAM (/run/m65, /run/m65io.stats), the journal is volatile.  install restarts
 # nothing: reboot afterwards (or sh /root/m65/m65d_restart.sh).
 set -u
@@ -44,6 +49,7 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)            # .../rockchip
 DEST=/root/m65
 # files deployed to /root/m65 (everything the service and the PC-side tools call)
 FILES="m65d_restart.sh m65d_stop.sh m65_bootreset.py m65io.c m65d.py m65input.py m65kbdmap.py m65flash.py
+       m65jtag.py m65cores.py cores.conf.example
        m65x16.py m65x16card.py x16/x16part.py
        uinput_test.py input_bench.py input_selftest.py linktest.py usbtest.sh
        m65run lxshell/lxcore/__init__.py
@@ -242,6 +248,10 @@ check() {
     echo TMPFS \$(md5sum 2>/dev/null < /etc/systemd/system/tmp.mount | cut -d' ' -f1) \$(systemctl is-enabled tmp.mount 2>/dev/null) \$(findmnt -n -o FSTYPE /tmp);
     for f in $PRESETS; do echo PRESET \$(md5sum 2>/dev/null < $PRESET_DIR/\$f | cut -d' ' -f1) \$f; done;
     for f in $(echo $MENUS); do echo MENU \$(md5sum 2>/dev/null < $MENU_DIR/\$f | cut -d' ' -f1) \$f; done;
+    echo JTAGFW \$(md5sum 2>/dev/null < $DEST/jtag/xusb_xp2.hex | cut -d' ' -f1);
+    echo JTAGCABLE \$(cat /sys/bus/usb/devices/*/idVendor 2>/dev/null | grep -c '^03fd\$');
+    echo LIBUSB \$(ls /usr/lib/*/libusb-1.0.so.0 2>/dev/null | head -1);
+    echo CORES \$(cd $DEST && python3 -c 'import m65cores; r = m65cores.Registry(); c = r.refresh(); print(\"%d_jtag_cores,%d_problems\" % (len([k for k in c if k.jtag]), len(r.problems)))' 2>/dev/null);
     echo CARD \$(stat -c %s $DEST/card.img 2>/dev/null)") || { echo "cannot reach $HOST"; exit 2; }
   for f in $FILES; do
     if echo "$out" | grep -q "^$(md5l "$HERE/$f")  $f\$"; then echo "ok    $DEST/$f"; else echo "DIFF  $DEST/$f"; bad=1; fi
@@ -433,6 +443,13 @@ check() {
   # must not reboot the Rockchip
   [ "$(echo "$out" | awk '/^CAD /{print $2}')" = "masked" ] && echo "ok    ctrl-alt-del.target masked" \
     || { echo "DIFF  ctrl-alt-del.target not masked"; bad=1; }
+  # JTAG cores: info only (the flash cores work without any of it)
+  local jfw jc; jfw=$(echo "$out" | awk '$1=="JTAGFW" {print $2}'); jc=$(echo "$out" | awk '$1=="JTAGCABLE" {print $2}')
+  if [ -n "$jfw" ]; then echo "info  JTAG cable firmware: $DEST/jtag/xusb_xp2.hex md5 $jfw"
+  else echo "info  JTAG cable firmware: none (M65_JTAG_FW=<xusb_xp2.hex> install; only for JTAG cores)"; fi
+  echo "info  JTAG cable on the module's USB: $([ "${jc:-0}" -gt 0 ] 2>/dev/null && echo present || echo absent) (JTAG cores need it; flash cores do not)"
+  [ -n "$(echo "$out" | awk '$1=="LIBUSB" {print $2}')" ] && echo "ok    libusb-1.0 (m65jtag.py)" || echo "WARN  libusb-1.0 missing: no JTAG cores (apt install libusb-1.0-0)"
+  echo "info  cores.conf: $(echo "$out" | awk '$1=="CORES" {print $2}' | tr _ ' ' | sed 's/^$/none (the flash cores only)/')"
   local card; card=$(echo "$out" | awk '$1=="CARD" {print $2}')
   if [ -n "$card" ]; then echo "ok    card.img $((card / 1048576)) MB (user data)"
   elif [ "$(echo "$out" | awk '/^CARDDEV/{print $2}')" = present ]; then echo "ok    no card.img; the card device is served (user data)"
@@ -529,6 +546,11 @@ install() {
       rsh "mkdir -p $DEST/hdd && tar -C $DEST/hdd -xf - && install -m 644 $DEST/hdd/m65hdd.service /etc/systemd/system/m65hdd.service &&
            rm $DEST/hdd/m65hdd.service && rm -f $DEST/hdd/hddsrv && systemctl daemon-reload && systemctl enable -q m65hdd.service &&
            echo 'm65hdd.service installed and enabled (it runs once $DEST/hdd/aexp.hdf exists)'" || { echo "hdd install FAILED"; exit 1; }
+  fi
+  if [ -n "${M65_JTAG_FW:-}" ]; then
+    [ -f "$M65_JTAG_FW" ] || { echo "M65_JTAG_FW=$M65_JTAG_FW: no such file"; exit 1; }
+    rsh "mkdir -p $DEST/jtag" && scp -q "$M65_JTAG_FW" "$HOST:$DEST/jtag/xusb_xp2.hex" \
+      && echo "JTAG cable firmware copied to $DEST/jtag/xusb_xp2.hex" || { echo "firmware copy FAILED"; exit 1; }
   fi
   echo "installed; m65io built.  Reboot the Rockchip (or: ssh ... sh $DEST/m65d_restart.sh), then: $0 check $HOST"
 }
