@@ -177,7 +177,8 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
    sudo rkdeveloptool rd
    ```
    Then unplug the mini-USB cable: the carrier's USB-A ports work only without it.  The way in is
-   the wired LAN (`end1`, DHCP; give the module a fixed lease on the router).  adb does not work on
+   the wired LAN (`end1`, DHCP: the address is in the router's client list; give the module a fixed
+   lease there).  adb does not work on
    this carrier; a module on WiFi only is not supported.  First boot: ssh as `radxa` (password
    `radxa`; the image starts ssh when no display is connected), `sudo -i`, then:
    ```
@@ -195,9 +196,10 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
    Add `M65_PLUG_HOST=<PC>:4530` for the smart-plug power-off (see "Power-off"), and `M65_HDMI=fpga`
    for the one-HDMI setup ("HDMI outputs"; default: the module's own HDMI port shows Linux).  It
    installs the overlays, packages, daemons, units, the IDE files and `/root/m65/m65d.env` (from
-   `rockchip/m65d.env.example`, only if there is none).  m65io starts only with a card: without an SD
-   card in the module's slot, create an empty card image now (module: `truncate -s 8G
-   /root/m65/card.img`; step 8 formats it).  Reboot the module.  Re-running `install` is safe; it
+   `rockchip/m65d.env.example`, only if there is none); the module needs internet access for the
+   packages.  m65io starts only with a card: with an SD card in the module's slot set `M65_CARD` now
+   (step 8), without one create an empty card image (module: `truncate -s 8G /root/m65/card.img`;
+   step 8 formats it).  Reboot the module.  Re-running `install` is safe; it
    never touches card images, ROMs, NVRAM or bitstreams, and in an existing m65d.env it changes only
    the lines named here.
 5. **First bitstream over JTAG** (volatile).  Copy the bitstreams to `/root/m65/bit/` first (module:
