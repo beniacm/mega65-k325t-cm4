@@ -150,8 +150,12 @@ RADXA_OFF="cups.service cups.socket cups.path samba-ad-dc.service avahi-daemon.s
   radxa-adbd@fcc00000.dwc3.service apt-daily.timer apt-daily-upgrade.timer man-db.timer
   bluetooth.service wpa_supplicant.service"
 
-# the board's sshd resets connections now and then: retry
-rsh() { local i; for i in 1 2 3 4 5; do timeout 300 ssh -o BatchMode=yes -o ConnectTimeout=5 "$HOST" "$@" && return 0; sleep 2; done; return 1; }
+# the board's sshd resets connections now and then: retry, but only when ssh itself failed (exit 255);
+# a failing remote command is reported once.  rshf FILE CMD: the same with FILE as stdin on every try
+rsh() { local i rc; for i in 1 2 3 4 5; do timeout 300 ssh -o BatchMode=yes -o ConnectTimeout=5 "$HOST" "$@"; rc=$?
+        [ $rc = 0 ] && return 0; [ $rc = 255 ] || return $rc; sleep 2; done; return 1; }
+rshf() { local f=$1 i rc; shift; for i in 1 2 3 4 5; do timeout 300 ssh -o BatchMode=yes -o ConnectTimeout=5 "$HOST" "$@" < "$f"; rc=$?
+        [ $rc = 0 ] && return 0; [ $rc = 255 ] || return $rc; sleep 2; done; return 1; }
 
 md5l() { md5sum "$1" | cut -d' ' -f1; }
 
@@ -488,9 +492,12 @@ install() {
                { mkdir -p $DEST/backup && { [ -e $DEST/backup/$RADXA_SPI_OVL.dtbo.orig ] || cp /boot/dtbo/$RADXA_SPI_OVL.dtbo $DEST/backup/$RADXA_SPI_OVL.dtbo.orig; } &&
                  install -m 644 spi3-new.dtbo /boot/dtbo/$RADXA_SPI_OVL.dtbo && echo 'SPI3 overlay: rx-sample-delay-ns ${RSD:-removed} (reboot)'; }; } && rm spi3-new.dtbo &&"
     fi
-    spi="{ python3 -c 'import spidev' 2>/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends python3-spidev python3-dev gcc libc6-dev make >/dev/null; } &&
-         { command -v loadkeys >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends kbd >/dev/null; } &&
-         { command -v mcopy >/dev/null && command -v mkfs.fat >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends mtools dosfstools >/dev/null; } &&
+    # apt: the package lists are fetched once, before the first package is installed (a freshly
+    # written image has none)
+    spi="aptin() { [ -n \"\$APTUP\" ] || { apt-get update -q >/dev/null || return 1; APTUP=1; }; DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \"\$@\" >/dev/null; } &&
+         { python3 -c 'import spidev' 2>/dev/null || aptin python3-spidev python3-dev gcc libc6-dev make; } &&
+         { command -v loadkeys >/dev/null || aptin kbd; } &&
+         { command -v mcopy >/dev/null && command -v mkfs.fat >/dev/null || aptin mtools dosfstools; } &&
          { [ -f /boot/dtbo/$RADXA_SPI_OVL.dtbo ] || mv /boot/dtbo/$RADXA_SPI_OVL.dtbo.disabled /boot/dtbo/$RADXA_SPI_OVL.dtbo; } &&
          $rsdi
          { [ '${M65_HDD:-0}' != 1 ] || [ -f /boot/dtbo/$RADXA_HDD_OVL.dtbo ] ||
@@ -514,8 +521,9 @@ install() {
   [ -z "$PLUG_SET" ] || penv="$penv && { grep -v '^M65_PLUG_HOST=' m65d.env; [ -z '$PLUG_HOST' ] || echo 'M65_PLUG_HOST=$PLUG_HOST'; } > m65d.env.new && mv m65d.env.new m65d.env"
   [ -z "$IO_HZ_SET" ] || penv="$penv && { grep -v '^M65IO_HZ=' m65d.env; [ -z '$IO_HZ' ] || echo 'M65IO_HZ=$IO_HZ'; } > m65d.env.new && mv m65d.env.new m65d.env"
   echo "copying to $HOST:$DEST"
-  tar -C "$HERE" -cf - $FILES $UNITS deploy/config.txt ide m65-safe.shutdown journald-m65.conf tmpfiles-m65.conf timesyncd-m65.conf m65-nm-ram.sh $RADXA_NMRAM_UNIT $RADXA_TMP_UNIT $RADXA_LEDS $vtar | \
-    rsh "mkdir -p $DEST && tar -C $DEST -xf - && cd $DEST && chmod 644 $(echo $FILES) && rm -f /usr/local/bin/m65run && install -m 755 m65run /usr/local/bin/m65run && rm -f m65io &&
+  T=$(mktemp); trap 'rm -f "$T"; [ -z "${DTBO_TMP:-}" ] || rm -rf "$DTBO_TMP"' EXIT
+  tar -C "$HERE" -cf "$T" $FILES $UNITS deploy/config.txt ide m65-safe.shutdown journald-m65.conf tmpfiles-m65.conf timesyncd-m65.conf m65-nm-ram.sh $RADXA_NMRAM_UNIT $RADXA_TMP_UNIT $RADXA_LEDS $vtar &&
+    rshf "$T" "mkdir -p $DEST && tar -C $DEST -xf - && cd $DEST && chmod 644 $(echo $FILES) && rm -f /usr/local/bin/m65run && install -m 755 m65run /usr/local/bin/m65run && rm -f m65io &&
          for u in $UNITS; do install -m 644 \$u /etc/systemd/system/\$u && rm \$u || exit 1; done &&
          $spi && $penv &&
          rm -r deploy && gcc -O2 -Wall -o m65io m65io.c &&
@@ -531,19 +539,19 @@ install() {
          ln -sfn /dev/null /etc/systemd/system/ctrl-alt-del.target &&    # mask (the image links it to reboot.target)
          systemctl daemon-reload && systemctl enable $ENABLE" || { echo "install FAILED"; exit 1; }
   if [ -f "$AEXP_SRC/aexp_screen.cfg_4_3" ] && [ -f "$AEXP_SRC/aexp_screen.cfg_16_9" ]; then
-    tar -C "$AEXP_SRC" -cf - $PRESETS | rsh "mkdir -p $PRESET_DIR && tar -C $PRESET_DIR --no-same-owner -xf - && chmod 644 $PRESET_DIR/*" \
+    tar -C "$AEXP_SRC" -cf "$T" $PRESETS && rshf "$T" "mkdir -p $PRESET_DIR && tar -C $PRESET_DIR --no-same-owner -xf - && chmod 644 $PRESET_DIR/*" \
       && echo "Amiga screen presets installed to $PRESET_DIR" || { echo "screen preset install FAILED"; exit 1; }
   else
     echo "WARN  no screen presets in $AEXP_SRC (M65_AEXP=<core repo>): the Amiga picture stays uncropped without aexp_screen.cfg"
   fi
-  tar -C "$HERE/lxshell/menus" -cf - $MENUS | rsh "mkdir -p $MENU_DIR && tar -C $MENU_DIR --no-same-owner -xf - && cd $MENU_DIR && chmod 644 $(echo $MENUS)" \
+  tar -C "$HERE/lxshell/menus" -cf "$T" $MENUS && rshf "$T" "mkdir -p $MENU_DIR && tar -C $MENU_DIR --no-same-owner -xf - && cd $MENU_DIR && chmod 644 $(echo $MENUS)" \
     && echo "Amiga menu data installed to $MENU_DIR:" $MENUS || { echo "menu install FAILED"; exit 1; }
   if [ "${M65_HDD:-0}" = 1 ] && [ $B = radxa-cm3 ]; then
     # the AExp hard disk service (never on the Luckfox: no hard disk link there): m65hdd.py + the unit
     # from this repo, hddsrv's sources from the core repo (built on the module at the service start)
     local hsrc=${M65_HDDSRV:-$HOME/projects/mega65/aexp-lx/K325T/hddsrv}
-    tar -cf - -C "$HERE/hdd" m65hdd.py -C "$HERE" m65hdd.service -C "$hsrc" hddsrv_core.c hddsrv_core.h hddsrv_linux.c | \
-      rsh "mkdir -p $DEST/hdd && tar -C $DEST/hdd -xf - && install -m 644 $DEST/hdd/m65hdd.service /etc/systemd/system/m65hdd.service &&
+    tar -cf "$T" -C "$HERE/hdd" m65hdd.py -C "$HERE" m65hdd.service -C "$hsrc" hddsrv_core.c hddsrv_core.h hddsrv_linux.c &&
+      rshf "$T" "mkdir -p $DEST/hdd && tar -C $DEST/hdd -xf - && install -m 644 $DEST/hdd/m65hdd.service /etc/systemd/system/m65hdd.service &&
            rm $DEST/hdd/m65hdd.service && rm -f $DEST/hdd/hddsrv && systemctl daemon-reload && systemctl enable -q m65hdd.service &&
            echo 'm65hdd.service installed and enabled (it runs once $DEST/hdd/aexp.hdf exists)'" || { echo "hdd install FAILED"; exit 1; }
   fi
