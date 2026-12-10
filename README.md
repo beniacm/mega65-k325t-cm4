@@ -57,7 +57,8 @@ firmware (BSD-2-Clause, `LICENSES/x16-smc-BSD-2-Clause.txt`).
 - Radxa CM3 (RK3566) in the CM4 socket, eMMC; or a Luckfox Core3566
 - Sipeed DVI Pmod on J11: the HDMI output (576p50)
 - Optional: a second display on the Radxa's own HDMI port for the Linux console ("HDMI outputs")
-- Xilinx JTAG cable for the first bitstream (Platform Cable USB; Digilent cables work with Vivado too)
+- JTAG cable for the first bitstream: Xilinx Platform Cable USB on the PC (Digilent cables work with
+  Vivado too), or a Digilent cable on the carrier, loaded from the module (step 5 of "Replicate")
 - USB keyboard, optional USB gamepads and mouse on the carrier's USB-A ports
 - A Linux PC on the same LAN; optional: an HDMI capture dongle (MS2130 type, UVC + USB audio) for the
   browser viewer, a smart plug for power-off
@@ -142,8 +143,9 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
 
 `<module>` is the module's address.  Commands marked "(module)" run there as root; the rest on the PC.
 
-1. **PC.**  Linux with git, python3, ssh, `dtc` (device-tree-compiler), Vivado 2025.2.1, exomizer and
-   libpng headers (for the MEGA65 build), and for the browser viewer `ffmpeg` and `arecord`.
+1. **PC.**  Linux with git, python3 with Pillow (`python3-pil`, for `scripts/m65shot.py`), ssh, `dtc`
+   (device-tree-compiler), `rkdeveloptool`, Vivado 2025.2.1, exomizer and libpng headers (for the
+   MEGA65 build), and for the browser viewer `ffmpeg` and `arecord`.
    ```
    git clone https://github.com/beniacm/mega65-k325t-cm4.git mega65 && cd mega65
    git clone -b radxacm3 https://github.com/beniacm/mega65-core-k325t-cm4.git mega65-core
@@ -160,51 +162,93 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
    clock only.  The Radxa build has no module picture (`K325T_LINUXFB=1` puts it back, for
    `M65_HDMI=fpga`); the core fork's README gives the pinned command that reproduces the flashed
    bitstream bit for bit.  Check the timing summary: the 54 MHz clock (`cpu54`) has little slack; if a build
-   misses it, try another `K325T_PLACE` (the core fork's README).  Also `make freezer_files` in
-   `mega65-core` for the card's system files (`mega65-core/sdcard-files/*.M65`), then replace
-   `sdcard-files/FREEZER.M65` with the patched one (`patches/freezer/README.md`).  X16: as described
+   misses it, try another `K325T_PLACE` (the core fork's README).  The card's 13 system files, in
+   `mega65-core`: `make freezer_files sdcard-files/BANNER.M65 sdcard-files/ONBOARD.M65`
+   (→ `mega65-core/sdcard-files/*.M65`); then build the patched freezer as in
+   `patches/freezer/README.md` and copy it over `sdcard-files/FREEZER.M65`.  X16: as described
    in the x16-k325t repository.  Optional C64: `K325T/build.sh radxacm3` in `c64mega65-k325t-cm4`.
-3. **Module OS.**  Radxa's Debian 12 image `radxa-cm3-rpi-cm4-io_bookworm_kde_r2` (check it against
-   Radxa's `r2.sha512sum`), written to the eMMC with rkdeveloptool, the module in maskrom on the
-   carrier's mini-USB port (USB 2207:350a):
+3. **Module OS.**  Radxa's Debian 12 image `radxa-cm3-rpi-cm4-io_bookworm_kde_r2`: check the
+   download `radxa-cm3-rpi-cm4-io_bookworm_kde_r2.output_512.img.xz` against Radxa's `r2.sha512sum`
+   (it covers the `.xz`), unpack it fresh (`xz -dk`), and write it to the eMMC with the module in
+   maskrom on the carrier's mini-USB port (USB 2207:350a); rkdeveloptool needs root:
    ```
-   rkdeveloptool db rk356x_spl_loader_ddr1056_v1.10.111.bin
-   rkdeveloptool wl 0 radxa-cm3-rpi-cm4-io_bookworm_kde_r2.output_512.img
-   rkdeveloptool rd
+   sudo rkdeveloptool db rk356x_spl_loader_ddr1056_v1.10.111.bin
+   sudo rkdeveloptool wl 0 radxa-cm3-rpi-cm4-io_bookworm_kde_r2.output_512.img
+   sudo rkdeveloptool rd
    ```
-   First boot (module, as the image's default user, then root): put the PC's ssh key into
-   `/root/.ssh/authorized_keys`, change the default passwords (`radxa`, `rock`),
-   `systemctl set-default multi-user.target`, `nmcli radio wifi off`.  Give the module a fixed DHCP
-   lease on the router (wired interface `end1`).
-4. **Set-up script.**
+   Then unplug the mini-USB cable: the carrier's USB-A ports work only without it.  The way in is
+   the wired LAN (`end1`, DHCP; give the module a fixed lease on the router).  adb does not work on
+   this carrier; a module on WiFi only is not supported.  First boot: ssh as `radxa` (password
+   `radxa`; the image starts ssh when no display is connected), `sudo -i`, then:
+   ```
+   mkdir -p -m 700 /root/.ssh && cat >> /root/.ssh/authorized_keys   # paste the PC's public key
+   hostnamectl set-hostname <name>      # one name per module (the image's name is the same on all)
+   systemctl enable ssh && systemctl set-default multi-user.target
+   nmcli radio wifi off
+   ```
+   Once `ssh root@<module>` works with the key: `passwd -l radxa; passwd -l rock` (module).
+4. **Set-up script.**  Accept the module's host key once (`ssh root@<module> true`; the script runs
+   ssh in batch mode), then:
    ```
    M65_SPI_RSD=5 M65IO_HZ=50000000 rockchip/deploy/setup_rockchip.sh install root@<module>
    ```
    Add `M65_PLUG_HOST=<PC>:4530` for the smart-plug power-off (see "Power-off"), and `M65_HDMI=fpga`
    for the one-HDMI setup ("HDMI outputs"; default: the module's own HDMI port shows Linux).  It
    installs the overlays, packages, daemons, units, the IDE files and `/root/m65/m65d.env` (from
-   `rockchip/m65d.env.example`, only if there is none).  Reboot the module.  Re-running `install` is
-   safe; it never touches card images, ROMs, NVRAM or bitstreams, and in an existing m65d.env it
-   changes only the lines named here.
-5. **First bitstream over JTAG** (volatile).  Cable on the module's USB port: install with
-   `M65_JTAG_FW=<Vivado>/data/xicom/xusb_xp2.hex`, copy the bitstream to `/root/m65/bit/`, then
-   (module) `python3 /root/m65/m65jtag.py load /root/m65/bit/qmtech-k325t-cm4-radxacm3.bit`
-   ("Cores loaded over JTAG from the module").  Cable on the PC: `scripts/jtag/setup_jtag_udev.sh`
-   once, then `scripts/program.sh mega65-core/bin/qmtech-k325t-cm4-radxacm3.bit`.
+   `rockchip/m65d.env.example`, only if there is none).  m65io starts only with a card: without an SD
+   card in the module's slot, create an empty card image now (module: `truncate -s 8G
+   /root/m65/card.img`; step 8 formats it).  Reboot the module.  Re-running `install` is safe; it
+   never touches card images, ROMs, NVRAM or bitstreams, and in an existing m65d.env it changes only
+   the lines named here.
+5. **First bitstream over JTAG** (volatile).  Copy the bitstreams to `/root/m65/bit/` first (module:
+   `mkdir -p /root/m65/bit`).
+   - Xilinx cable on the PC: `scripts/jtag/setup_jtag_udev.sh` once, then
+     `scripts/program.sh mega65-core/bin/qmtech-k325t-cm4-radxacm3.bit`.
+   - Xilinx cable on a carrier USB-A port, loaded from the module: `install` with
+     `M65_JTAG_FW=<Vivado>/data/xicom/xusb_xp2.hex` (Xilinx's cable firmware, not in this repository),
+     then (module) `python3 /root/m65/m65jtag.py load /root/m65/bit/qmtech-k325t-cm4-radxacm3.bit`
+     ("Cores loaded over JTAG from the module").
+   - Digilent (FT2232) cable on a carrier USB-A port, loaded from the module (`apt install
+     openfpgaloader`):
+     ```
+     sh /root/m65/m65d_stop.sh
+     openFPGALoader -c digilent --detect                          # idcode 0x3651093, xc7k325t
+     openFPGALoader -c digilent /root/m65/bit/qmtech-k325t-cm4-radxacm3.bit
+     sh /root/m65/m65d_restart.sh
+     ```
+   Then `M65_HOST=<module> scripts/m65ctl.py status`: `link_verified=1`.  `linktest.py` (module, m65d
+   stopped) proves the four SPI lines BCM8-11 at each rate; the other CM4 lines are not tested by it.
 6. **Flash** (module), while the MEGA65 or the X16 core runs (both pass the flash through; X16
-   builds before "t3g" did not).  Copy the bitstreams to `/root/m65/bit/` first.
+   builds before "t3g" did not).
    ```
    python3 /root/m65/m65flash.py backup /root/m65/backup/flash_orig.bin
    python3 /root/m65/m65flash.py write 0 /root/m65/bit/qmtech-k325t-cm4-radxacm3.bit
    python3 /root/m65/m65flash.py write 1 /root/m65/bit/x16_k325t_radxacm3.bit
    ```
-   Then `M65_SLOT1=x16` in `/root/m65/m65d.env`.  From now on the module and the flash are enough;
-   power-on loads the MEGA65 from slot 0.
-7. **ROM files** (module): `/root/m65/x16/rom.bin` = the X16 ROM.  The MEGA65 ROM goes onto the
+   `write` erases only the 64 KB sectors it programs: old bytes behind a shorter image stay (they are
+   never loaded).  Then `M65_SLOT1=x16` in `/root/m65/m65d.env`.  From now on the module and the
+   flash are enough; power-on loads the MEGA65 from slot 0.
+7. **ROM files** (module): `/root/m65/x16/rom.bin` = `rom.bin` of the X16 ROM release R49 (262,144
+   bytes, md5 c3b8d740e5d0260ebc35ff9f28d81cd0).  The MEGA65 ROM goes onto the
    card (next step); build it on the PC with `scripts/make_rom.sh` ("MEGA65 ROM").
 8. **SD card** in the module's slot: `M65_CARD=/dev/disk/by-path/platform-fe2b0000.mmc` in m65d.env,
    `sh /root/m65/m65d_restart.sh` (module).  Partition it with the MEGA65's FDISK (this erases the
    whole card, an X16 partition included), fill it, then add the X16 partition: see "SD card".
+   Without an SD card: format the image from step 4 (at least 4 GiB) with FDISK and fill it on the
+   PC; read the screen between the steps (`scripts/m65shot.py --text`):
+   ```
+   M65_HOST=<module> scripts/m65ctl.py utilmenu
+   M65_HOST=<module> scripts/m65ctl.py type 2                      # FDISK: card 0 with the image's size
+   M65_HOST=<module> scripts/m65ctl.py type 0
+   M65_HOST=<module> scripts/m65ctl.py typecase 'DELETE EVERYTHING\n'
+   ssh root@<module> sh /root/m65/m65d_stop.sh
+   ssh root@<module> tar -C /root/m65 -Scf - card.img | tar -xSf -
+   scripts/sd_populate.sh card.img
+   tar -Scf - card.img | ssh root@<module> 'tar -C /root/m65 --no-same-owner -xSf - && sh /root/m65/m65d_restart.sh'
+   M65_HOST=<module> scripts/m65ctl.py reset                       # BASIC 65
+   ```
+   Make each module's card this way: a copied card also copies the MEGA65's settings (card LBA 1,
+   with its Ethernet MAC address).
 9. **First start checks.**  Reboot the module, then:
    ```
    rockchip/deploy/setup_rockchip.sh check root@<module>     # "matches the repo"; info lines for your data
@@ -214,6 +258,8 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
    M65_HOST=<module> scripts/m65ctl.py x16state               # input = at the READY prompt
    M65_HOST=<module> scripts/m65ctl.py core mega65
    ```
+   After a cold power-on the BASIC banner can show `NO-RTC-2000`: m65d sets the clock once NTP has
+   synchronised, which can be after the boot reset; `DT$` and `TI$` are right from then on.
 10. **Browser viewer** on the PC with the capture dongle: `scripts/m65web.py --bind <PC>:8770 --m65
     <module> [--x16-rom FILE]` ("Browser viewer").
 
@@ -249,7 +295,8 @@ Stream a log to the PC to keep it: `ssh root@<module> tail -F /run/m65/m65d.log 
 
 `scripts/m65ctl.py <command>` sends one line to m65d (TCP 4511) and prints the reply (`ok ...` /
 `err ...`); `scripts/m65ctl.py mon <cmd>` talks to the MEGA65 serial monitor (TCP 4510).  The host is
-`$M65_HOST` (default 192.168.1.143).
+`$M65_HOST`: set it (`export M65_HOST=<module>`); the built-in default 192.168.1.143 is the old
+reference module.
 
 | command | does |
 |---|---|
@@ -514,7 +561,8 @@ Card layout on the reference rig (29.1 GiB card):
    must print nothing): mount `/dev/mmcblk1p1` with `-o shortname=winnt`, copy `MEGA65.ROM`,
    `mega65-core/sdcard-files/*.M65` and your files, `sync`, `umount`, `blockdev --flushbufs
    /dev/mmcblk1`.  Copy `MEGA65.ROM` and the `.M65` files first: HYPPO needs them contiguous.
-   For an image file on the PC, `scripts/sd_populate.sh <card.img> [dir ...]` does the same.
+   For an image file on the PC, `scripts/sd_populate.sh <card.img> [dir ...]` does the same; it copies
+   everything in `sdimage/extra/`.
 3. **X16 partition** (module, daemons still stopped).  `rockchip/x16/x16part.py` (installed as
    `/root/m65/x16/x16part.py`) changes only what it lists; every step is a dry run without
    `--apply`, and with `--apply` it saves each sector it changes into `--save DIR` first (`undo`
@@ -735,7 +783,7 @@ build, load and run on the MEGA65 via `m65run`, K = `m65doc`), cc65 2.19 built b
 | `scripts/sdlinktest.py`, `scripts/eth_test.py`, `scripts/attic_test.py`, `scripts/attic_bench.py`, `scripts/chipram_test.py`, `scripts/colourram_test.py`, `scripts/rasterdma_test.py`, `scripts/rrb_list_test.py`, `scripts/rrb_stress.py`, `scripts/rrb_diag.py` | board tests |
 | `patches/freezer/` | MEGA65 freezer with the 54 MHz entry: patch and build note |
 
-The PC scripts take the module's address from `M65_HOST` (default 192.168.1.143).
+The PC scripts take the module's address from `M65_HOST`: set it (`export M65_HOST=<module>`).
 
 ## Tests without hardware
 
