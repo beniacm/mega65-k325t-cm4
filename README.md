@@ -19,16 +19,16 @@ affiliated with the MEGA e.V., the C64MEGA65 authors or the X16 project.
 | [`beniacm/mega65-core-k325t-cm4`](https://github.com/beniacm/mega65-core-k325t-cm4) | MEGA65 core fork with the `qmtech-k325t-cm4` and `qmtech-k325t-cm4-radxacm3` targets |
 | [`beniacm/c64mega65-k325t-cm4`](https://github.com/beniacm/c64mega65-k325t-cm4) | C64MEGA65 V5.2 fork with the `K325T/` port |
 | [`beniacm/x16-k325t`](https://github.com/beniacm/x16-k325t) | X16-compatible core for this carrier |
+| [`beniacm/2RX16`](https://github.com/beniacm/2RX16) | fork of Second Reality X16 with the port to the MEGA65 core's VERA-compatible extension |
 
 The combination running on the reference rig (Radxa CM3), tested together:
 
 | part | version |
 |---|---|
-| this repository | tag `rig-2026-12-09` |
-| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` tag `rig-2026-12-09` (built at commit `e885bf3f3`; documentation on top), target `qmtech-k325t-cm4-radxacm3` with the 54 MHz CPU mode and without the module picture (configuration data 7,283,252 bytes as `m65flash.py` counts, md5 5237d38eaaa010c16e8a27d713164bb7) |
+| this repository | tag `rig-2026-12-10` |
+| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` tag `rig-2026-12-10` (built at commit `888a0ef6c` with the pinned command in that repository's README; clean-up of bench scripts and documentation on top), target `qmtech-k325t-cm4-radxacm3` with the 54 MHz CPU mode, without the module picture, with the VERA-compatible extension (off by default; configuration data 7,674,156 bytes as `m65flash.py` counts, md5 fdc3e79fbead5c88e371069e8aff479f). The build before it, without the extension: tag `rig-2026-12-09` (md5 5237d38eaaa010c16e8a27d713164bb7) |
 | MEGA65 freezer | `FREEZER.M65` with the 54 MHz entry, `patches/freezer/` (md5 e13de3bdda774c422dcc94b6aaf8cf4a) |
-| MEGA65 core with the VERA-compatible extension, flash slot 0 | TBD-by-lead: `mega65-core-k325t-cm4` tag, commit, configuration data size and md5 |
-| Second Reality X16 for the MEGA65 (`2RX16M65.D81`, `REALITY.M65`) | TBD-by-lead: `2RX16` tag / commit |
+| Second Reality X16 for the MEGA65 (`2RX16M65.D81`, `REALITY.M65`) | [`beniacm/2RX16`](https://github.com/beniacm/2RX16) tag `rig-2026-12-10`, built with `make blob TARGET=m65 GIT_REV=e70f262c` (`REALITY.M65` sha256 489536e2..., loader `SECOND.M65` sha256 70d1806e...) |
 | X16 core, flash slot 1 | `x16-k325t` tag `rig-2026-12-09` (bitstream "t4b": 1 MB banked RAM, no module picture; configuration data md5 d5f293f85196e603fff9ada848a8cd85, X16 interface version 6) |
 | C64 core (optional, slot 1 instead of the X16) | `c64mega65-k325t-cm4` branch `qmtech-k325t-cm4`, commit `88c11ff`, `K325T/build.sh radxacm3` |
 | module OS | Radxa Debian 12 image `radxa-cm3-rpi-cm4-io_bookworm_kde_r2`, kernel 6.1.84-18-rk2410-nocsf |
