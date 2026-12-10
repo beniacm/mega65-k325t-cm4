@@ -677,7 +677,7 @@ def test_installer_ships_menus():
     src = open(os.path.join(os.path.dirname(HERE), 'deploy', 'setup_rockchip.sh')).read()
     assert 'DEST=/root/m65\n' in src and 'MENU_DIR=$DEST/menus\n' in src
     assert 'MENUS=$(cd "$HERE/lxshell/menus" && ls *.menu)' in src
-    assert 'tar -C "$HERE/lxshell/menus" -cf - $MENUS | rsh "mkdir -p $MENU_DIR' in src
+    assert 'tar -C "$HERE/lxshell/menus" -cf "$T" $MENUS && rshf "$T" "mkdir -p $MENU_DIR' in src
     assert 'echo MENU ' in src and '"ok    $MENU_DIR/$f"' in src
     m65d = open(os.path.join(os.path.dirname(HERE), 'm65d.py')).read()
     assert '"--amiga-menus", default=os.environ.get("M65_AMIGA_MENUS", "/root/m65/menus")' in m65d
