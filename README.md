@@ -27,12 +27,13 @@ The combination running on the reference rig (Radxa CM3), tested together:
 
 | part | version |
 |---|---|
-| this repository | tag `rig-2026-12-11a` (tag `rig-2026-12-11` cannot switch from the MEGA65 to flash slot 1 with this slot 0 build: `m65d.py` gave the FPGA the slot address divided by 256; fixed here) |
+| this repository | tag `rig-2026-12-11b` (adds the Next-compatible core and JTAG loads through a Digilent cable; `rig-2026-12-11a` fixed the switch from the MEGA65 to flash slot 1, which tag `rig-2026-12-11` cannot do with this slot 0 build) |
 | MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` tag `rig-2026-12-11` (built at commit `5ba87f7cf` with the pinned command in that repository's README; documentation on top), target `qmtech-k325t-cm4-radxacm3` with the 54 MHz CPU mode, without the module picture, with the VERA-compatible extension and its turbo access mode (both off by default; configuration data 8,035,144 bytes as `m65flash.py` counts, md5 0321529f85efb33da51f398d729342ab). The builds before it: tag `rig-2026-12-10` (the extension without the turbo access mode, md5 fdc3e79fbead5c88e371069e8aff479f), tag `rig-2026-12-09` (without the extension, md5 5237d38eaaa010c16e8a27d713164bb7) |
 | MEGA65 freezer | `FREEZER.M65` with the 54 MHz entry, `patches/freezer/` (md5 e13de3bdda774c422dcc94b6aaf8cf4a) |
 | Second Reality X16 for the MEGA65 (`2RX16M65.D81`, `REALITY.M65`) | [`beniacm/2RX16`](https://github.com/beniacm/2RX16) tag `rig-2026-12-10`, built with `make blob TARGET=m65 GIT_REV=e70f262c` (`REALITY.M65` sha256 489536e2..., loader `SECOND.M65` sha256 70d1806e...) |
-| Another World for the MEGA65 (`AW65.D81`; data file `ANOTHER.M65` built from your own copy of the MS-DOS version) | [`beniacm/anotherx16`](https://github.com/beniacm/anotherx16) commit `b2ae508`, built with `make TARGET=m65 d81` |
+| Another World for the MEGA65 (`AW65.D81`; data file `ANOTHER.M65` built from your own copy of the MS-DOS version) | [`beniacm/anotherx16`](https://github.com/beniacm/anotherx16) commit `b2ae508`, built with `make TARGET=m65 d81`; the native version for the stock MEGA65 core (no extension needed): release `m65-native-v0.1` of the same repository |
 | X16 core, flash slot 1 | `x16-k325t` tag `rig-2026-12-09` (bitstream "t4b": 1 MB banked RAM, no module picture; configuration data md5 d5f293f85196e603fff9ada848a8cd85, X16 interface version 6) |
+| Next-compatible core, loaded over JTAG | [`beniacm/next-k325t`](https://github.com/beniacm/next-k325t) tag `rig-2026-12-11` (machine id 0x1A; configuration data md5 6931c6ea3dd29daaf4328200735a504e; boots 10 of 10 under two placements) |
 | C64 core (optional, slot 1 instead of the X16) | `c64mega65-k325t-cm4` branch `qmtech-k325t-cm4`, commit `88c11ff`, `K325T/build.sh radxacm3` |
 | module OS | Radxa Debian 12 image `radxa-cm3-rpi-cm4-io_bookworm_kde_r2`, kernel 6.1.84-18-rk2410-nocsf |
 | daemons (md5 prefixes) | `m65d.py` 15e626cc, `m65input.py` 7f0e8399, `m65io.c` 3d567120, `m65kbdmap.py` 9081578f, `m65x16.py` 9b59f857, `m65x16card.py` decb1927, `x16/x16part.py` a354bfd8 |
