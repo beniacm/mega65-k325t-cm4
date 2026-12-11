@@ -13,8 +13,9 @@ power-on), 1 at 0x800000.
                                          (first 512 bytes $FF) and does not auto-start it or
                                          warn; the FPGA skips the $FF bytes before the sync.
   m65flash.py verify <slot|0xaddr> <file.bit|file.bin>
-  m65flash.py boot <slot|0xaddr>         reboot the FPGA into that slot (C64 core: bridge
-                                         IPROG; MEGA65 core: $D6C8..$D6CF via m65d)
+  m65flash.py boot 0                     reboot the FPGA into slot 0 (cores with the bridge's
+                                         IPROG; the MEGA65 core: m65d `core`).  Other addresses are
+                                         refused: the cores' IPROG gets them wrong (m65d `core slot1`)
 
 Frame: 0x50, len_hi, len_lo, len data bytes, 2 pads; the answer to data byte k comes
 back in frame byte k + 5 (FPGA shifts each byte at ~27 MHz, two bytes behind).
@@ -169,6 +170,12 @@ def main():
         verify(addr, data)
     elif a[0] == "boot":
         addr = where(a[1])
+        if addr != 0:
+            # the cores' bridge IPROG (rk_iprog.vhdl) writes WBSTAR = address >> 8, but WBSTAR is the
+            # byte address: from 0x8000 the FPGA reads on through slot 0 and stays unconfigured when
+            # slot 0's data holds the sync pattern (README "Known limits"); 0 is the same either way
+            sys.exit("boot 0x%06x refused: the cores' bridge IPROG cannot address it correctly yet; "
+                     "use m65d (`m65ctl.py core slot1`: via the MEGA65's reconfig)" % addr)
         spi.xfer2([0x60, (addr >> 24) & 0xFF, (addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF,
                    0xA5])
         print("IPROG 0x%06x requested (C64 core); the MEGA65 core reboots via m65d 'core'" % addr)
