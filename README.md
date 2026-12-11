@@ -36,7 +36,7 @@ The combination running on the reference rig (Radxa CM3), tested together:
 | Next-compatible core, loaded over JTAG | [`beniacm/next-k325t`](https://github.com/beniacm/next-k325t) tag `rig-2026-12-11` (machine id 0x1A; configuration data md5 6931c6ea3dd29daaf4328200735a504e; boots 10 of 10 under two placements) |
 | C64 core (optional, slot 1 instead of the X16) | `c64mega65-k325t-cm4` branch `qmtech-k325t-cm4`, commit `88c11ff`, `K325T/build.sh radxacm3` |
 | module OS | Radxa Debian 12 image `radxa-cm3-rpi-cm4-io_bookworm_kde_r2`, kernel 6.1.84-18-rk2410-nocsf |
-| daemons (md5 prefixes) | `m65d.py` 15e626cc, `m65input.py` 7f0e8399, `m65io.c` 3d567120, `m65kbdmap.py` 9081578f, `m65x16.py` 9b59f857, `m65x16card.py` decb1927, `x16/x16part.py` a354bfd8 |
+| daemons (md5 prefixes) | `m65d.py` 4d165ac1, `m65input.py` 5639f084, `m65io.c` 7796b9d8, `m65kbdmap.py` 9081578f, `m65x16.py` 9b59f857, `m65x16card.py` decb1927, `x16/x16part.py` a354bfd8, `m65jtag.py` 801b9298, `m65cores.py` cf38cd07, `m65zxn.py` d1879f7b, `zxnkeys.py` 51468a18, `m65zxncard.py` 6474f1f7 |
 
 ## Not in this repository
 
