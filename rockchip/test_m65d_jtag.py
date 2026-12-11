@@ -166,6 +166,10 @@ ref = run_scenario(REF, "ref")
 new = run_scenario(DIR, "new")
 check(ref is not None and new is not None, "the scenario ran against both m65d versions")
 if ref and new:
+    # the one intended change since the reference: the MEGA65's reconfig gets the flash byte address
+    # (0x800000) instead of addr >> 8 (0x8000, found wrong on rig B 2026-12-11)
+    ref = [[t[0], t[1], ["sffd36c8 00 00 80 00" if l == "sffd36c8 00 80 00 00" else l for l in t[2]]] + t[3:]
+           if len(t) > 2 and isinstance(t[2], list) else t for t in ref]
     same = [i for i, (a, b) in enumerate(zip(ref, new)) if a == b]
     for a, b in zip(ref, new):
         if a != b:
@@ -174,8 +178,8 @@ if ref and new:
           "flash cores without cores.conf / cable: %d of %d steps identical (replies, monitor lines, IPROG "
           "frames, caps apart from corelist= / jtag=)" % (len(same), len(ref)))
     check(any(t[0] == "core mega65" and t[3] == [[0x60, 0, 0, 0, 0, 0xA5]] for t in new)
-          and any(t[0] == "core slot1" and t[2] == ["sffd36c8 00 80 00 00", "sffd36cf 42"] for t in new),
-          "control: the scenario really switches (IPROG frame to 0, MEGA65 reconfig to 0x800000)")
+          and any(t[0] == "core slot1" and t[2] == ["sffd36c8 00 00 80 00", "sffd36cf 42"] for t in new),
+          "control: the scenario really switches (IPROG frame to 0, MEGA65 reconfig to byte address 0x800000)")
 
 # ---------------------------------------------------------------- 2. JTAG cores, in this process
 frames = []

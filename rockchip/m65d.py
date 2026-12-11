@@ -1240,9 +1240,12 @@ class Daemon:
             self.via_mega65 = (target, time.time() + 30.0)
             addr = 0
         if cur == 1:
-            # MEGA65: its own reconfig ($D6C8..$D6CB boot address, $D6CF <- $42 triggers)
-            # WBSTAR takes the SPI address in 256-byte units ("shifted by 8 bits")
-            w = addr >> 8
+            # MEGA65: its own reconfig ($D6C8..$D6CB = WBSTAR, low byte first; $D6CF <- $42 triggers).
+            # WBSTAR is the flash BYTE address (measured 2026-12-11: 0x00800000 starts slot 1 in 1.6 s,
+            # 0x006AC000 / 0x00700000 too; the old value addr >> 8 = 0x8000 only worked because the
+            # FPGA scanned on from 32 KB through slot 0's data to slot 1's sync word, and fails once a
+            # slot 0 build holds the sync pattern by chance: AA995566 at 0x6ABEE6 in rig-2026-12-11's)
+            w = addr
             self.monitor("sffd36c8 %02x %02x %02x %02x" % (w & 0xFF, (w >> 8) & 0xFF,
                                                            (w >> 16) & 0xFF, w >> 24))
             self.monitor("sffd36cf 42")
