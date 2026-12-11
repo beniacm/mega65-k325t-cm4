@@ -297,7 +297,7 @@ def slot1_via_mega65(m):
             assert mons == []
             cur[0] = 1
             d.via_mega65_step(1, t + 4.1)
-            assert mons == ['sffd36c8 00 80 00 00', 'sffd36cf 42'], mons
+            assert mons == ['sffd36c8 00 00 80 00', 'sffd36cf 42'], mons   # byte address (2026-12-11)
             d.via_mega65_step(1, t + 6.0)           # done: nothing more
             assert len(mons) == 2 and iprogs == [0]
             # C64 -> MEGA65: one IPROG to 0; MEGA65 -> Amiga: the reconfig, no IPROG
