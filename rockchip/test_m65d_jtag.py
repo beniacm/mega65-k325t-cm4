@@ -14,11 +14,11 @@ stubbed; m65jtag.py is replaced by a fake loader (a script in WORKDIR that print
    rockchip/ files of commit 4cb7c91, the last one before JTAG cores, taken with git) and against
    DIR's, without a cores.conf and without a cable; replies, monitor lines and non-INPUT SPI frames
    must be identical.  caps must be identical apart from the two new keys.
-2. JTAG cores (DIR's m65d only), each with its failing control: a registry line makes `core other`
-   start the loader with exactly "load FILE --expect-core 9"; while it runs not one SPI frame goes
-   out, `core` answers core=None loading=other, other commands answer "err busy", `cores` shows the
+2. JTAG cores (DIR's m65d only), each with its failing control: a registry line makes `core next`
+   start the loader with exactly "load FILE --expect-core 6"; while it runs not one SPI frame goes
+   out, `core` answers core=None loading=next, other commands answer "err busy", `cores` shows the
    progress, a core request (command or hotkey) is queued; afterwards `core` names the JTAG core
-   (jtag=other), INPUT frames resume, the queued request leaves the core without IPROG by JPROGRAM
+   (jtag=next), INPUT frames resume, the queued request leaves the core without IPROG by JPROGRAM
    ("reboot --expect-core 1"); a failed load is reported (last.ok false, recovered); a hanging
    loader is killed after the limit; a missing file, a missing cable and an unknown name are refused
    without starting anything; a JTAG core with a flash core's id (x16old, 5) reloads the flash core
@@ -230,13 +230,13 @@ sys.exit(c["rc"])
 m.JTAG_SCRIPT = FAKE
 cable = {"on": True}
 m.cable_present = lambda root=None: cable["on"]
-OTHERBIT = os.path.join(WORK, "other.bit")
-open(OTHERBIT, "wb").write(b"\0" * 1000000)         # ~3.5 s at the default rate estimate
+NEXTBIT = os.path.join(WORK, "next.bit")
+open(NEXTBIT, "wb").write(b"\0" * 1000000)         # ~3.5 s at the default rate estimate
 X16OLD = os.path.join(WORK, "x16old.bit")
 open(X16OLD, "wb").write(b"\0" * 1000)
 CONF = os.path.join(WORK, "cores.conf")
-open(CONF, "w").write("other 9 jtag:%s Other core\nx16old 5 jtag:%s\nghost 7 jtag:%s/missing.bit\n"
-                      % (OTHERBIT, X16OLD, WORK))
+open(CONF, "w").write("next 6 jtag:%s Next-compatible core\nx16old 5 jtag:%s\nghost 7 jtag:%s/missing.bit\n"
+                      % (NEXTBIT, X16OLD, WORK))
 os.environ.update(M65_SLOT1="x16", M65_CORES=CONF, M65_HDMI="own")
 os.makedirs(os.path.join(WORK, "drm", "card0-HDMI-A-1"), exist_ok=True)
 open(os.path.join(WORK, "drm", "card0-HDMI-A-1", "status"), "w").write("disconnected\n")
@@ -276,7 +276,7 @@ def switch_core(target):
 d.switch_core = switch_core
 
 
-def fake(rc=0, secs=1.2, result="result ok seconds=1.2 data_seconds=1.1 done=1 core=9"):
+def fake(rc=0, secs=1.2, result="result ok seconds=1.2 data_seconds=1.1 done=1 core=6"):
     json.dump({"rc": rc, "secs": secs, "result": result}, open(CTL, "w"))
     if os.path.exists(ARGV):
         os.remove(ARGV)
@@ -306,8 +306,8 @@ def cores():
 run(0.3)
 check(d.core == 1, "the MEGA65 runs at the start")
 cj = cores()
-check([c["name"] for c in cj.get("cores", [])] == ["mega65", "x16", "other", "x16old", "ghost"]
-      and cj["cores"][2]["title"] == "Other core" and cj["cable"] is True,
+check([c["name"] for c in cj.get("cores", [])] == ["mega65", "x16", "next", "x16old", "ghost"]
+      and cj["cores"][2]["title"] == "Next-compatible core" and cj["cable"] is True,
       "cores: the flash cores, then the registry's JTAG cores, titles, cable")
 caps = d.command("caps")
 check("corelist=1" in caps and "jtag=cable" in caps, "caps: corelist=1 jtag=cable")
@@ -316,40 +316,40 @@ check("corelist=1" in caps and "jtag=cable" in caps, "caps: corelist=1 jtag=cabl
 fake()
 r1 = d.command("core ghost")
 cable["on"] = False
-r2 = d.command("core other")
+r2 = d.command("core next")
 cable["on"] = True
 r3 = d.command("core nosuch")
 check(r1.startswith("err core ghost") and "missing" in r1 and r2.startswith("err") and "cable" in r2
-      and r3.startswith("err core") and "|other|x16old|ghost" in r3 and argvs() == [] and d.jtag is None,
+      and r3.startswith("err core") and "|next|x16old|ghost" in r3 and argvs() == [] and d.jtag is None,
       "refused without a loader: missing file, no cable, unknown name (%s | %s | %s)" % (r1, r2, r3))
 
 # a load
 fake(secs=1.5)
 n0 = len(frames)
-r = d.command("core other")
-check(r.startswith("ok loading other over JTAG"), "core other: %s" % r)
-check(d.command("core") == "ok core=None slot1=x16 loading=other", "core during the load: core=None loading=other")
+r = d.command("core next")
+check(r.startswith("ok loading next over JTAG"), "core next: %s" % r)
+check(d.command("core") == "ok core=None slot1=x16 loading=next", "core during the load: core=None loading=next")
 busy = [d.command(c) for c in ("status", "type hello", "reset", "sd", "view toggle", "x16state")]
-check(all(b.startswith("err busy: JTAG load of other") for b in busy), "other commands answer busy: %s" % busy[0])
+check(all(b.startswith("err busy: JTAG load of next") for b in busy), "other commands answer busy: %s" % busy[0])
 check(d.command("inputs").startswith("ok") and d.command("caps").startswith("ok caps"),
       "inputs and caps still answer during the load")
 run(0.6)
 cj = cores()
-check(cj.get("loading", {}).get("name") == "other" and cj["loading"]["progress"] > 0 and cj["running"] is None,
-      "cores during the load: loading other, progress %s" % cj.get("loading", {}).get("progress"))
+check(cj.get("loading", {}).get("name") == "next" and cj["loading"]["progress"] > 0 and cj["running"] is None,
+      "cores during the load: loading next, progress %s" % cj.get("loading", {}).get("progress"))
 marks.clear()
 q = d.command("core mega65")
 check(q.startswith("ok queued mega65"), "a core request during the load is queued: %s" % q)
-bridge.update(core=9)
+bridge.update(core=6)
 ends.clear()
 run(3.0, lambda: d.jtag is None or d.jtag["kind"] == "reboot")
 # (the queued request, applied as the load ends, reads the core id: the first frame after the load)
 check(len(marks) >= 2 and marks[1] == n0, "not one SPI frame from the start to the end of the load (%d)"
       % ((marks[1] if len(marks) > 1 else len(frames)) - n0))
-check(argvs()[:1] == [["load", OTHERBIT, "--expect-core", "9"]],
-      "the loader got exactly: load FILE --expect-core 9 (%s)" % argvs()[:1])
-# the queued `core mega65` from core 9 (no IPROG in its bridge): JPROGRAM, started as the load ended
-check(d.jtag is not None and d.jtag["kind"] == "reboot", "the queued request: JPROGRAM (reboot) from core 9")
+check(argvs()[:1] == [["load", NEXTBIT, "--expect-core", "6"]],
+      "the loader got exactly: load FILE --expect-core 6 (%s)" % argvs()[:1])
+# the queued `core mega65` from core 6 (no IPROG in its bridge): JPROGRAM, started as the load ended
+check(d.jtag is not None and d.jtag["kind"] == "reboot", "the queued request: JPROGRAM (reboot) from core 6")
 bridge.update(core=1)
 run(4.0, lambda: d.jtag is None)
 check(argvs()[-1:] == [["reboot", "--expect-core", "1"]], "the loader got: reboot --expect-core 1 (%s)" % argvs()[-1:])
@@ -358,15 +358,15 @@ check(d.core == 1 and d.command("core") == "ok core=mega65 slot1=x16", "the MEGA
 
 # a load that ends; the core is reported as the JTAG core; INPUT resumes
 fake(secs=0.6)
-d.command("core other")
-bridge.update(core=9)
+d.command("core next")
+bridge.update(core=6)
 ends.clear()
 run(3.0, lambda: d.jtag is None)
 t1 = ends[0][1] if ends else time.time()
 run(0.6)
-check(d.command("core") == "ok core=other slot1=x16 jtag=other", "after the load: %s" % d.command("core"))
+check(d.command("core") == "ok core=next slot1=x16 jtag=next", "after the load: %s" % d.command("core"))
 check(any(f[0] == 0x30 for t, f in frames if t >= t1), "INPUT frames go out again after the load")
-check(cores()["last"]["ok"] is True and cores()["last"]["name"] == "other", "cores: last load ok")
+check(cores()["last"]["ok"] is True and cores()["last"]["name"] == "next", "cores: last load ok")
 
 # hotkey during a load: queued, not lost
 fake(secs=1.0)
@@ -397,7 +397,7 @@ check(d.command("core") == "ok core=x16 slot1=x16", "control: after a flash swit
 
 # a failed load with recovery
 fake(rc=5, secs=0.6, result="result fail why=not_configured seconds=0.6 done=0 recovered=1")
-d.command("core other")
+d.command("core next")
 bridge.update(core=1)
 run(3.0, lambda: d.jtag is None)
 run(0.4)
@@ -410,7 +410,7 @@ check(d.command("core") == "ok core=mega65 slot1=x16", "control: no jtag= after 
 m.JTAG_TIMEOUT_MIN = 1.0
 fake(secs=30.0)
 d.jtag_rate = 10 ** 9                      # estimate ~1.5 s -> limit max(1, 4.5) s
-d.command("core other")
+d.command("core next")
 t0 = time.time()
 run(8.0, lambda: d.jtag is None)
 check(d.jtag is None and time.time() - t0 < 7.0 and cores()["last"]["why"] == "timeout",

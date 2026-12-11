@@ -280,7 +280,7 @@ check(rc == 0 and not after_load and rc2 == 0 and f.from_flash and "core=1" in o
       "reboot after a JTAG load: JPROGRAM alone, the flash configuration runs (exit %d)" % rc2)
 check(not FakeFpga(gdata).from_flash, "control: a fresh model is not marked as loaded from flash")
 f = FakeFpga(gdata)
-rc, out = run(["load", good, "--expect-core", "9"], f, bridge=lambda t, expect=None: None)
+rc, out = run(["load", good, "--expect-core", "6"], f, bridge=lambda t, expect=None: None)
 check(rc == J.EXIT_BRIDGE and f.done == 1 and "why=bridge" in out,
       "configured but no bridge answer with the expected core: exit 8")
 f = FakeFpga(gdata)
@@ -304,7 +304,7 @@ cores, probs = R.parse("", "x16")
 check([(c.name, c.id, c.src) for c in cores] == [("mega65", 1, "flash:0"), ("x16", 5, "flash:1")] and not probs,
       "no file: mega65 flash:0 and the M65_SLOT1 core flash:1")
 text = """# comment
-other 9 jtag:/root/m65/bit/other.bit Other core
+next 6 jtag:/root/m65/bit/next.bit Next-compatible core
 x16  5 flash:1  X16
 x16old 5 jtag:/root/m65/bit/x16_t3h.bit
 c64  2 flash:1
@@ -314,31 +314,31 @@ noid x jtag:/root/m65/bit/a.bit
 big 300 jtag:/root/m65/bit/a.bit
 rel 7 jtag:bit/a.bit
 nobit 7 jtag:/root/m65/bit/a.bin
-other 8 jtag:/root/m65/bit/other.bit
+next 8 jtag:/root/m65/bit/other.bit
 mega65 1 jtag:/root/m65/bit/m.bit
 short 7
 """
 cores, probs = R.parse(text, "x16")
 names = [(c.name, c.id, c.src, c.title) for c in cores]
 check(names == [("mega65", 1, "flash:0", "MEGA65"), ("x16", 5, "flash:1", "X16"),
-                ("other", 9, "jtag:/root/m65/bit/other.bit", "Other core"),
+                ("next", 6, "jtag:/root/m65/bit/next.bit", "Next-compatible core"),
                 ("x16old", 5, "jtag:/root/m65/bit/x16_t3h.bit", "x16old")],
       "registry: JTAG lines in file order, a flash line gives a title, ids may repeat: %s" % names)
 check(len(probs) == 10, "registry: the 10 bad lines are reported (%d): %s" % (len(probs), probs))
 check(any("flash slot 1 holds x16" in p for p in probs), "a flash:1 line naming another core is refused")
-check(any("used twice" in p for p in probs[-3:]), "a duplicate name (other, mega65) is refused")
-cores, probs = R.parse("other 9 jtag:/root/m65/bit/other.bit\n", "amiga")
-check([c.name for c in cores] == ["mega65", "amiga", "other"] and not probs,
-      "the core id 9 line alone is all a new JTAG core needs")
+check(any("used twice" in p for p in probs[-3:]), "a duplicate name (next, mega65) is refused")
+cores, probs = R.parse("next 6 jtag:/root/m65/bit/next.bit\n", "amiga")
+check([c.name for c in cores] == ["mega65", "amiga", "next"] and not probs,
+      "the core id 6 line alone is all a new JTAG core needs")
 conf = os.path.join(WORK, "cores.conf")
 if os.path.exists(conf):
     os.remove(conf)
 reg = R.Registry(conf, slot1=lambda: "x16")
 check([c.name for c in reg.refresh()] == ["mega65", "x16"], "Registry without the file: the flash cores")
-open(conf, "w").write("other 9 jtag:/root/m65/bit/other.bit Other core\n")
-check(reg.get("other") is not None and reg.get("other").id == 9, "Registry re-reads the file once it appears")
-open(conf, "w").write("other2 9 jtag:/root/m65/bit/other.bit Other 2\n")
-check(reg.get("other") is None and reg.get("other2") is not None, "Registry re-reads a changed file")
+open(conf, "w").write("next 6 jtag:/root/m65/bit/next.bit Next-compatible core\n")
+check(reg.get("next") is not None and reg.get("next").id == 6, "Registry re-reads the file once it appears")
+open(conf, "w").write("next2 6 jtag:/root/m65/bit/next.bit Next-compatible 2\n")
+check(reg.get("next") is None and reg.get("next2") is not None, "Registry re-reads a changed file")
 
 print("%d FAIL" % len(fails) if fails else "all PASS")
 sys.exit(1 if fails else 0)
