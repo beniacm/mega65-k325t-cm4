@@ -462,7 +462,7 @@ check() {
   else echo "info  JTAG cable firmware: none (M65_JTAG_FW=<xusb_xp2.hex> install; only for JTAG cores)"; fi
   local jf; jf=$(echo "$out" | awk '$1=="JTAGFTDI" {print $2}')
   echo "info  JTAG cable on the module's USB: Xilinx $([ "${jc:-0}" -gt 0 ] 2>/dev/null && echo present || echo absent), FTDI / Digilent $([ "${jf:-0}" -gt 0 ] 2>/dev/null && echo present || echo absent) (JTAG cores need one; flash cores do not)"
-  local ofl; ofl=$(echo "$out" | awk '$1=="OFL" {print $2, $3}')
+  local ofl; ofl=$(echo "$out" | awk '$1=="OFL" && $2 != "" {print $2, $3}')
   if [ -n "$ofl" ]; then echo "info  openFPGALoader: $(echo "$ofl" | awk '{print $2}' | tr _ ' ') ($(echo "$ofl" | awk '{print $1}'); JTAG cores over a Digilent / FTDI cable)"
   else echo "info  openFPGALoader: not installed (only for a Digilent / FTDI cable: apt install openfpgaloader)"; fi
   echo "info  JTAG back end: $(echo "$out" | awk '$1=="JTAGBE" {print $2}' | sed 's/^None$/none/; s/^$/none/')"
