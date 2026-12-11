@@ -527,10 +527,10 @@ def build_x16_views(rom):
     return {"pc": pc, "x16": x16, "rom": bool(rom.get("tables")), "font": bool(rom.get("charset"))}
 
 
-# The Next-compatible core (m65d core id 6; zxnext-k325t): a PC keyboard into the core's own PS/2 decoder
+# The Next-compatible core (m65d core id 6; next-k325t): a PC keyboard into the core's own PS/2 decoder
 # (m65d `pckeys` -> PS/2 set-2).  What its default keymap (keymaps.vhd + ps2_keyb.vhd of core 3.02.04)
 # makes of each PC key: (legend, symbol shift legend); keys not listed do nothing.  Letters and digits
-# are the Spectrum's own keys, legend = the key, sh = its SYMBOL SHIFT symbol / keyword.
+# are the machine's own keys, legend = the key, sh = its SYMBOL SHIFT symbol / keyword.
 ZXN_SYM = {"1": "!", "2": "@", "3": "#", "4": "$", "5": "%", "6": "&", "7": "'", "8": "(", "9": ")", "0": "_",
            "Q": "<=", "W": "<>", "E": ">=", "R": "<", "T": ">", "Y": "AND", "U": "OR", "I": "AT", "O": ";",
            "P": "\"", "A": "STOP", "S": "NOT", "D": "STEP", "F": "TO", "G": "THEN", "H": "^", "J": "-",
@@ -544,7 +544,7 @@ ZXN_PC = {"ShiftLeft": "CAPS SHIFT", "ShiftRight": "CAPS SHIFT", "ControlLeft": 
           "Minus": "- (SYM J)", "Equal": "= (SYM L)", "F3": "50/60 Hz", "F4": "RESET", "F5": "EXP BUS ON",
           "F6": "EXP BUS OFF", "F8": "CPU SPEED", "F9": "NMI", "MetaLeft": "NMI", "F10": "DRIVE",
           "MetaRight": "DRIVE", "Pause": "KBD RESET"}
-# the Next's own keyboard (the 40 Spectrum keys and its extra keys), each key with the PC key for it;
+# the Next's own keyboard (its 40 main keys and the extra keys), each key with the PC key for it;
 # pseudo ids "ZXN:<special>" = an m65d `zxn` action (no PC key), clicked only
 ZXN_KBD = [
     [("ZXN:nmi", "NMI", 1.2), ("ZXN:drive", "DRIVE", 1.2), ("ZXN:soft_reset", "RESET", 1.2),

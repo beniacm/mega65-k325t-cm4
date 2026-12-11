@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""m65zxncard.py -- file operations on the Next-compatible core's card (core id 6, zxnext-k325t) for
+"""m65zxncard.py -- file operations on the Next-compatible core's card (core id 6, next-k325t) for
 m65d's control port, safe while that core runs.  The card is an image FILE on the module (m65io
 serves it to core 6 only: M65_ZXN_IMAGE, default /root/m65/zxnext/card.img): an MBR with a FAT32
 partition (types 0B / 0C), or a FAT32 file system from sector 0.  m65d command `zxncard <op> ...`:
@@ -12,7 +12,7 @@ partition (types 0B / 0C), or a FAT32 file system from sector 0.  m65d command `
 Safety (as for the X16):
   * Writes (put / rm / mkdir) while core 6 runs: the machine is HELD IN RESET (INPUT ctrl b0 = the
     core's power-on reset) for the change, then released: the boot ROM loads the firmware again and
-    the machine starts from its menu (NextZXOS keeps FAT state in RAM and would overwrite the change
+    the machine starts from its menu (the system keeps FAT state in RAM and would overwrite the change
     otherwise).  Before the change m65io's write counter (stats "wr=") must stand still for
     QUIET_S: a write the core had captured before the hold has been served by then; if it keeps
     moving the operation is refused ("busy") and the machine released.  While another core runs, no

@@ -53,7 +53,7 @@ class FakeM65d:
         if a[0] == "cores":
             return "ok " + json.dumps({"cores": [
                 {"name": "mega65", "id": 1, "source": "flash", "title": "MEGA65", "slot": 0, "main": True},
-                {"name": "next", "id": 6, "source": "jtag", "title": "Spec Next", "file": "n.bit", "present": True,
+                {"name": "next", "id": 6, "source": "jtag", "title": "Next test title", "file": "n.bit", "present": True,
                  "estimate": 9, "main": True}], "slot1": "x16", "cable": True, "problems": [],
                 "jtag_loaded": "next", "last": None, "running": "next", "loading": None})
         if a[0] == "core":

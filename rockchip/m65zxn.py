@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""m65zxn.py -- m65d's side of the Next-compatible core (rk_bridge core id 6, zxnext-k325t).
+"""m65zxn.py -- m65d's side of the Next-compatible core (rk_bridge core id 6, next-k325t).
 
 The core has its own PS/2 keyboard decoder, a PS/2 mouse and two joystick ports; m65d sends them as
 CORE_PUT frames (zxnkeys.py builds the payloads).  The INPUT register (0x30) is still written by m65d's
@@ -8,7 +8,7 @@ usual path: ctrl b0 = power-on reset hold (`reset`, `hold_reset`, the card tool)
 (never set by m65d's MEGA65 path).
 
 Commands (m65d control port; `zxn_command` answers them while core 6 runs, None = not ours):
-    type <text>              the Spectrum's keys (capitals with CAPS SHIFT, symbols with SYMBOL SHIFT)
+    type <text>              the machine's own keys (capitals with CAPS SHIFT, symbols with SYMBOL SHIFT)
     key <NAME> [ms]          ENTER SPACE BREAK EDIT DELETE UP DOWN LEFT RIGHT CAPSLOCK EXTEND GRAPH
                              TRUEVIDEO INVVIDEO, a single character, or a special key below
     zxn <special>            nmi drive soft_reset 5060 turbo expbus_on expbus_off kbd_reset (zxnkeys.SPECIAL);
@@ -24,7 +24,7 @@ import zxnkeys
 
 ZXN_CORE_ID = zxnkeys.ZXN_CORE_ID
 
-# `key NAME` -> evdev code (the PC key the core's default keymap turns into that Spectrum key)
+# `key NAME` -> evdev code (the PC key the core's default keymap turns into that key of the machine)
 KEYNAMES = {"ENTER": 28, "RETURN": 28, "SPACE": 57, "BREAK": 1, "ESC": 1, "EDIT": 41, "DELETE": 14,
             "BACKSPACE": 14, "UP": 103, "DOWN": 108, "LEFT": 105, "RIGHT": 106, "CAPSLOCK": 58,
             "EXTEND": 56, "GRAPH": 100, "TRUEVIDEO": 15, "INVVIDEO": 43, "CAPSSHIFT": 42,

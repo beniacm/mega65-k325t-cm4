@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""zxnkeys.py -- input for the Next-compatible core (rk_bridge core id 6, zxnext-k325t): keyboard,
+"""zxnkeys.py -- input for the Next-compatible core (rk_bridge core id 6, next-k325t): keyboard,
 mouse and joystick frames for m65d.  No I/O here: the frame payloads go out as CORE_PUT (0x90)
 frames, as the X16's do (m65x16.X16.put: only while STATUS 61 > 0).
 
 Keyboard (CORE_PUT sub 02): PS/2 set-2 scancode bytes with their E0 / F0 / E1 prefixes into the core's
 own PS/2 keyboard decoder (third_party/zxnext/src/input/keyboard/ps2_keyb.vhd + keymaps.vhd of the
-official core 3.02.04).  That decoder maps the PC keys to the Spectrum matrix itself (the US layout
-below); the firmware / NextZXOS may reprogram the map (nextregs 0x28-0x2B).
+official core 3.02.04).  That decoder maps the PC keys to the machine's key matrix itself (the US layout
+below); the firmware / the system may reprogram the map (nextregs 0x28-0x2B).
 
   PC key                  the core (default keymap of 3.02.04)
   Left / Right Shift      CAPS SHIFT                Left / Right Ctrl   SYMBOL SHIFT
@@ -14,7 +14,7 @@ below); the firmware / NextZXOS may reprogram the map (nextregs 0x28-0x2B).
   Backspace               DELETE                    Esc                 BREAK
   ` ~                     EDIT                      Caps Lock           CAPS LOCK
   Tab                     TRUE VIDEO                \\                   INV VIDEO
-  arrows                  cursor keys               ; ' , . / - = [ ]   Spectrum symbols (SYM + key)
+  arrows                  cursor keys               ; ' , . / - = [ ]   the symbols (SYM + key)
 
 Special keys (verified in the VHDL: keymaps.vhd entries, ps2_keyb.vhd, emu_fnkeys.vhd, zxnext.vhd
 hot keys; "NMI" = the multiface NMI button M1):
@@ -109,8 +109,8 @@ SPECIAL = {
     "kbd_reset": [PAUSE_MAKE],
 }
 
-# ---- typing text: the Spectrum's own keys (letters, digits, SYMBOL SHIFT symbols), not the PC's
-# US punctuation (the core maps a PC key to ONE Spectrum key; Shift + ' cannot give ")
+# ---- typing text: the machine's own keys (letters, digits, SYMBOL SHIFT symbols), not the PC's
+# US punctuation (the core maps a PC key to ONE key of the machine; Shift + ' cannot give ")
 _SYM = {"!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "&": "6", "'": "7", "(": "8", ")": "9",
         "_": "0", "<": "r", ">": "t", ";": "o", '"': "p", "^": "h", "-": "j", "+": "k", "=": "l",
         ":": "z", "?": "c", "/": "v", "*": "b", ",": "n", ".": "m"}
@@ -151,7 +151,7 @@ def text_strokes(text):
 
 def text_keys(text):
     """(payloads, skipped): KEYS payload bytes per keystroke (modifier down, key down, key up,
-    modifier up) for ASCII text on the Spectrum keyboard (text_strokes in one payload each: for tests
+    modifier up) for ASCII text on the machine's keyboard (text_strokes in one payload each: for tests
     and tools that pace the bytes themselves; m65d sends text_strokes with a hold)"""
     st, skipped = text_strokes(text)
     return [d + u for d, u in st], skipped

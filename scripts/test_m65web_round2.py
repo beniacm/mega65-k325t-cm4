@@ -4,11 +4,11 @@ panel (zxncard), the MEGA65 button group only where it means something, titles f
 
   python3 scripts/test_m65web_round2.py [m65web.py to test]
 
-A fake m65d (registry with a JTAG core of id 6 titled "Spec Next", caps zxncard) and the viewer
+A fake m65d (registry with a JTAG core of id 6 titled "Next test title", caps zxncard) and the viewer
 (--no-capture).  Checks: on the Next, jobs zxn_ls / zxn_mkdir / zxn_rm send `zxncard ls|mkdir|rm` and
 return the listing; the same jobs are refused on the MEGA65 (nothing sent); the page hides Freezer /
 Utilities except on core id 1 and RESTORE / Reset except on ids 1 and 2 (CSS on data-cid), takes titles
-from the registry (coreName under node: "Spec Next" for the running JTAG core, the registry title for
+from the registry (coreName under node: "Next test title" for the running JTAG core, the registry title for
 a flash core, the built-in name only without a registry), and offers the Next card with its reset note.
 Control: the previous viewer must FAIL.  Exit 0 = all PASS."""
 import json
@@ -37,7 +37,7 @@ def check(cond, what):
 
 REG = [{"name": "mega65", "id": 1, "source": "flash", "title": "MEGA65", "slot": 0, "main": True},
        {"name": "x16", "id": 5, "source": "flash", "title": "X16", "slot": 1, "main": True},
-       {"name": "next", "id": 6, "source": "jtag", "title": "Spec Next", "file": "n.bit",
+       {"name": "next", "id": 6, "source": "jtag", "title": "Next test title", "file": "n.bit",
         "present": True, "estimate": 9.0, "main": True},
        {"name": "x16old", "id": 5, "source": "jtag", "title": "X16 (older build)", "file": "o.bit",
         "present": True, "estimate": 10.0, "main": False},
@@ -175,7 +175,7 @@ try:
         f = os.path.join(work, "names.js")
         open(f, "w").write(js)
         r = json.loads(subprocess.run([node, f], capture_output=True, text=True).stdout or "null")
-        check(r == ["Spec Next", "X16", "X16", ""], "titles from the registry, the built-in table only without it (%s)" % r)
+        check(r == ["Next test title", "X16", "X16", ""], "titles from the registry, the built-in table only without it (%s)" % r)
     else:
         check(False, "coreName in the page (and node to run it)")
 finally:

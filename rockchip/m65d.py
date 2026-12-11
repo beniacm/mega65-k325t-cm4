@@ -99,7 +99,7 @@ import traceback
 import m65cores                     # the core registry (cores.conf): flash slots and JTAG bitstreams
 import m65input
 import m65x16                       # x16-k325t: the X16 core (core id 5)
-import m65zxn                       # zxnext-k325t: the Next-compatible core (core id 6)
+import m65zxn                       # next-k325t: the Next-compatible core (core id 6)
 try:
     import m65zxncard               # file operations on the Next's card image
 except ImportError:

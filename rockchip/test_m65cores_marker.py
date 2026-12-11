@@ -28,13 +28,13 @@ old = "next 6 jtag:/root/m65/bit/n.bit Next-compatible core\nx16old 5 jtag:/root
 cores, probs = R.parse(old, "x16")
 check([(c.name, c.main) for c in cores] == [("mega65", True), ("x16", True), ("next", False), ("x16old", False)]
       and not probs, "no markers: flash cores main, JTAG cores list (%s)" % [(c.name, c.main) for c in cores])
-new = ("next 6 jtag:/root/m65/bit/n.bit @main Spec Next\n"
+new = ("next 6 jtag:/root/m65/bit/n.bit @main Next test title\n"
        "x16old 5 jtag:/root/m65/bit/o.bit @list X16 (old)\n"
        "nextbars 6 jtag:/root/m65/bit/b.bit @list\n"
        "x16 5 flash:1 @list\n")
 cores, probs = R.parse(new, "x16")
 got = [(c.name, c.main, c.title) for c in cores]
-check(got == [("mega65", True, "MEGA65"), ("x16", False, "X16"), ("next", True, "Spec Next"),
+check(got == [("mega65", True, "MEGA65"), ("x16", False, "X16"), ("next", True, "Next test title"),
               ("x16old", False, "X16 (old)"), ("nextbars", False, "nextbars")] and not probs,
       "markers: @main / @list on JTAG and flash lines, title after the marker (%s)" % got)
 cores, probs = R.parse("next 6 jtag:/root/m65/bit/n.bit @mian Next\n", "x16")

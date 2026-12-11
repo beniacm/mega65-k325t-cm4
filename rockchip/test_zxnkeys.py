@@ -3,10 +3,10 @@
 
   python3 rockchip/test_zxnkeys.py <core src dir> [--control NAME]
 
-<core src dir> = the official core's src/ (zxnext-k325t: third_party/zxnext/src): the default PS/2
+<core src dir> = the official core's src/ (next-k325t: third_party/zxnext/src): the default PS/2
 keymap (input/keyboard/keymaps.vhd) is parsed and our table checked against it.  Checks:
   K1 make / break bytes: plain, E0-extended, Pause (make only), PrtScr, unknown keys
-  K2 against the core's keymap: every letter / digit lands on its Spectrum matrix position, Shift =
+  K2 against the core's keymap: every letter / digit lands on its key matrix position, Shift =
      CAPS, Ctrl = SYMBOL, Enter, Space; F3 F4 F5 F6 F8 are the function keys 3 4 5 6 8; F1 F2 F7 have
      no entry (so SPECIAL reaches them as NMI + digit, emu_fnkeys: row A11 1..5 -> F1..F5, row A12
      0 9 8 7 6 -> F10 F9 F8 F7 F6) and SPECIAL's sequences hit the intended function
@@ -77,7 +77,7 @@ check(Z.key_bytes(119, True) == bytes.fromhex("E11477E1F014F077") and Z.key_byte
 check(Z.key_bytes(99, True) == bytes.fromhex("E012E07C") and Z.key_bytes(99, False) == bytes.fromhex("E0F07CE0F012"), "K1 PrtScr")
 check(Z.key_bytes(240, True) == b"", "K1 unknown key: nothing")
 
-# K2: the Spectrum matrix (row = address line A8..A15, col 0..4)
+# K2: the machine's key matrix (row = address line A8..A15, col 0..4)
 SPEC = {}
 for r, keys in enumerate(["^zxcv", "asdfg", "qwert", "12345", "09876", "poiuy", "\nlkjh", " #mnb"]):
     for c, k in enumerate(keys):

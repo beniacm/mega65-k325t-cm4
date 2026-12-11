@@ -2,14 +2,14 @@
 
 FPGA cores for the **QMTech XC7K325T "CM4" carrier** with a Linux module in its CM4 socket: the
 [MEGA65](https://mega65.org) core, the [C64MEGA65](https://github.com/MJoergen/C64MEGA65) core, an
-Amiga port and an X16-compatible core.  The module (a **Radxa CM3**; a Luckfox Core3566 also works)
+Amiga port, an X16-compatible core and a Next-compatible core.  The module (a **Radxa CM3**; a Luckfox Core3566 also works)
 replaces the peripherals the carrier lacks: over one SPI link it serves the SD card, the USB keyboard,
 gamepads and mouse, the serial monitor, Ethernet and the real-time clock, writes the FPGA's
 configuration flash and switches cores.
 
 This repository holds the module's daemons and set-up script, the PC tools, simulation testbenches and
 the documentation.  The cores live in their own repositories.  Not an official MEGA65 product; not
-affiliated with the MEGA e.V., the C64MEGA65 authors or the X16 project.
+affiliated with the MEGA e.V., the C64MEGA65 authors, the X16 project or the Next project.
 
 ## Repositories and the known-good set
 
@@ -19,6 +19,7 @@ affiliated with the MEGA e.V., the C64MEGA65 authors or the X16 project.
 | [`beniacm/mega65-core-k325t-cm4`](https://github.com/beniacm/mega65-core-k325t-cm4) | MEGA65 core fork with the `qmtech-k325t-cm4` and `qmtech-k325t-cm4-radxacm3` targets |
 | [`beniacm/c64mega65-k325t-cm4`](https://github.com/beniacm/c64mega65-k325t-cm4) | C64MEGA65 V5.2 fork with the `K325T/` port |
 | [`beniacm/x16-k325t`](https://github.com/beniacm/x16-k325t) | X16-compatible core for this carrier |
+| [`beniacm/next-k325t`](https://github.com/beniacm/next-k325t) | Next-compatible core for this carrier (loaded over JTAG) |
 | [`beniacm/2RX16`](https://github.com/beniacm/2RX16) | fork of Second Reality X16 with the port to the MEGA65 core's VERA-compatible extension |
 | [`beniacm/anotherx16`](https://github.com/beniacm/anotherx16) | fork of AnotherX16 (Another World, X16 version) with the port to the MEGA65 core's VERA-compatible extension |
 
@@ -41,6 +42,7 @@ The combination running on the reference rig (Radxa CM3), tested together:
 | what | where it comes from |
 |---|---|
 | MEGA65 ROM (`MEGA65.ROM`, BASIC 65) | built by `scripts/make_rom.sh` from your own copy of the C65 ROM 910828 and the public Filehost "Kernal ROM diff files - Stable" (920413); see "MEGA65 ROM" |
+| Next system distribution (firmware, system files, ROMs) | your own copy of the official distribution, on a card image you build with `next-k325t`'s card tool ("Next-compatible core") |
 | X16 ROM (`rom.bin`, 256 KB) | the open X16 ROM project, [X16Community/x16-rom](https://github.com/X16Community/x16-rom); the rig runs release R49 |
 | Amiga Kickstart ROMs | your own dumps |
 | bitstreams | built from the core repositories above (Vivado; the builds here used 2025.2.1) |
@@ -379,7 +381,7 @@ dominates.
 For the PC that has the HDMI capture dongle:
 `scripts/m65web.py --bind <PC LAN address>:8770 --m65 <module> [--x16-rom FILE]`.
 It serves one page with the live picture, the sound, keyboard and mouse, and program / file
-transfers, for the MEGA65 core and the X16 core. It needs only the Python standard library, plus
+transfers, for the MEGA65 core, the X16 core and the Next-compatible core (its views: "Cores"). It needs only the Python standard library, plus
 `ffmpeg` and `arecord`. File transfers also need the mega65-tools (`m65`, `mega65_ftp`) and `scp`.
 
 - **The page follows the running core.** The server asks m65d `core`, `inputs` and `caps` every 2 s
@@ -724,18 +726,46 @@ game's data from your own copy of the MS-DOS version (`make TARGET=m65 blob` tur
   mode on where the core has it (VERSION `$03`) and runs X16-timed on older builds; RUN/STOP leaves
   the game (the machine restarts).
 
-### Next-compatible (`zxnext-k325t`, local)
+### Next-compatible core (`next-k325t`)
 
-The official ZX Spectrum Next FPGA sources (core 3.02.04) with board files; core id 6, a JTAG core
-(it does not fit in flash beside the MEGA65 and the X16).  Not published, and nothing of the
-distribution (firmware, NextZXOS, ROMs) is in any repository.  USB keys go to the core's own PS/2
-keyboard decoder as set-2 bytes (its default keymap: Shift = CAPS SHIFT, Ctrl = SYMBOL SHIFT, Esc =
-BREAK, F4 reset, F9 / Left Win NMI, F10 / Right Win drive); Page Up and Caps Lock are keys there, never
-the MEGA65's RESTORE.  The mouse goes as PS/2 movement, pads as MD pads (two ports).  The card is an
-image file (above), built on the PC by the core repository's `tools/zxn_card.py` (FAT32, contiguous
-files, without TBBLUE.TBU: the firmware's updater would write a flash that is not the core's);
-`m65ctl zxncard ...` reads and writes files in it (holding the core in reset).  Capture: 720x576 at
-50 Hz, 720x480 at 60 Hz (the viewer follows the core's 50/60 bit).
+Core id 6, registry name `next`, a JTAG core only: it does not fit in the flash beside the MEGA65 and
+the X16, so it is loaded into the FPGA from the module ("Cores loaded over JTAG from the module") and
+is gone after a power cycle.
+- **Needs:** the bitstream built from [`beniacm/next-k325t`](https://github.com/beniacm/next-k325t)
+  (the Next's open-source FPGA sources, core 3.02.04, with this board's files; build and board notes
+  there); a JTAG cable on a carrier USB-A port; and the card: an image file with the official system
+  distribution that you build yourself from your own copy of it with that repository's card tool
+  (`tools/zxn_card.py build <distribution dir> card.img --exclude TBBLUE.TBU`: FAT32, every file
+  contiguous; without `TBBLUE.TBU`, as the firmware's updater would write a configuration flash that
+  is not the core's).  Nothing of the distribution (firmware, system, ROMs) is in any of these
+  repositories.
+- **Install** (module): the bitstream in `/root/m65/bit/`, the card image as
+  `/root/m65/zxnext/card.img` (`M65_ZXN_IMAGE`; m65io serves it to core 6 only, read / write), and in
+  `/root/m65/cores.conf`:
+  ```
+  next  6  jtag:/root/m65/bit/next_k325t.bit  @main  Next-compatible core
+  ```
+- **Load:** `m65ctl.py core next` or the viewer's button; the firmware then boots the system from the
+  card.  Back: `core mega65` (JPROGRAM over the cable: the FPGA loads flash slot 0) or `core x16`
+  (the same, then on to slot 1).
+- **Input:** USB keys go to the core's own PS/2 keyboard decoder as set-2 bytes, with its default
+  keymap: Shift = CAPS SHIFT, Ctrl = SYMBOL SHIFT, Esc = BREAK, F4 reset, F9 / Left Win NMI, F10 /
+  Right Win drive; Page Up and Caps Lock are keys there, never the MEGA65's RESTORE.  The mouse goes
+  as PS/2 movement, pads as MD pads (two ports).
+- **Commands:** `zxn status` (the core's STATUS decoded: 50 / 60 Hz, CPU speed, card commands,
+  mailbox, reset counters), `zxn nmi|drive|soft_reset|5060|turbo|expbus_on|expbus_off|kbd_reset`,
+  `zxn hard_reset` (reloads the JTAG core: no key does it on this board); `type` / `key` with the
+  machine's own keys (capitals with CAPS SHIFT, symbols with SYMBOL SHIFT); `pckeys`; `zxncard
+  ls|df|get|put|rm|mkdir` for files in the card image (a write holds the core in reset and restarts
+  it).
+- **Viewer:** the picture 1:1 at 720x576 / 50 Hz or 720x480 / 60 Hz (it follows the core's 50/60
+  bit), shown at 1x, 2x (default), 3x or Fit; the PC keys themselves (`pckeys`); the on-screen
+  keyboard as a PC keyboard (each key with what the core makes of it) or as the Next's own keyboard
+  (each key with its PC key); buttons NMI, Drive, Reset, Hard reset, 50/60, Turbo; Files: the card
+  image (list, get, copy, delete, new folder).
+- **Limits:** JTAG only (no flash slot); the firmware's core updater cannot run; no module picture
+  (Linux) in this bitstream.  Card writes from the module stop the machine (reset held) while they
+  run.
 
 ## Flash slots and core switching
 

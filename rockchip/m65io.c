@@ -77,7 +77,7 @@
  *   SD_INVAL, and buffered writes are synced before the served card changes.  The stats show the
  *   card as img=<device>#p<n>@<start>+<length> while the window is served.
  *
- * Next-compatible core (core id 6, zxnext-k325t, 2026-12-09) and unknown cores.  The shared card /
+ * Next-compatible core (core id 6, next-k325t, 2026-12-09) and unknown cores.  The shared card /
  * image above is served whole only to the cores that have always had it: 0 (MEGA65 bitstreams from
  * before the core id byte), 1 MEGA65, 2 C64, 3 Amiga, 4 VIXEN-32 (shared_card_core()).  Core 6 gets its
  * own card: the image FILE M65_ZXN_IMAGE (default /root/m65/zxnext/card.img; empty = none), read /

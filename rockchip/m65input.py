@@ -41,7 +41,7 @@ events are dispatched by type.  Hot-plug: inotify on /dev/input (+ a 2 s rescan 
 After an evdev buffer overrun (SYN_DROPPED) and at plug-in the state is re-read from the kernel.
 """
 import m65x16                       # x16-k325t: the X16 core (core id 5)
-import zxnkeys                      # zxnext-k325t: the Next-compatible core (core id 6)
+import zxnkeys                      # next-k325t: the Next-compatible core (core id 6)
 import ctypes
 import errno
 import fcntl
