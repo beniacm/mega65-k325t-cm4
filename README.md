@@ -861,6 +861,7 @@ build, load and run on the MEGA65 via `m65run`, K = `m65doc`), cc65 2.19 built b
 | `scripts/plugd.py`, `scripts/plugd.service` | smart-plug power-off |
 | `scripts/c64_run.sh`, `scripts/mkd64.py`, `scripts/crt_banksum.py` | C64 core |
 | `scripts/b65_run.sh`, `scripts/bas65_run.sh` | B65 BASIC ([b65-basic](https://github.com/beniacm/b65-basic)); BASIC 65 programs from text files |
+| `scripts/bit_syncscan.py` | stray sync words in a slot 0 bitstream (see "Known limits") |
 | `scripts/sdlinktest.py`, `scripts/eth_test.py`, `scripts/attic_test.py`, `scripts/attic_bench.py`, `scripts/chipram_test.py`, `scripts/colourram_test.py`, `scripts/rasterdma_test.py`, `scripts/rrb_list_test.py`, `scripts/rrb_stress.py`, `scripts/rrb_diag.py` | board tests |
 | `patches/freezer/` | MEGA65 freezer with the 54 MHz entry: patch and build note |
 
@@ -872,6 +873,7 @@ The PC scripts take the module's address from `M65_HOST`: set it (`export M65_HO
   paths, REU, Ethernet, RTC, list mode, ...), `sim/run_sd_pmod.sh`, `sim/run_viciv_lead.sh`;
   `sim/bt656/tb_bt656_video.v` (Icarus Verilog, run line in its header).
 - m65io against a bridge model: `rockchip/iotest/run_tests.py`, `rockchip/disktest/run.sh`.
+- `m65flash.py boot`: `rockchip/test_m65flash_boot.py`.
 - m65d's picture modes: `rockchip/test_m65d_hdmi.py` (fake bridge, fake DRM connectors, the real
   input hub and key map renderer).
 - Amiga menu and m65d: `rockchip/lxshell/test_lxcore.py`, `test_lxshell.py`, `test_machine.py`,
@@ -889,6 +891,11 @@ The PC scripts take the module's address from `M65_HOST`: set it (`export M65_HO
 - The Luckfox has not been re-installed with the current set-up script, and its bitstreams have not
   been rebuilt with the current cores.
 - Bitstreams for one module must not be loaded with the other module fitted.
+- Warm boot to flash slot 1 through a core's own bridge IPROG (`rk_iprog.vhdl` in the core repositories)
+  is wrong until those cores are rebuilt: it gives the FPGA the slot address divided by 256, which
+  reaches slot 1 only when slot 0's data holds no stray sync word (`scripts/bit_syncscan.py FILE.bit`
+  lists them; the slot 0 build of tag `rig-2026-12-11` has one at 0x6ABEE6).  m65d switches through
+  the MEGA65's reconfig with the byte address, and `m65flash.py boot` accepts only slot 0.
 - JTAG cores: the Platform Cable USB II (and the clone on the Radxa rig, which keeps running its
   uploaded firmware as 03fd:0013), or an FTDI cable that openFPGALoader drives as `digilent` (tested:
   a Digilent FT2232 cable with openFPGALoader 0.10.0; DONE and STAT are not read there).  The clone falls back to full USB speed (12 Mbit/s, about
