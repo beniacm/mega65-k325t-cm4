@@ -214,14 +214,10 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
      `M65_JTAG_FW=<Vivado>/data/xicom/xusb_xp2.hex` (Xilinx's cable firmware, not in this repository),
      then (module) `python3 /root/m65/m65jtag.py load /root/m65/bit/qmtech-k325t-cm4-radxacm3.bit`
      ("Cores loaded over JTAG from the module").
-   - Digilent (FT2232) cable on a carrier USB-A port, loaded from the module (`apt install
-     openfpgaloader`):
-     ```
-     sh /root/m65/m65d_stop.sh
-     openFPGALoader -c digilent --detect                          # idcode 0x3651093, xc7k325t
-     openFPGALoader -c digilent /root/m65/bit/qmtech-k325t-cm4-radxacm3.bit
-     sh /root/m65/m65d_restart.sh
-     ```
+   - Digilent (FT2232) cable on a carrier USB-A port, loaded from the module: (module) `apt install
+     openfpgaloader`, then the same `python3 /root/m65/m65jtag.py load ...` (it runs `openFPGALoader -c
+     digilent`); by hand: `openFPGALoader -c digilent --detect` (idcode 0x3651093, xc7k325t), then
+     `openFPGALoader -c digilent /root/m65/bit/qmtech-k325t-cm4-radxacm3.bit`.
    Then `M65_HOST=<module> scripts/m65ctl.py status`: `link_verified=1`.  `linktest.py` (module, m65d
    stopped) proves the four SPI lines BCM8-11 at each rate; the other CM4 lines are not tested by it.
 6. **Flash** (module), while the MEGA65 or the X16 core runs (both pass the flash through; X16
@@ -783,9 +779,10 @@ the MEGA65.  At power-on the module resets the MEGA65 once the card is served
 
 ## Cores loaded over JTAG from the module
 
-With a Xilinx Platform Cable USB II on one of the carrier's USB-A ports, m65d loads further cores
-into the FPGA's configuration memory (volatile; the flash slots stay as they are).  Registry cores
-need that cable: `m65jtag.py` drives only Xilinx (03fd) cables, not Digilent ones.
+With a JTAG cable on one of the carrier's USB-A ports, m65d loads further cores into the FPGA's
+configuration memory (volatile; the flash slots stay as they are): a Xilinx Platform Cable USB II, or
+a Digilent (FTDI FT2232) cable with the `openfpgaloader` package (`apt install openfpgaloader`; not
+installed by the set-up script).
 
 - **Registry** `/root/m65/cores.conf` (`M65_CORES`), one core per line, re-read when it changes:
   ```
@@ -812,10 +809,20 @@ need that cable: `m65jtag.py` drives only Xilinx (03fd) cables, not Digilent one
   load is followed by JPROGRAM alone, so the MEGA65 comes back from slot 0 by itself.  One run at a
   time (lock in `/run/m65`).  There is no flash access in it: flash writes stay with `m65flash.py`.
   It uploads the cable firmware itself when the cable shows up as 03fd:0013 (no udev rule, no fxload).
+- **Back ends:** a Xilinx cable (vendor 03fd) is driven by `m65jtag.py` itself and is preferred; else
+  an FTDI cable (vendor 0403) goes through `openFPGALoader -c digilent` (`M65_JTAG_BACKEND`,
+  `M65_JTAG_CABLE` in m65d.env).  With openFPGALoader the chain check is its `--detect`, the load its
+  SRAM write, JPROGRAM alone its `--reset`, each run with a time limit; DONE and STAT cannot be read,
+  so a load counts as done on the program's exit code and the bridge's core id, and a load whose
+  bridge does not answer is followed by JPROGRAM too.  `m65jtag.py check` / `selftest`, `m65ctl.py
+  cores` and `setup_rockchip.sh check` name the back end.
 - **Times** (Radxa rig, cable at high USB speed, 0.51 MB/s of bitstream): X16 bitstream 5.3 MB
   10.5 s (m65d's `core` until the core answers: 13 s); JPROGRAM back to slot 0 0.5 s.  At full USB
-  speed: 25 s.
-- Tests without hardware: `rockchip/test_m65jtag.py` (loader against a TAP model, registry),
+  speed: 25 s.  Digilent FT2232 cable, openFPGALoader 0.10.0 at its default 6 MHz: the Next-compatible
+  core's 4.6 MB bitstream 7.1 s (0.65 MB/s; `core next` until the core answers: 9 s); back to slot 0
+  1.1 s.
+- Tests without hardware: `rockchip/test_m65jtag.py` (loader against a TAP model, back-end choice,
+  the openFPGALoader back end against a fake program, registry),
   `rockchip/test_m65d_jtag.py` (m65d with a fake loader; the flash-core switching compared with the
   m65d before JTAG cores), `scripts/test_m65web_cores.py` (viewer).
 - Next-compatible core: `rockchip/test_m65io_cards.sh` (m65io's card per core id), `rockchip/test_m65zxn.py`
@@ -882,7 +889,8 @@ The PC scripts take the module's address from `M65_HOST`: set it (`export M65_HO
 - The Luckfox has not been re-installed with the current set-up script, and its bitstreams have not
   been rebuilt with the current cores.
 - Bitstreams for one module must not be loaded with the other module fitted.
-- JTAG cores: only the Platform Cable USB II (and the clone on the Radxa rig, which keeps running its
-  uploaded firmware as 03fd:0013).  The clone falls back to full USB speed (12 Mbit/s, about
+- JTAG cores: the Platform Cable USB II (and the clone on the Radxa rig, which keeps running its
+  uploaded firmware as 03fd:0013), or an FTDI cable that openFPGALoader drives as `digilent` (tested:
+  a Digilent FT2232 cable with openFPGALoader 0.10.0; DONE and STAT are not read there).  The clone falls back to full USB speed (12 Mbit/s, about
   0.21 MB/s of bitstream) after its firmware's reconnect command until it loses power; m65jtag.py
   never sends that command.  A JTAG core is gone after a power cycle (slot 0 boots).
