@@ -37,8 +37,10 @@
 # JTAG cores (README "Cores loaded over JTAG from the module"): m65jtag.py and m65cores.py come with the
 # files; the cable firmware is Xilinx's and never in this repository: M65_JTAG_FW=<xusb_xp2.hex from a
 # Vivado installation, data/xicom/> install copies it to $DEST/jtag/xusb_xp2.hex.  No package and no udev
-# rule is needed (m65d runs as root; libusb-1.0 is part of the image).  check reports the firmware, the
-# cable and cores.conf as info lines: a module without the cable still "matches the repo".
+# rule is needed (m65d runs as root; libusb-1.0 is part of the image).  A Digilent (FTDI) cable instead
+# needs the openfpgaloader package (apt install openfpgaloader; not installed by this script).  check
+# reports the firmware, the cables, openFPGALoader, the back end and cores.conf as info lines: a module
+# without a cable still "matches the repo".
 # Logs and stats are in RAM (/run/m65, /run/m65io.stats), the journal is volatile.  install restarts
 # nothing: reboot afterwards (or sh /root/m65/m65d_restart.sh).
 set -u
@@ -256,6 +258,9 @@ check() {
     for f in $(echo $MENUS); do echo MENU \$(md5sum 2>/dev/null < $MENU_DIR/\$f | cut -d' ' -f1) \$f; done;
     echo JTAGFW \$(md5sum 2>/dev/null < $DEST/jtag/xusb_xp2.hex | cut -d' ' -f1);
     echo JTAGCABLE \$(cat /sys/bus/usb/devices/*/idVendor 2>/dev/null | grep -c '^03fd\$');
+    echo JTAGFTDI \$(cat /sys/bus/usb/devices/*/idVendor 2>/dev/null | grep -c '^0403\$');
+    echo OFL \$(command -v openFPGALoader) \$(openFPGALoader -V 2>/dev/null | head -1 | tr ' ' _);
+    echo JTAGBE \$(cd $DEST && python3 -B -c 'import m65jtag; print(m65jtag.find_backend()[0])' 2>/dev/null);
     echo LIBUSB \$(ls /usr/lib/*/libusb-1.0.so.0 2>/dev/null | head -1);
     echo CORES \$(cd $DEST && python3 -c 'import m65cores; r = m65cores.Registry(); c = r.refresh(); print(\"%d_jtag_cores,%d_problems\" % (len([k for k in c if k.jtag]), len(r.problems)))' 2>/dev/null);
     echo CARD \$(stat -c %s $DEST/card.img 2>/dev/null)") || { echo "cannot reach $HOST"; exit 2; }
@@ -455,7 +460,12 @@ check() {
   local jfw jc; jfw=$(echo "$out" | awk '$1=="JTAGFW" {print $2}'); jc=$(echo "$out" | awk '$1=="JTAGCABLE" {print $2}')
   if [ -n "$jfw" ]; then echo "info  JTAG cable firmware: $DEST/jtag/xusb_xp2.hex md5 $jfw"
   else echo "info  JTAG cable firmware: none (M65_JTAG_FW=<xusb_xp2.hex> install; only for JTAG cores)"; fi
-  echo "info  JTAG cable on the module's USB: $([ "${jc:-0}" -gt 0 ] 2>/dev/null && echo present || echo absent) (JTAG cores need it; flash cores do not)"
+  local jf; jf=$(echo "$out" | awk '$1=="JTAGFTDI" {print $2}')
+  echo "info  JTAG cable on the module's USB: Xilinx $([ "${jc:-0}" -gt 0 ] 2>/dev/null && echo present || echo absent), FTDI / Digilent $([ "${jf:-0}" -gt 0 ] 2>/dev/null && echo present || echo absent) (JTAG cores need one; flash cores do not)"
+  local ofl; ofl=$(echo "$out" | awk '$1=="OFL" {print $2, $3}')
+  if [ -n "$ofl" ]; then echo "info  openFPGALoader: $(echo "$ofl" | tr _ ' ') (JTAG cores over a Digilent / FTDI cable)"
+  else echo "info  openFPGALoader: not installed (only for a Digilent / FTDI cable: apt install openfpgaloader)"; fi
+  echo "info  JTAG back end: $(echo "$out" | awk '$1=="JTAGBE" {print $2}' | sed 's/^None$/none/; s/^$/none/')"
   [ -n "$(echo "$out" | awk '$1=="LIBUSB" {print $2}')" ] && echo "ok    libusb-1.0 (m65jtag.py)" || echo "WARN  libusb-1.0 missing: no JTAG cores (apt install libusb-1.0-0)"
   echo "info  cores.conf: $(echo "$out" | awk '$1=="CORES" {print $2}' | tr _ ' ' | sed 's/^$/none (the flash cores only)/')"
   local card; card=$(echo "$out" | awk '$1=="CARD" {print $2}')

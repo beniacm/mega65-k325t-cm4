@@ -51,7 +51,8 @@ def show_cores():
         main = k.get("main", k["source"] == "flash")
         print("%-11s id %-3d %-5s %-40s %s%s" % (k["name"], k["id"], "main" if main else "list", src, k["title"],
                                                   "   <- running" if k["name"] == c["running"] else ""))
-    print("cable: %s; running: %s%s" % ("present" if c["cable"] else "absent", c["running"],
+    print("cable: %s; running: %s%s" % (("present (back end %s)" % c["backend"]) if c["cable"] and c.get("backend")
+                                         else "present" if c["cable"] else "absent", c["running"],
                                          " (JTAG)" if c.get("jtag_loaded") else ""))
     if c.get("loading"):
         print("loading: %(name)s (%(kind)s) %(progress)d%%, %(elapsed).0f of about %(estimate)s s" % c["loading"])

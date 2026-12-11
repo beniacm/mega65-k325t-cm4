@@ -311,6 +311,13 @@ check([c["name"] for c in cj.get("cores", [])] == ["mega65", "x16", "next", "x16
       "cores: the flash cores, then the registry's JTAG cores, titles, cable")
 caps = d.command("caps")
 check("corelist=1" in caps and "jtag=cable" in caps, "caps: corelist=1 jtag=cable")
+cable["on"] = "openfpgaloader"
+cj2 = cores()
+cable["on"] = None
+cj3 = cores()
+cable["on"] = True
+check(cj2.get("backend") == "openfpgaloader" and cj2.get("cable") is True and cj3.get("backend") is None
+      and cj3.get("cable") is False, "cores: the back end m65jtag would use (openfpgaloader), none without a cable")
 
 # refusals that start nothing
 fake()

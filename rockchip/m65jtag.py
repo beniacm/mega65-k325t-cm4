@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""m65jtag.py -- load a bitstream into the XC7K325T's configuration memory (SRAM, volatile) over the
-Xilinx Platform Cable USB II (or a clone of it) on the module's USB port.
+"""m65jtag.py -- load a bitstream into the XC7K325T's configuration memory (SRAM, volatile) over a JTAG
+cable on the module's USB port.
 
   m65jtag.py check FILE.bit          file checks only (header names the 7k325t part, IDCODE packet,
-                                     length): no cable needed
-  m65jtag.py selftest                cable + chain: firmware upload if needed, one device with the
-                                     XC7K325T IDCODE, IR capture and the STAT register.  The
-                                     configuration is NOT touched (the running core keeps running)
+                                     length): no cable needed; names the back end a load would use
+  m65jtag.py selftest                cable + chain: one device with the XC7K325T IDCODE (Xilinx back
+                                     end: firmware upload if needed, IR capture and the STAT
+                                     register).  The configuration is NOT touched
   m65jtag.py load FILE.bit [--expect-core ID] [--bridge-timeout S] [--speed HZ]
                                      SRAM configuration, then the success rule below
   m65jtag.py reboot [--expect-core 1]  JPROGRAM alone: the FPGA clears its configuration and loads
@@ -14,20 +14,31 @@ Xilinx Platform Cable USB II (or a clone of it) on the module's USB port.
                                      way back from a core without the bridge's IPROG, or from an
                                      unconfigured FPGA.  Success = DONE (+ the bridge, as for load)
 
+Back ends (--backend, M65_JTAG_BACKEND; default auto = the first one present):
+  xilinx          the Xilinx Platform Cable USB II (or a clone of it, vendor 03fd), driven here
+  openfpgaloader  an FTDI-based cable (vendor 0403, e.g. Digilent's FT2232 cables) through the
+                  openFPGALoader program (Debian package openfpgaloader), `-c CABLE` with --cable /
+                  M65_JTAG_CABLE (default digilent).  It cannot read DONE or the STAT register: the
+                  chain check is its --detect, success is its exit code plus the bridge, and a load
+                  whose bridge does not answer is followed by the recovery below.  JPROGRAM alone is
+                  its --reset without a file.
+
 Success of `load` = all of: the file passes `check` before JPROGRAM; the chain is one XC7K325T;
-after JSTART the IR capture shows DONE = 1; the STAT register shows DONE and neither CRC_ERROR nor
-ID_ERROR; and with --expect-core the bridge (rk_bridge, /dev/spidev3.0) answers STATUS with 'Me'
-and that core id (byte 52) within --bridge-timeout seconds.  Exit codes: 0 ok, 2 usage, 3 file
-refused, 4 no cable / tool problem (FPGA untouched), 5 configuration failed (DONE low, CRC / ID
-error; the loader then sends JPROGRAM alone, so the FPGA loads flash slot 0 by itself: "recovered=1"
-in the result line, unless --no-recover), 6 busy (another m65jtag runs), 7 timeout, 8 configured but the
-bridge did not answer as expected.  Output: "m65jtag: ..." lines, "progress N" (percent) during the
-load, and a last line "result ok|fail ..." with the figures.  One run at a time (flock on
-/run/m65/jtag.lock).
+(xilinx) after JSTART the IR capture shows DONE = 1 and the STAT register shows DONE and neither
+CRC_ERROR nor ID_ERROR; (openfpgaloader) the program ends with exit code 0 within its time limit;
+and with --expect-core the bridge (rk_bridge, /dev/spidev3.0) answers STATUS with 'Me' and that core
+id (byte 52) within --bridge-timeout seconds.  Exit codes: 0 ok, 2 usage, 3 file refused, 4 no cable
+/ tool problem (FPGA untouched), 5 configuration failed (DONE low, CRC / ID error, the loader program
+failed; the loader then sends JPROGRAM alone, so the FPGA loads flash slot 0 by itself:
+"recovered=1" in the result line, unless --no-recover), 6 busy (another m65jtag runs), 7 timeout
+(openfpgaloader: the program was stopped; recovery as for 5), 8 configured but the bridge did not
+answer as expected.  Output: "m65jtag: ..." lines, "progress N" (percent) during the load, and a
+last line "result ok|fail ..." with the figures.  One run at a time (flock on /run/m65/jtag.lock).
 
 There is no flash code here: the only JTAG instructions this program issues are IDCODE, BYPASS,
-JPROGRAM, CFG_IN, CFG_OUT and JSTART (configuration memory and the STAT register).  The SPI flash is
-never addressed (that is rockchip/m65flash.py's job, through the bridge).
+JPROGRAM, CFG_IN, CFG_OUT and JSTART (configuration memory and the STAT register); openFPGALoader is
+only ever run with --detect, a .bit file into SRAM, or --reset.  The SPI flash is never addressed
+(that is rockchip/m65flash.py's job, through the bridge).
 
 Sources (written from these descriptions; no code copied):
   - JTAG configuration flow, IR capture bits, STAT register and its readback over JTAG: AMD/Xilinx
@@ -49,6 +60,11 @@ import ctypes
 import errno
 import fcntl
 import os
+import re
+import select
+import shutil
+import signal
+import subprocess
 import sys
 import time
 
@@ -69,6 +85,10 @@ NOOP = 0x20000000
 
 FW_DEFAULT = os.environ.get("M65_JTAG_FW", "/root/m65/jtag/xusb_xp2.hex")
 LOCK_DEFAULT = os.environ.get("M65_JTAG_LOCK", "/run/m65/jtag.lock")
+BACKEND_DEFAULT = os.environ.get("M65_JTAG_BACKEND", "auto")
+OFL_DEFAULT = os.environ.get("M65_JTAG_OFL", "openFPGALoader")
+CABLE_DEFAULT = os.environ.get("M65_JTAG_CABLE", "digilent")
+USB_DEVICES = "/sys/bus/usb/devices"
 
 
 def log(msg):
@@ -546,6 +566,272 @@ def bridge_core(timeout, hz=10000000, expect=None):
         spi.close()
 
 
+# ---------------------------------------------------------------- back ends
+def usb_vendors(root=None):
+    """vendor ids of the devices on the module's USB bus (sysfs only, no USB traffic)"""
+    out = set()
+    root = root or USB_DEVICES
+    try:
+        for d in os.listdir(root):
+            try:
+                out.add(open(os.path.join(root, d, "idVendor")).read().strip().lower())
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return out
+
+
+def find_backend(root=None, setting=None, ofl=None, which=shutil.which):
+    """(name, detail): 'xilinx' with a Platform Cable (vendor 03fd) on the bus; else 'openfpgaloader'
+    with an FTDI device (vendor 0403) and the openFPGALoader program; else (None, why).  setting
+    (M65_JTAG_BACKEND) 'xilinx' / 'openfpgaloader' allows only that one; 'auto' (default) both"""
+    setting = (setting or BACKEND_DEFAULT or "auto").strip().lower()
+    ofl = ofl or OFL_DEFAULT
+    vend = usb_vendors(root)
+    if setting in ("auto", "xilinx") and "%04x" % VID in vend:
+        return "xilinx", "Platform Cable USB (03fd)"
+    if setting in ("auto", "openfpgaloader") and "0403" in vend:
+        if which(ofl):
+            return "openfpgaloader", "FTDI cable (0403) through %s" % ofl
+        return None, "an FTDI cable (0403) but no %s program (apt install openfpgaloader)" % ofl
+    if setting not in ("auto", "xilinx", "openfpgaloader"):
+        return None, "unknown back end %r (auto, xilinx, openfpgaloader)" % setting
+    return None, "no JTAG cable on the module's USB bus (%s)" % (
+        {"xilinx": "Platform Cable 03fd", "openfpgaloader": "FTDI cable 0403"}.get(
+            setting, "Platform Cable 03fd, or FTDI cable 0403 with openFPGALoader"))
+
+
+class ToolError(Exception):
+    pass
+
+
+class ToolTimeout(ToolError):
+    pass
+
+
+def _child_dies_with_us():
+    """the loader program gets SIGKILL when m65jtag ends (m65d kills a hanging m65jtag)"""
+    try:
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0)    # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
+
+
+class Ofl:
+    """openFPGALoader as the back end: --detect, SRAM load, --reset (JPROGRAM); every run with a
+    time limit (killed after it), its output followed line by line ('\r' progress bars too)"""
+    PCT = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+    IDC = re.compile(r"idcode\s+(0x[0-9a-fA-F]+)")
+
+    def __init__(self, prog=OFL_DEFAULT, cable=CABLE_DEFAULT, freq=None):
+        self.prog, self.cable, self.freq = prog, cable, freq
+
+    def info(self):
+        return "openFPGALoader back end: %s -c %s%s" % (self.prog, self.cable,
+                                                        " --freq %d" % self.freq if self.freq else "")
+
+    def run(self, extra, timeout, on_text=None):
+        """(exit code, output); ToolTimeout after `timeout` s (the program killed), ToolError when it
+        cannot be started"""
+        args = [self.prog, "-c", self.cable] + (["--freq", str(self.freq)] if self.freq else []) + extra
+        try:
+            p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                 preexec_fn=_child_dies_with_us)
+        except OSError as e:
+            raise ToolError("%s: %s" % (self.prog, e))
+        out, t0 = b"", time.time()
+        fd = p.stdout.fileno()
+        try:
+            while True:
+                left = timeout - (time.time() - t0)
+                if left <= 0:
+                    p.kill()
+                    p.wait()
+                    raise ToolTimeout("%s %s: no end after %.0f s, stopped" % (self.prog, " ".join(extra), timeout))
+                r, _, _ = select.select([fd], [], [], min(left, 0.5))
+                if r:
+                    d = os.read(fd, 4096)
+                    if not d:
+                        break
+                    out += d
+                    if on_text:
+                        on_text(out)
+            while p.poll() is None:
+                if time.time() - t0 > timeout:
+                    p.kill()
+                    p.wait()
+                    raise ToolTimeout("%s: no exit after %.0f s, stopped" % (self.prog, timeout))
+                time.sleep(0.05)
+        finally:
+            p.stdout.close()
+        return p.returncode, out.decode("utf-8", "replace")
+
+    @staticmethod
+    def tail(text, n=3):
+        lines = [l.strip() for l in re.split(r"[\r\n]+", text) if l.strip()]
+        return " / ".join(lines[-n:]).replace("'", "")
+
+    def detect(self, timeout=15.0):
+        """IDCODEs of the chain (openFPGALoader --detect); ToolError when the cable is not usable"""
+        rc, out = self.run(["--detect"], timeout)
+        ids = [int(x, 16) for x in self.IDC.findall(out)]
+        if rc != 0 or not ids:
+            raise ToolError("--detect failed (exit %d): %s" % (rc, self.tail(out) or "no output"))
+        return ids
+
+    def load(self, path, timeout, progress=None):
+        """SRAM load of `path` (openFPGALoader's default for a .bit file); progress(percent)"""
+        seen = [-1]
+
+        def on_text(out):
+            m = self.PCT.findall(out[-200:].decode("ascii", "replace"))
+            if m and progress:
+                p = int(float(m[-1]))
+                if p != seen[0]:
+                    seen[0] = p
+                    progress(p)
+        rc, out = self.run(["--write-sram", path], timeout, on_text)
+        if rc != 0:
+            raise ToolError("load failed (exit %d): %s" % (rc, self.tail(out)))
+        return out
+
+    def reset(self, timeout=15.0):
+        """JPROGRAM alone (--reset without a file): the FPGA loads flash slot 0 by itself"""
+        rc, out = self.run(["--reset"], timeout)
+        if rc != 0:
+            raise ToolError("--reset failed (exit %d): %s" % (rc, self.tail(out)))
+        return out
+
+
+def ofl_chain_ok(ids):
+    return len(ids) == 1 and ids[0] & ID_MASK == IDCODE
+
+
+def ofl_chain_text(ids):
+    return " ".join("0x%08x" % i for i in ids) or "none"
+
+
+def ofl_load_timeout(nbytes):
+    """seconds allowed for an SRAM load (a Digilent FT2232 cable moves about 1 MB/s)"""
+    return 20.0 + nbytes / 300000.0
+
+
+def ofl_selftest(args, ofl):
+    log(ofl.info())
+    ids = ofl.detect()
+    log("chain: IDCODE %s" % ofl_chain_text(ids))
+    if not ofl_chain_ok(ids):
+        result(False, why="chain_not_one_xc7k325t", idcode=ofl_chain_text(ids).replace(" ", ","), backend="openfpgaloader")
+        return EXIT_CABLE
+    log("DONE and STAT are not readable with this back end")
+    result(True, idcode="0x%08x" % ids[0], backend="openfpgaloader")
+    return EXIT_OK
+
+
+def ofl_recover(args, ofl, bridge):
+    if getattr(args, "no_recover", False):
+        log("left as it is (--no-recover)")
+        return {"recovered": 0}
+    log("recovering: JPROGRAM (--reset), the FPGA loads flash slot 0")
+    try:
+        ofl.reset()
+    except ToolError as e:
+        log("recovery FAILED: %s" % e)
+        return {"recovered": 0}
+    core = bridge(args.bridge_timeout, expect=1)
+    log("recovery: flash slot 0 %s (bridge core %s)" % ("running" if core == 1 else "NOT answering", core))
+    return {"recovered": int(core == 1)}
+
+
+def ofl_load(args, ofl, bridge):
+    bf = BitFile(args.file)
+    why = bf.refusals(check_length=not args.unchecked_length)
+    log("file %s: %s" % (args.file, bf.describe() if not bf.problems else "-"))
+    if why:
+        log("refused: " + "; ".join(why))
+        result(False, why="file_refused", detail="'" + "; ".join(why) + "'")
+        return EXIT_FILE
+    t0 = time.time()
+    log(ofl.info())
+    try:
+        ids = ofl.detect()
+    except ToolError as e:
+        log("cable: %s" % e)
+        result(False, why="cable", detail="'%s'" % e, backend="openfpgaloader")
+        return EXIT_CABLE
+    if not ofl_chain_ok(ids):
+        log("refused: the chain is not one XC7K325T (IDCODE %s)" % ofl_chain_text(ids))
+        result(False, why="chain_not_one_xc7k325t", idcode=ofl_chain_text(ids).replace(" ", ","), backend="openfpgaloader")
+        return EXIT_CABLE
+    last = [-1]
+
+    def progress(p):
+        if p != last[0] and (p % 5 == 0 or p == 100):
+            last[0] = p
+            print("progress %d" % p, flush=True)
+    t1 = time.time()
+    try:
+        ofl.load(args.file, ofl_load_timeout(len(bf.data)), progress)
+    except ToolError as e:
+        log("FAILED during configuration: %s" % e)
+        extra = ofl_recover(args, ofl, bridge)
+        result(False, why="timeout" if isinstance(e, ToolTimeout) else "program", detail="'%s'" % e,
+               seconds="%.1f" % (time.time() - t0), backend="openfpgaloader", **extra)
+        return EXIT_TIMEOUT if isinstance(e, ToolTimeout) else EXIT_FAILED
+    t2 = time.time()
+    n = len(bf.data)
+    log("loaded by openFPGALoader: %.1f s (program run %.1f s, %.2f MB/s); DONE / STAT not readable" % (
+        t2 - t0, t2 - t1, n / max(t2 - t1, 1e-6) / 1e6))
+    figs = dict(seconds="%.1f" % (t2 - t0), data_seconds="%.1f" % (t2 - t1), backend="openfpgaloader")
+    if args.expect_core is not None:
+        core = bridge(args.bridge_timeout, expect=args.expect_core)
+        figs["bridge_seconds"] = "%.1f" % (time.time() - t2)
+        if core is None:
+            log("the bridge did not answer with core id %d within %.0f s (DONE unknown with this back end)"
+                % (args.expect_core, args.bridge_timeout))
+            figs.update(ofl_recover(args, ofl, bridge))
+            result(False, why="bridge", **figs)
+            return EXIT_BRIDGE
+        figs["core"] = core
+        log("bridge answers: core id %d" % core)
+    result(True, **figs)
+    return EXIT_OK
+
+
+def ofl_reboot(args, ofl, bridge):
+    t0 = time.time()
+    log(ofl.info())
+    try:
+        ids = ofl.detect()
+    except ToolError as e:
+        log("cable: %s" % e)
+        result(False, why="cable", detail="'%s'" % e, backend="openfpgaloader")
+        return EXIT_CABLE
+    if not ofl_chain_ok(ids):
+        log("refused: the chain is not one XC7K325T (IDCODE %s)" % ofl_chain_text(ids))
+        result(False, why="chain_not_one_xc7k325t", idcode=ofl_chain_text(ids).replace(" ", ","), backend="openfpgaloader")
+        return EXIT_CABLE
+    try:
+        ofl.reset()
+    except ToolError as e:
+        log("FAILED: %s" % e)
+        result(False, why="timeout" if isinstance(e, ToolTimeout) else "reboot", detail="'%s'" % e,
+               seconds="%.1f" % (time.time() - t0), backend="openfpgaloader")
+        return EXIT_TIMEOUT if isinstance(e, ToolTimeout) else EXIT_FAILED
+    figs = dict(seconds="%.1f" % (time.time() - t0), backend="openfpgaloader")
+    log("reboot from flash: --reset sent; %.1f s" % (time.time() - t0))
+    if args.expect_core is not None:
+        core = bridge(args.bridge_timeout, expect=args.expect_core)
+        if core is None:
+            log("the bridge did not answer with core id %d after the reset" % args.expect_core)
+            result(False, why="bridge", **figs)
+            return EXIT_BRIDGE
+        figs["core"] = core
+    result(True, **figs)
+    return EXIT_OK
+
+
 # ---------------------------------------------------------------- command line
 class Lock:
     def __init__(self, path):
@@ -724,10 +1010,10 @@ def cmd_reboot(args, cable_factory, bridge=bridge_core):
     return EXIT_OK
 
 
-def main(argv=None, cable_factory=None, bridge=bridge_core):
+def main(argv=None, cable_factory=None, bridge=bridge_core, usb_root=None):
     import argparse
     ap = argparse.ArgumentParser(prog="m65jtag.py", description="SRAM configuration of the XC7K325T "
-                                 "over the Platform Cable USB (no flash access)")
+                                 "over a JTAG cable on the module's USB (no flash access)")
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("check", help="file checks only")
     p.add_argument("file")
@@ -745,23 +1031,56 @@ def main(argv=None, cable_factory=None, bridge=bridge_core):
     p.add_argument("--expect-core", type=int, default=None)
     p.add_argument("--bridge-timeout", type=float, default=15.0)
     for q in sub.choices.values():
-        q.add_argument("--speed", type=int, default=12000000, help="TCK in Hz (12/6/3/1.5/0.75 MHz)")
+        q.add_argument("--speed", type=int, default=None,
+                       help="TCK in Hz (xilinx: 12/6/3/1.5/0.75 MHz, default 12 MHz; openfpgaloader: "
+                       "its --freq, default its own)")
         q.add_argument("--firmware", default=FW_DEFAULT)
         q.add_argument("--lock", default=LOCK_DEFAULT)
+        q.add_argument("--backend", default=BACKEND_DEFAULT, help="auto (default), xilinx, openfpgaloader")
+        q.add_argument("--cable", default=CABLE_DEFAULT, help="openfpgaloader: its -c cable name (digilent)")
+        q.add_argument("--ofl", default=OFL_DEFAULT, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if not args.cmd:
         ap.print_help()
         return EXIT_USAGE
+    if cable_factory is not None:              # (tests: a fake Platform Cable)
+        be, detail = "xilinx", "fake cable"
+    else:
+        be, detail = find_backend(usb_root, args.backend, args.ofl)
     if args.cmd == "check":
         bf = BitFile(args.file)
         why = bf.refusals(check_length=not args.unchecked_length)
         log("%s: %s" % (args.file, bf.describe() if not bf.problems else "-"))
+        log("back end: %s (%s)" % (be or "none", detail))
         if why:
             log("refused: " + "; ".join(why))
             return EXIT_FILE
         log("ok for the %s" % PART)
         return EXIT_OK
-    factory = cable_factory or (lambda: Cable(args.firmware, args.speed))
+    if be is None:
+        log("cable: %s" % detail)
+        result(False, why="cable", detail="'%s'" % detail)
+        return EXIT_CABLE
+    log("back end: %s (%s)" % (be, detail))
+    if be == "openfpgaloader":
+        ofl = Ofl(args.ofl, args.cable, args.speed)
+        try:
+            with Lock(args.lock):
+                try:
+                    if args.cmd == "selftest":
+                        return ofl_selftest(args, ofl)
+                    if args.cmd == "reboot":
+                        return ofl_reboot(args, ofl, bridge)
+                    return ofl_load(args, ofl, bridge)
+                except ToolError as e:
+                    log("cable: %s" % e)
+                    result(False, why="cable", detail="'%s'" % e, backend="openfpgaloader")
+                    return EXIT_CABLE
+        except BlockingIOError as e:
+            log("busy: %s" % e)
+            result(False, why="busy")
+            return EXIT_BUSY
+    factory = cable_factory or (lambda: Cable(args.firmware, args.speed or 12000000))
     try:
         with Lock(args.lock):
             if args.cmd == "selftest":

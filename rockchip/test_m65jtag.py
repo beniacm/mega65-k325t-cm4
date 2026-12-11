@@ -16,7 +16,14 @@ the file it was given) behind the same shift() / shift_bytes() calls the real ca
   - the lock: a second run while one holds it answers busy (exit 6) and touches nothing;
   - no instruction other than IDCODE, BYPASS, JPROGRAM, CFG_IN, CFG_OUT, JSTART is ever loaded;
   - the registry: defaults without a file, JTAG lines, bad lines reported and skipped, flash lines
-    only as titles, duplicate names, re-read on change.
+    only as titles, duplicate names, re-read on change;
+  - the back-end choice from a fake sysfs (Xilinx first, an FTDI cable only with the program);
+  - the openFPGALoader back end against a fake openFPGALoader (a script in WORKDIR that follows the
+    real one's options and output): success (detect, SRAM load, progress, bridge), a load that fails
+    (exit 5, then --reset: recovered), one that hangs (stopped after its limit: exit 7, the fake
+    process gone, recovered), a wrong device / two devices / a wrong cable name (exit 4 before any
+    load or reset), no bridge answer after the load (exit 8, recovered), reboot = --reset alone;
+    the options passed are never --write-flash / -f / --bulk-erase.
 Exit 0 = all PASS."""
 import io
 import os
@@ -339,6 +346,150 @@ open(conf, "w").write("next 6 jtag:/root/m65/bit/next.bit Next-compatible core\n
 check(reg.get("next") is not None and reg.get("next").id == 6, "Registry re-reads the file once it appears")
 open(conf, "w").write("next2 6 jtag:/root/m65/bit/next.bit Next-compatible 2\n")
 check(reg.get("next") is None and reg.get("next2") is not None, "Registry re-reads a changed file")
+
+# ---------------------------------------------------------------- 6. back-end choice and openFPGALoader
+import json  # noqa: E402
+import stat as _stat  # noqa: E402
+import time  # noqa: E402
+
+
+def sysfs(name, vendors):
+    root = os.path.join(WORK, "usb_" + name)
+    os.makedirs(root, exist_ok=True)
+    for i, v in enumerate(vendors):
+        d = os.path.join(root, "5-1.%d" % (i + 1))
+        os.makedirs(d, exist_ok=True)
+        open(os.path.join(d, "idVendor"), "w").write(v + "\n")
+    return root
+
+
+have = lambda prog: "/usr/bin/" + prog          # noqa: E731
+none = lambda prog: None                         # noqa: E731
+check(J.find_backend(sysfs("both", ["03fd", "0403"]), "auto", which=have)[0] == "xilinx",
+      "back end: a Platform Cable is preferred when both cables are there")
+check(J.find_backend(sysfs("ftdi", ["1d6b", "0403"]), "auto", which=have)[0] == "openfpgaloader",
+      "back end: an FTDI cable with the program -> openfpgaloader")
+b, why = J.find_backend(sysfs("ftdi", ["1d6b", "0403"]), "auto", which=none)
+check(b is None and "apt install openfpgaloader" in why, "control: an FTDI cable without the program -> none (%s)" % why)
+check(J.find_backend(sysfs("hub", ["1d6b", "0424"]), "auto", which=have)[0] is None, "control: no cable -> none")
+check(J.find_backend(sysfs("both", ["03fd", "0403"]), "openfpgaloader", which=have)[0] == "openfpgaloader"
+      and J.find_backend(sysfs("ftdi", ["1d6b", "0403"]), "xilinx", which=have)[0] is None,
+      "M65_JTAG_BACKEND restricts the choice (openfpgaloader with both; xilinx with only FTDI -> none)")
+
+FAKE_OFL = os.path.join(WORK, "fake_openFPGALoader")
+OFL_CTL = os.path.join(WORK, "fake_ofl.json")
+OFL_LOG = os.path.join(WORK, "fake_ofl.log")
+OFL_STATE = os.path.join(WORK, "fake_ofl.state")
+open(FAKE_OFL, "w").write("""#!/usr/bin/env python3
+# fake openFPGALoader: options and output as the real 0.10.0 has them
+import json, os, sys, time
+c = json.load(open(%r))
+a = sys.argv[1:]
+open(%r, "a").write(json.dumps({"argv": a, "pid": os.getpid()}) + "\\n")
+cable = a[a.index("-c") + 1] if "-c" in a else ""
+if cable != "digilent":
+    print("Error : %%s not found" %% cable)
+    sys.exit(1)
+if "--detect" in a:
+    print("Jtag frequency : requested 6.00MHz    -> real 6.00MHz")
+    for i, idc in enumerate(c.get("ids", ["0x3651093"])):
+        print("index %%d:\\n\\tidcode %%s\\n\\tmanufacturer xilinx\\n\\tfamily kintex7\\n\\tmodel  xc7k325t" %% (i, idc))
+    sys.exit(0)
+if "--reset" in a:
+    open(%r, "w").write("flash")
+    sys.exit(0)
+print("Open file DONE\\nParse file DONE\\nload program")
+for p in range(0, 101, 10):
+    sys.stdout.write("\\rLoad SRAM: [%%-50s] %%6.2f%%%%" %% ("=" * (p // 2), p))
+    sys.stdout.flush()
+    time.sleep(0.02)
+    if c.get("hang") and p >= 50:
+        time.sleep(3600)
+    if c.get("fail") and p >= 30:
+        print("\\nerror: write failed")
+        sys.exit(1)
+print("\\nDone")
+open(%r, "w").write("loaded")
+""" % (OFL_CTL, OFL_LOG, OFL_STATE, OFL_STATE))
+os.chmod(FAKE_OFL, os.stat(FAKE_OFL).st_mode | _stat.S_IXUSR)
+USB_FTDI = sysfs("ftdi", ["1d6b", "0403"])
+
+
+def ofl_bridge(t, expect=None):
+    st = open(OFL_STATE).read() if os.path.exists(OFL_STATE) else ""
+    core = {"loaded": 6, "flash": 1}.get(st)
+    return core if core is not None and (expect is None or core == expect) else None
+
+
+def run_ofl(args, ctl=None, bridge=ofl_bridge, cable="digilent"):
+    json.dump(ctl or {}, open(OFL_CTL, "w"))
+    for f in (OFL_LOG, OFL_STATE):
+        if os.path.exists(f):
+            os.remove(f)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = J.main(args + ["--lock", os.path.join(WORK, "jtag.lock"), "--backend", "openfpgaloader",
+                            "--ofl", FAKE_OFL, "--cable", cable], bridge=bridge, usb_root=USB_FTDI)
+    calls = [json.loads(l) for l in open(OFL_LOG)] if os.path.exists(OFL_LOG) else []
+    return rc, out.getvalue(), [c["argv"] for c in calls], calls
+
+
+def kinds(argvs):
+    return ["detect" if "--detect" in a else "reset" if "--reset" in a else "load" for a in argvs]
+
+
+rc, out, argvs, _ = run_ofl(["load", good, "--expect-core", "6"])
+check(rc == 0 and kinds(argvs) == ["detect", "load"] and "core=6" in out and "progress 100" in out
+      and "progress 50" in out and "backend=openfpgaloader" in out and argvs[1][-2:] == ["--write-sram", good],
+      "openfpgaloader: detect, SRAM load of the file, progress to 100, bridge core 6 (exit %d, %s)" % (rc, kinds(argvs)))
+check(all(not set(a) & {"-f", "--write-flash", "--bulk-erase", "--dump-flash", "--external-flash"} for a in argvs)
+      and all(a[:2] == ["-c", "digilent"] for a in argvs), "openfpgaloader: -c digilent, never a flash option")
+rc, out, argvs, _ = run_ofl(["load", good, "--expect-core", "6"], {"fail": True})
+check(rc == J.EXIT_FAILED and kinds(argvs) == ["detect", "load", "reset"] and "why=program" in out
+      and "recovered=1" in out, "openfpgaloader: a failed load -> exit 5, then --reset: flash slot 0 (recovered=1)")
+rc, out, argvs, _ = run_ofl(["load", good, "--expect-core", "6", "--no-recover"], {"fail": True})
+check(rc == J.EXIT_FAILED and kinds(argvs) == ["detect", "load"] and "recovered=0" in out,
+      "control: --no-recover: no --reset after the failed load")
+J_timeout = J.ofl_load_timeout
+J.ofl_load_timeout = lambda n: 1.0
+t0 = time.time()
+rc, out, argvs, calls = run_ofl(["load", good, "--expect-core", "6"], {"hang": True})
+secs = time.time() - t0
+J.ofl_load_timeout = J_timeout
+lpid = [c["pid"] for c in calls if "--detect" not in c["argv"] and "--reset" not in c["argv"]]
+gone = True
+for pid in lpid:
+    try:
+        os.kill(pid, 0)
+        gone = False
+    except OSError:
+        pass
+check(rc == J.EXIT_TIMEOUT and "why=timeout" in out and "recovered=1" in out and gone and secs < 6,
+      "openfpgaloader: a hanging load is stopped after its limit (exit %d, %.1f s, process gone %s, recovered)"
+      % (rc, secs, gone))
+for name, ctl, want in (("wrong device", {"ids": ["0x3631093"]}, "chain_not_one_xc7k325t"),
+                        ("two devices", {"ids": ["0x3651093", "0x3651093"]}, "chain_not_one_xc7k325t")):
+    rc, out, argvs, _ = run_ofl(["load", good, "--expect-core", "6"], ctl)
+    check(rc == J.EXIT_CABLE and kinds(argvs) == ["detect"] and want in out,
+          "openfpgaloader: %s -> exit 4 after --detect, no load, no reset (%s)" % (name, kinds(argvs)))
+rc, out, argvs, _ = run_ofl(["load", good, "--expect-core", "6"], cable="nosuchcable")
+check(rc == J.EXIT_CABLE and kinds(argvs) == ["detect"] and "why=cable" in out and "not found" in out,
+      "openfpgaloader: a wrong cable name -> exit 4 after the failed --detect, nothing else run")
+rc, out, argvs, _ = run_ofl(["load", good, "--expect-core", "9"])
+check(rc == J.EXIT_BRIDGE and kinds(argvs) == ["detect", "load", "reset"] and "why=bridge" in out
+      and "recovered=1" in out, "openfpgaloader: no bridge answer with the expected core -> exit 8, then --reset")
+rc, out, argvs, _ = run_ofl(["load", os.path.join(WORK, "trunc.bit"), "--expect-core", "6"])
+check(rc == J.EXIT_FILE and argvs == [], "openfpgaloader: a truncated file is refused before the program runs")
+rc, out, argvs, _ = run_ofl(["reboot", "--expect-core", "1"])
+check(rc == 0 and kinds(argvs) == ["detect", "reset"] and "core=1" in out,
+      "openfpgaloader: reboot = --detect, --reset alone, bridge core 1 (%s)" % kinds(argvs))
+rc, out, argvs, _ = run_ofl(["reboot", "--expect-core", "1"], bridge=lambda t, expect=None: None)
+check(rc == J.EXIT_BRIDGE, "control: reboot without the bridge's answer is not ok (exit %d)" % rc)
+rc, out, argvs, _ = run_ofl(["selftest"])
+check(rc == 0 and kinds(argvs) == ["detect"] and "backend=openfpgaloader" in out and "0x03651093" in out,
+      "openfpgaloader: selftest = --detect only (configuration untouched)")
+rc, out, argvs, _ = run_ofl(["check", good])
+check(rc == 0 and "back end: openfpgaloader" in out and argvs == [], "check names the back end, runs nothing")
 
 print("%d FAIL" % len(fails) if fails else "all PASS")
 sys.exit(1 if fails else 0)

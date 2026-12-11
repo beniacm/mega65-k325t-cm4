@@ -271,18 +271,17 @@ USB_DEVICES = "/sys/bus/usb/devices"
 
 
 def cable_present(root=None):
-    """the Platform Cable USB (vendor 03fd) on the module's USB bus (sysfs only, no USB traffic)"""
-    root = root or USB_DEVICES
+    """the JTAG back end m65jtag.py would use now: 'xilinx' (a Platform Cable USB, vendor 03fd),
+    'openfpgaloader' (an FTDI cable such as Digilent's, vendor 0403, with the openFPGALoader program),
+    or None (sysfs and PATH only, no USB traffic; m65jtag.find_backend)"""
     try:
-        for d in os.listdir(root):
-            try:
-                if open(os.path.join(root, d, "idVendor")).read().strip() == "03fd":
-                    return True
-            except OSError:
-                continue
-    except OSError:
-        pass
-    return False
+        import m65jtag
+        return m65jtag.find_backend(root or USB_DEVICES)[0]
+    except Exception as e:                      # (a broken install must not stop m65d)
+        print("m65d: JTAG back end unknown: %s" % e, flush=True)
+        return None
+
+
 CAP_VALID, CAP_LINUX_PICTURE = 0x80, 0x01      # STATUS byte 51
 
 
@@ -851,7 +850,8 @@ class Daemon:
         if entry is not None and not os.path.isfile(entry.where):
             return "err core %s: %s is missing" % (name, entry.where)
         if not cable_present():
-            return "err core %s: no JTAG cable on the module's USB ports" % name
+            return ("err core %s: no JTAG cable on the module's USB ports (a Xilinx Platform Cable, or a "
+                    "Digilent / FTDI cable with openFPGALoader)" % name)
         args = [sys.executable, "-B", JTAG_SCRIPT]
         args += (["load", entry.where, "--expect-core", str(entry.id)] if entry
                  else ["reboot", "--expect-core", "1"])
@@ -968,7 +968,9 @@ class Daemon:
             else:
                 c["slot"] = k.where
             cores.append(c)
-        out = {"cores": cores, "slot1": self.slot1, "cable": cable_present(), "problems": reg.problems,
+        be = cable_present()
+        out = {"cores": cores, "slot1": self.slot1, "cable": bool(be),
+               "backend": be if isinstance(be, str) else None, "problems": reg.problems,
                "jtag_loaded": self.jtag_loaded[0] if self.jtag_loaded else None, "last": self.jtag_last}
         j = self.jtag
         if j:
