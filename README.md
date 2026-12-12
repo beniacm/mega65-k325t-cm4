@@ -769,10 +769,13 @@ is gone after a power cycle.
   running on m65io's monitor pipe (TCP 4510) while the core runs.  The system's network software
   (espat driver, `.http`, `.tcpping`, the WiFi set-up program) then reaches the LAN and the internet
   through the module: joining a network always succeeds and stores nothing, single-connection TCP, no
-  TLS, no change of the baud rate by AT command (AT+UART_CUR answers ERROR).  `zxn status` shows `esp=on(pid ..)`.
+  TLS, no change of the baud rate by AT command (AT+UART_CUR answers ERROR).  `zxn status` shows `esp=on(pid ..)`; `zxn esp off|on` stops / starts it.
   `M65_ZXN_ESP=0` in m65d's environment: no modem.  While it runs, nothing else may write to TCP 4510:
   `m65ctl.py mon` refuses on core 6 (`--force`), m65d's `temps` and the viewer's character-set read
   skip the monitor.
+  Tested on one board (December 2026): the system's `.http` fetching a 16 KB file from a LAN web server,
+  byte-exact; other network programs (WiFi set-up, `.tcpping`, `.nxtp`, NXtel, terminals) untested.
+  With the modem stopped (`zxn esp off`) `.http` creates an empty file and hangs until a soft reset.
 - **Limits:** JTAG only (no flash slot); the firmware's core updater cannot run; no module picture
   (Linux) in this bitstream.  Card writes from the module stop the machine (reset held) while they
   run.
