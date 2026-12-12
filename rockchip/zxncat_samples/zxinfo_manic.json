@@ -1,0 +1,185 @@
+{
+ "hits": {
+  "total": {
+   "value": 4,
+   "relation": "eq"
+  },
+  "hits": [
+   {
+    "_id": "0028346",
+    "_source": {
+     "title": "Manic Miner",
+     "availability": "Distribution denied - still for sale",
+     "machineType": "SAM Coupé",
+     "genreType": "Arcade Game",
+     "originalYearOfRelease": 1992,
+     "publishers": [
+      {
+       "name": "Revelation Software"
+      }
+     ],
+     "releases": []
+    }
+   },
+   {
+    "_id": "0003012",
+    "_source": {
+     "title": "Manic Miner",
+     "availability": "Distribution denied - still for sale",
+     "machineType": "ZX-Spectrum 48K",
+     "genreType": "Arcade Game",
+     "originalYearOfRelease": 1983,
+     "publishers": [
+      {
+       "name": "Bug-Byte Software Ltd"
+      }
+     ],
+     "releases": [
+      {
+       "files": [
+        {
+         "path": "/denied/entries/0003012/ManicMiner(ULAplus).tap.zip",
+         "size": 14193,
+         "type": "Tape image",
+         "format": "Tape (TAP)",
+         "origin": null
+        },
+        {
+         "path": "/pub/sinclair/games/m/ManicMiner(different).tzx.zip",
+         "size": 14325,
+         "type": "Tape image",
+         "format": "Perfect tape (TZX)",
+         "origin": "Original release (O)"
+        },
+        {
+         "path": "/pub/sinclair/games/m/ManicMiner.tap.zip",
+         "size": 14047,
+         "type": "Tape image",
+         "format": "Tape (TAP)",
+         "origin": null
+        },
+        {
+         "path": "/pub/sinclair/games/m/ManicMiner.tzx.zip",
+         "size": 14220,
+         "type": "Tape image",
+         "format": "Perfect tape (TZX)",
+         "origin": "Original release (O)"
+        }
+       ]
+      },
+      {
+       "files": [
+        {
+         "path": "/pub/sinclair/games/m/ManicMiner(SoftwareProjectsLtd).tap.zip",
+         "size": 18787,
+         "type": "Tape image",
+         "format": "Tape (TAP)",
+         "origin": "Re-release (r)"
+        },
+        {
+         "path": "/pub/sinclair/games/m/ManicMiner(SoftwareProjectsLtd).tzx.zip",
+         "size": 13003,
+         "type": "Tape image",
+         "format": "Perfect tape (TZX)",
+         "origin": "Re-release (R)"
+        }
+       ]
+      },
+      {
+       "files": [
+        {
+         "path": "/pub/sinclair/games/m/ManicMiner(Ventamatic).tzx.zip",
+         "size": 13001,
+         "type": "Tape image",
+         "format": "Perfect tape (TZX)",
+         "origin": "Re-release (R)"
+        }
+       ]
+      },
+      {
+       "files": [
+        {
+         "path": "/pub/sinclair/games/m/ManicMiner(MastertronicAddedDimension).tzx.zip",
+         "size": 12966,
+         "type": "Tape image",
+         "format": "Perfect tape (TZX)",
+         "origin": "Re-release (R)"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   {
+    "_id": "0032032",
+    "_source": {
+     "title": "Manic Miner",
+     "availability": "Available",
+     "machineType": "ZX81 16K",
+     "genreType": "Arcade Game",
+     "originalYearOfRelease": null,
+     "publishers": [
+      {
+       "name": "Aleš Martiník"
+      }
+     ],
+     "releases": [
+      {
+       "files": [
+        {
+         "path": "/zxdb/sinclair/entries/0032032/ManicMiner.p.zip",
+         "size": 6653,
+         "type": "ZX81 archive file",
+         "format": "ZX81 tape (P)",
+         "origin": null
+        }
+       ]
+      }
+     ]
+    }
+   },
+   {
+    "_id": "0003014",
+    "_source": {
+     "title": "Manic Miner 2",
+     "availability": "Available",
+     "machineType": "ZX-Spectrum 48K",
+     "genreType": "Arcade Game",
+     "originalYearOfRelease": 1985,
+     "publishers": [
+      {
+       "name": "Schultze"
+      }
+     ],
+     "releases": [
+      {
+       "files": [
+        {
+         "path": "/pub/sinclair/games/m/ManicMiner2.tap.zip",
+         "size": 14343,
+         "type": "Tape image",
+         "format": "Tape (TAP)",
+         "origin": null
+        },
+        {
+         "path": "/pub/sinclair/games/m/ManicMiner2.tzx.zip",
+         "size": 14638,
+         "type": "Tape image",
+         "format": "Perfect tape (TZX)",
+         "origin": "Original release (O)"
+        },
+        {
+         "path": "/zxdb/sinclair/entries/0003014/ManicMiner2.tap.zip",
+         "size": 17243,
+         "type": "Tape image",
+         "format": "Tape (TAP)",
+         "origin": null
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

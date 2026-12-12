@@ -1,51 +1,40 @@
 #!/usr/bin/env python3
-"""m65zxnlib.py -- a local folder of game files served through the API of the Next's zxdb-dl app.
+"""m65zxnlib.py -- a local folder of game files for the Next's zxdb-dl app, and the small HTTP server that
+answers the app's API host on the module.
 
-zxdb-dl (on the Next-compatible core's card) talks plain HTTP to one online catalogue (REMOTE_HOST):
-    GET /v2/?s=<term>[&p=<page>]   -> "^id^title^file^size^1^year^machine^" lines, 10 per page,
-                                      a short page is the last one, no results = a single newline
-    GET /v2/get/<id>               -> the file's bytes
-(its "retry" / next-page requests are POSTs with the same target).  When m65esp.py runs with
---library DIR, a connection the Next opens to REMOTE_HOST port 80 is answered by LibraryServer here:
-local matches first, then the online results, paged as one list; local ids (LOCAL_ID_BASE and up) are
-served from DIR, every other request goes to the online service unchanged (--library-only: no online
-part).  Nothing else is intercepted.
+m65esp.py --library DIR: a connection the Next opens to the app's API host (m65zxncat.API_HOST, port 80)
+is answered by serve_connection() with m65zxncat's catalogue: this folder first, then the online sources
+(m65zxncat.py says which and how).  Nothing else is intercepted.
 
 The folder: .tap .tzx .z80 .sna .snx .nex .dsk .trd .scl .p .o, also inside .zip archives (one entry
 per inner file); subfolders are fine, folders starting with "." are skipped; rescanned every 20 s.
 Names "Title (Year)(Publisher)[tags].ext" give the metadata ("128K" / "+2" / "+3" / "Pentagon" =
 128K, "48K" / "16K" = 48K); a sidecar FILE.json (title, year, machine, publisher, keywords, filename,
 hidden; for a zip also "files": {inner path: {...}}) overrides it.  The Next saves a download under the
-title without spaces (at most 48 characters plus the extension).  Ids are remembered in
-DIR/.zxdb-dl-ids.json: it is written only when a file without an id appears (a read-only folder keeps
-ids per run).
+title without spaces (at most 48 characters plus the extension).  Ids (LOCAL_ID_BASE and up) are
+remembered in DIR/.zxdb-dl-ids.json: it is written only when a file without an id appears (a read-only
+folder keeps ids per run).  A search matches when every typed word occurs in the title, publisher,
+keywords or file name.
 
-Preview on the PC:  python3 m65zxnlib.py DIR list | search TERM [PAGE] | get ID > FILE  [--local-only]
+Preview on the PC:  python3 m65zxnlib.py DIR list | search TERM | get ID > FILE
+                    (with the online sources: m65zxncat.py search TERM --library DIR)
 Test:               python3 test_m65zxnlib.py
 Derived from the author's library proxy of an earlier Next port.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
-import http.client
 import json
 import os
 import re
 import sys
 import threading
 import time
-import urllib.parse
 import zipfile
 
-REMOTE_HOST = "zxdb.remysharp.com"   # the online catalogue zxdb-dl uses (its only host name in this repo)
-REMOTE_PORT = 80
 LOCAL_ID_BASE = 900000
 LOCAL_ID_LIMIT = 999999              # zxdb-dl shows 6-digit ids
-PAGE = 10
 EXTS = {".tap", ".tzx", ".z80", ".sna", ".snx", ".nex", ".dsk", ".trd", ".scl", ".p", ".o"}
 INDEX_NAME = ".zxdb-dl-ids.json"
 RESCAN_SECONDS = 20
-CACHE_SECONDS = 300
-CACHE_MAX = 256
-REMOTE_TIMEOUT = 10.0                # a search with no online match can take longer than that
 
 
 def _norm(text):
@@ -120,15 +109,13 @@ def apply_meta(entry, meta):
 
 
 class Library:
-    def __init__(self, root, remote=REMOTE_HOST, remote_port=REMOTE_PORT, use_remote=True, log=lambda *a: None):
+    def __init__(self, root, log=lambda *a: None):
         self.root = os.path.abspath(os.path.expanduser(root))
-        self.remote, self.remote_port, self.use_remote = remote, remote_port, use_remote
         self.log = log
         self.lock = threading.RLock()
         self.entries = []        # sorted list of dicts
         self.by_id = {}
         self.scanned = None
-        self.remote_cache = {}   # (term, page) -> (time, [lines])
         self.index_path = os.path.join(self.root, INDEX_NAME)
 
     # ---- index ------------------------------------------------------------------------------------
@@ -223,41 +210,6 @@ class Library:
     def line(e):
         return f"^{e['id']}^{e['title']}^{e['file']}^{e['size']}^1^{e['year']}^{e['machine']}^"
 
-    def remote_page(self, term, page):
-        key = (term, page)
-        hit = self.remote_cache.get(key)
-        if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
-            return hit[1]
-        try:
-            conn = http.client.HTTPConnection(self.remote, self.remote_port, timeout=REMOTE_TIMEOUT)
-            conn.request("GET", f"/v2/?s={urllib.parse.quote(term, safe='*')}&p={page}",
-                         headers={"Host": REMOTE_HOST})
-            body = conn.getresponse().read().decode("latin-1")
-            conn.close()
-        except (OSError, http.client.HTTPException):
-            return []            # the online service is down: the local folder alone (not cached)
-        lines = [ln for ln in body.splitlines() if ln.startswith("^")]
-        if len(self.remote_cache) >= CACHE_MAX:
-            self.remote_cache.clear()
-        self.remote_cache[key] = (time.monotonic(), lines)
-        return lines
-
-    def search(self, term, page):
-        """one zxdb-dl page: the local matches first, then the online ones"""
-        local = [self.line(e) for e in self.local_matches(term)]
-        start = page * PAGE
-        out = local[start:start + PAGE]
-        if len(out) < PAGE and self.use_remote:
-            r_start = max(0, start - len(local))          # offset into the online list
-            need = PAGE - len(out)
-            rp = r_start // PAGE
-            first = self.remote_page(term, rp)   # asked once: a time-out is not cached
-            remote = first[r_start % PAGE:]
-            if len(remote) < need and len(first) == PAGE:
-                remote += self.remote_page(term, rp + 1)
-            out += remote[:need]
-        return out
-
     # ---- download ---------------------------------------------------------------------------------
     def get_local(self, ident):
         self.scan()
@@ -277,46 +229,13 @@ class Library:
         except (OSError, KeyError, zipfile.BadZipFile):
             return None
 
-    def remote_get(self, target):
-        """GET of target from the online service (a POST is passed on as a GET: bodies are not used)"""
-        try:
-            conn = http.client.HTTPConnection(self.remote, self.remote_port, timeout=20)
-            conn.request("GET", target, headers={"Host": REMOTE_HOST})
-            resp = conn.getresponse()
-            body = resp.read()
-            conn.close()
-            return resp.status, body
-        except (OSError, http.client.HTTPException):
-            return 502, b""
-
-    # ---- HTTP -------------------------------------------------------------------------------------
-    def handle(self, method, target):
-        """-> (status, body bytes) for one zxdb-dl request"""
-        url = urllib.parse.urlsplit(target)
-        if url.path.rstrip("/") in ("/v2", ""):
-            q = urllib.parse.parse_qs(url.query, keep_blank_values=True)
-            term = q.get("s", [""])[0]
-            try:
-                page = max(0, int(q.get("p", ["0"])[0] or 0))
-            except ValueError:
-                page = 0
-            lines = self.search(term, page)
-            return 200, ("\n".join(lines) + "\n").encode("latin-1", "replace")
-        m = re.fullmatch(r"/v2/get/(\d+)", url.path)
-        if m:
-            ident = int(m.group(1))
-            if LOCAL_ID_BASE <= ident <= LOCAL_ID_LIMIT:
-                data = self.get_local(ident)
-                return (200, data) if data is not None else (404, b"")
-            return self.remote_get(url.path) if self.use_remote else (404, b"")
-        return self.remote_get(target) if self.use_remote else (404, b"")
-
 
 REASONS = {200: "OK", 400: "Bad Request", 404: "Not Found", 502: "Bad Gateway"}
 
 
-def serve_connection(library, conn, log=lambda *a: None):
-    """HTTP/1.1 keep-alive server on one socket (the modem's end of a socketpair)"""
+def serve_connection(handler, conn, log=lambda *a: None, busy=None):
+    """HTTP/1.1 keep-alive server on one socket (the modem's end of a socketpair); handler.handle(method,
+    target) -> (status, body); busy (threading.Event) is set while a reply is being made"""
     buf = b""
     conn.settimeout(None)
     try:
@@ -345,7 +264,16 @@ def serve_connection(library, conn, log=lambda *a: None):
                         return
                     buf += chunk
                 buf = buf[length:]             # request bodies are not used
-                status, body = library.handle(method, target)
+                if busy is not None:
+                    busy.set()
+                try:
+                    status, body = handler.handle(method, target)
+                except Exception as e:     # noqa: BLE001 - the connection answers in any case
+                    log("library: %s %s failed: %s: %s" % (method, target, type(e).__name__, e))
+                    status, body = 502, b""
+                finally:
+                    if busy is not None:
+                        busy.clear()
             log("library: %s %s -> %d, %d bytes" % (method, target, status, len(body)))
             conn.sendall(f"HTTP/1.1 {status} {REASONS.get(status, 'Error')}\r\n"
                          f"Server: m65zxnlib\r\nContent-Length: {len(body)}\r\n"
@@ -363,26 +291,24 @@ def main(argv):
     if len(argv) < 3 or argv[2] not in ("search", "get", "list"):
         print(__doc__)
         return 2
-    lib = Library(argv[1], use_remote="--local-only" not in argv)
+    lib = Library(argv[1])
     if argv[2] == "list":
         lib.scan(force=True)
         for e in lib.entries:
             print(Library.line(e), e["rel"] + ("::" + e["inner"] if e["inner"] else ""))
         return 0
-    if argv[2] == "search":
-        term = argv[3] if len(argv) > 3 else ""
-        page = int(argv[4]) if len(argv) > 4 and argv[4].isdigit() else 0
-        for ln in lib.search(term, page):
-            print(ln)
-        return 0
     if len(argv) < 4:
         print(__doc__)
         return 2
-    status, body = lib.handle("GET", f"/v2/get/{argv[3]}")
-    if status != 200:
-        print(f"HTTP {status}", file=sys.stderr)
+    if argv[2] == "search":
+        for e in lib.local_matches(argv[3]):
+            print(Library.line(e))
+        return 0
+    data = lib.get_local(int(argv[3])) if argv[3].isdigit() else None
+    if data is None:
+        print("no such id", file=sys.stderr)
         return 1
-    sys.stdout.buffer.write(body)
+    sys.stdout.buffer.write(data)
     return 0
 
 

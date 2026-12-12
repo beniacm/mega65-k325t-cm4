@@ -282,7 +282,7 @@ Optional on the module: `apt install evtest ethtool xxd wget libdrm-tests`; cc65
 | `m65x16.py`, `m65x16card.py`, `x16/x16part.py` | X16 core: bridge mailbox, card file operations, partition tool |
 | `m65zxn.py`, `zxnkeys.py`, `m65zxncard.py` | Next-compatible core: m65d's commands and frames, PS/2 key / mouse / pad translation, card image file operations |
 | `m65esp.py` | Next-compatible core, network builds: the ESP8266 AT modem on m65io's monitor pipe (started by m65d) |
-| `m65zxnlib.py` | the modem's library: a folder of game files served to the Next's `zxdb-dl` app beside the online results |
+| `m65zxnlib.py`, `m65zxncat.py` | the modem's library: a folder of game files and online catalogues, served to the Next's `zxdb-dl` app |
 | `lxshell/` | the Amiga core's menu, run on the module for Linux-menu bitstreams |
 | `m65flash.py` | configuration flash: `id`, `read`, `backup`, `write`, `verify`, `boot` |
 | `m65jtag.py`, `m65cores.py`, `cores.conf.example` | JTAG cores: SRAM loader for the cable on the module's USB port; the core registry (`/root/m65/cores.conf`) |
@@ -777,17 +777,29 @@ is gone after a power cycle.
   Tested on one board (December 2026): the system's `.http` fetching a 16 KB file from a LAN web server,
   byte-exact; other network programs (WiFi set-up, `.tcpping`, `.nxtp`, NXtel, terminals) untested.
   With the modem stopped (`zxn esp off`) `.http` creates an empty file and hangs until a soft reset.
-- **Library** (`rockchip/m65zxnlib.py`): when the folder `/root/m65/zxnext/library` exists when the
-  modem starts, the modem answers the `zxdb-dl` app's API host (`REMOTE_HOST` in `m65zxnlib.py`, port
-  80) itself: a search lists the folder's matches first, then the online results, paged as one list; a
-  download of a local id (900000 and up) comes from the folder, everything else is passed on to the
-  online service (plain HTTP, only its Host header).  Files: `.tap .tzx .z80 .sna .snx .nex .dsk .trd
+- **Library** (`rockchip/m65zxnlib.py`, `rockchip/m65zxncat.py`): when the folder
+  `/root/m65/zxnext/library` exists when the modem starts, the modem answers the `zxdb-dl` app's API
+  host itself (`API_HOST` in `m65zxncat.py`, port 80).  A search lists, in this order and as one list of
+  9-line pages (the app shows 9 lines per page): the folder's matches, then ZXDB (through the ZXInfo
+  API), then ZX-Art; duplicates once.  `M65_ZXN_LIBRARY_SOURCES` sets the sources and their order
+  (default `local,zxdb,zxart`; also `pouet` and `remy`, the app's own service), `M65_ZXN_LIBRARY_ONLINE=0`
+  the folder alone, `M65_ZXN_LIBRARY=<dir>` another folder, `=0` off.  Only titles that may be
+  distributed are listed or fetched (ZXDB "Available" / "Never released - recovered", its public file
+  trees; ZX-Art titles follow ZXDB's status when they have a ZXDB id, else their own legal status).
+  Online files are listed only when the Next can take them: a loadable format (`.tap .tzx .z80 .sna
+  .snx .nex .dsk .trd .scl`, also as the one member of a zip), at most `M65_ZXN_LIBRARY_MAX_SIZE` bytes
+  (default 163840, the largest size proven with the app); the size in a line is the exact size served
+  (the app compares them).  A search page takes a few seconds (sizes of zipped files are probed, in
+  parallel over the two ZXDB mirrors, at most one request per second per host); meanwhile the modem
+  sends CR LF, which the app's `.http` skips, so its no-data time-out does not run out.  Ids and
+  probed sizes are kept in RAM and in `/dev/shm/m65zxncat/state.json` (RAM); nothing is written to the
+  module's flash except the folder's id index.  The folder: `.tap .tzx .z80 .sna .snx .nex .dsk .trd
   .scl .p .o`, also inside `.zip`; sub-folders allowed; names `Title (Year)(Publisher)[128K].tap` give
   title, year and machine, a sidecar `FILE.json` (`title`, `year`, `machine`, `publisher`, `keywords`,
   `filename`, `hidden`) overrides them; rescanned every 20 s.  Ids are kept in `.zxdb-dl-ids.json` in
-  the folder, written only when a file without an id appears.  `M65_ZXN_LIBRARY=<dir>` another folder,
-  `=0` off; `M65_ZXN_LIBRARY_ONLINE=0` the folder alone.  Check a folder on the PC:
-  `python3 rockchip/m65zxnlib.py DIR list | search TERM [PAGE] | get ID > FILE [--local-only]`.
+  the folder, written only when a file without an id appears.  Check on the PC:
+  `python3 rockchip/m65zxnlib.py DIR list`, `python3 rockchip/m65zxncat.py search TERM [PAGE] --library DIR`
+  (network); `rockchip/m65zxncat_live.py` checks sizes and timing live (also through the modem path).
 - **Limits:** JTAG only (no flash slot); the firmware's core updater cannot run; no module picture
   (Linux) in this bitstream.  Card writes from the module stop the machine (reset held) while they
   run.
@@ -858,7 +870,8 @@ installed by the set-up script).
   (m65d + m65input with a fake bridge and keyboard), `rockchip/test_zxnkeys.py`,
   `rockchip/test_m65zxncard.py`, `scripts/test_m65web_zxn.py` (viewer), `rockchip/test_m65esp.py` (the
   ESP modem against a fake monitor pipe and local TCP servers), `rockchip/test_m65zxn_esp.py` (m65d's
-  modem life cycle), `rockchip/test_m65zxnlib.py` (the library, alone and through the modem); each with
+  modem life cycle), `rockchip/test_m65zxnlib.py` (the library, alone and through the modem), `rockchip/test_m65zxncat.py`
+  (the online catalogues, offline with recorded replies in `rockchip/zxncat_samples/`); each with
   failing controls.
 
 ## Power-off

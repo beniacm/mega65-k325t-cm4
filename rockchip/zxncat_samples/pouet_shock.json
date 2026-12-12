@@ -1,0 +1,62 @@
+{
+ "success": true,
+ "results": {
+  "2120": {
+   "id": "2120",
+   "name": "Shock",
+   "type": "demo",
+   "releaseDate": "1992-06-15",
+   "download": "https://files.zxdemo.org/files/Shock.zip",
+   "platforms": {
+    "82": {
+     "name": "ZX Spectrum",
+     "icon": "k_zx.gif",
+     "slug": "zxspectrum"
+    }
+   },
+   "groups": [
+    {
+     "name": "Ethanol Soft Inc"
+    }
+   ]
+  },
+  "25531": {
+   "id": "25531",
+   "name": "Shock",
+   "type": "demo",
+   "releaseDate": "1995-08-15",
+   "download": "https://files.scene.org/view/parties/1995/assembly95/demo/shock.zip",
+   "platforms": {
+    "69": {
+     "name": "MS-Dos/gus",
+     "icon": "k_gus.gif",
+     "slug": "msdosgus"
+    }
+   },
+   "groups": [
+    {
+     "name": "Different Cracking Crew"
+    }
+   ]
+  },
+  "24692": {
+   "id": "24692",
+   "name": "Shock?",
+   "type": "demo",
+   "releaseDate": "2006-04-15",
+   "download": "https://files.scene.org/view/parties/2006/international_vodka06/zx/demo/idiotic/shock.zip",
+   "platforms": {
+    "82": {
+     "name": "ZX Spectrum",
+     "icon": "k_zx.gif",
+     "slug": "zxspectrum"
+    }
+   },
+   "groups": [
+    {
+     "name": "Equinox"
+    }
+   ]
+  }
+ }
+}

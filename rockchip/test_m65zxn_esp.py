@@ -8,7 +8,8 @@ same core again does not start a second one; core 6 with 0x80 (no ESP UART), cor
 invalid byte (0x02) stop / do not start it; a modem that exits while wanted is restarted, not sooner
 than RESTART_S; M65_ZXN_ESP=0 never starts it; stop() terminates by the process object (its pid).
 Library: an existing M65_ZXN_LIBRARY folder adds --library DIR (M65_ZXN_LIBRARY_ONLINE=0: also
---library-only); a missing folder, M65_ZXN_LIBRARY=0 or empty add nothing.
+--library-only; M65_ZXN_LIBRARY_SOURCES: --sources, M65_ZXN_LIBRARY_MAX_SIZE: --max-size); a missing
+folder, M65_ZXN_LIBRARY=0 or empty add nothing.
 Controls (each must FAIL): nocap = the STATUS 51 bit is ignored (core 6 alone starts it); norestart =
 poll() never restarts; nolib = the library folder is never passed.  Exit 0 = all PASS.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
@@ -136,7 +137,7 @@ check(len(procs) == n0 + 1, "M65_ZXN_ESP=0: never started")
 os.environ.pop("M65_ZXN_ESP")
 with tempfile.TemporaryDirectory() as lib:
     def started(env):
-        for k in ("M65_ZXN_LIBRARY", "M65_ZXN_LIBRARY_ONLINE"):
+        for k in ("M65_ZXN_LIBRARY", "M65_ZXN_LIBRARY_ONLINE", "M65_ZXN_LIBRARY_SOURCES", "M65_ZXN_LIBRARY_MAX_SIZE"):
             os.environ.pop(k, None)
         os.environ.update(env)
         m = m65zxn.EspModem(4510, "/run/m65io.stats", log=logs.append, popen=popen)
@@ -149,6 +150,10 @@ with tempfile.TemporaryDirectory() as lib:
     check(any(("library " + lib) in x for x in logs), "the start log names the library")
     a = started({"M65_ZXN_LIBRARY": lib, "M65_ZXN_LIBRARY_ONLINE": "0"})
     check(a[-3:] == ["--library", lib, "--library-only"], "M65_ZXN_LIBRARY_ONLINE=0: --library-only")
+    a = started({"M65_ZXN_LIBRARY": lib, "M65_ZXN_LIBRARY_SOURCES": "local,zxdb,pouet",
+                 "M65_ZXN_LIBRARY_MAX_SIZE": "200000"})
+    check(a[-6:] == ["--library", lib, "--sources", "local,zxdb,pouet", "--max-size", "200000"],
+          "M65_ZXN_LIBRARY_SOURCES / _MAX_SIZE: --sources, --max-size")
     for env, what in (({"M65_ZXN_LIBRARY": lib + "/missing"}, "a missing folder"),
                       ({"M65_ZXN_LIBRARY": "0"}, "M65_ZXN_LIBRARY=0"),
                       ({"M65_ZXN_LIBRARY": ""}, "M65_ZXN_LIBRARY empty")):

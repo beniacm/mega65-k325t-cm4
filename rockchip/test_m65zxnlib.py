@@ -1,28 +1,27 @@
 #!/usr/bin/env python3
-"""test_m65zxnlib.py -- the zxdb-dl library (m65zxnlib.py) and its hook in the ESP modem (m65esp.py), on
-the PC: a temporary library folder, a local fake of the online catalogue (127.0.0.1), the modem on a
-fake m65io monitor pipe; no FPGA, no external network (a connection to any other host fails the test).
+"""test_m65zxnlib.py -- the zxdb-dl library folder (m65zxnlib.py), its HTTP server and its hook in the ESP
+modem (m65esp.py), on the PC: a temporary library folder, a local fake of the app's own online service
+(127.0.0.1) as the online source, the modem on a fake m65io monitor pipe; no FPGA, no external network
+(a connection to any other host fails the test).  The online sources themselves: test_m65zxncat.py.
 
-  python3 rockchip/test_m65zxnlib.py [--control nolocal|noremote|nohook|noindex|nozero|noname|anyhost|asktwice]
+  python3 rockchip/test_m65zxnlib.py [--control nolocal|noremote|nohook|noindex|nozero|noname|anyhost|
+                                                nokeepalive]
 
 Checks: names -> title / year / machine and the save name; the scan (sub-folders, .zip entries, sidecar
 title / keywords / hidden, "." folders and other extensions skipped); ids from 900000 kept in
 .zxdb-dl-ids.json, written only when a file without an id appears, old ids kept when a file is added;
-search pages: local matches first, then the online lines, paged as one list (page 0 and 1, and the
-online page boundary), the online service down = the local matches alone, an online time-out costs
-one time-out per search, --library-only = no online
-request; the online request carries only the catalogue's Host header (no client name); downloads: a local
-id byte-exact (a plain file and a .zip entry), an unknown local id 404, an online id passed on; the HTTP
-server keeps the connection open across requests (a POST with a body, blank lines between); through
-the modem: CIPSTART to the API host port 80 is answered locally (a search lists a local title, a
-120 KB local download is byte-exact through +IPD frames), the .http empty-body POST (empty
-Content-Length + CIPSEND=0 with 64 KB runaway) gets its reply after SEND OK, other hosts still connect
-directly, and without a library the API host is not answered locally.
+local downloads byte-exact (a plain file, a .zip entry), an unknown local id 404; the HTTP server keeps
+the connection open across requests (a POST with a body, blank lines between); through the modem:
+CIPSTART to the API host port 80 is answered locally (a search lists a local title, a 120 KB local
+download is byte-exact through +IPD frames), local lines come before the online ones and an online id
+is passed on, the .http empty-body POST (empty Content-Length + CIPSEND=0 with 64 KB runaway) gets its
+reply after SEND OK, a slow reply is preceded by CR LF fillers after SEND OK (none for a fast one),
+other hosts still connect directly, and without a library the API host is not answered locally.
 Controls (each must FAIL; together every test fails under at least one): nolocal = no local matches;
-noremote = the online lines are never added; nohook = the modem never answers the API host locally;
-noindex = the id index is never written; nozero = the CIPSEND=0 runaway is not absorbed; noname = file
-names give no title / year / machine; anyhost = the modem answers every host locally; asktwice = an
-online page that timed out is asked again in the same search.  Exit 0 = all PASS.
+noremote = no online lines; nohook = the modem never answers the API host locally; noindex = the id
+index is never written; nozero = the CIPSEND=0 runaway is not absorbed; noname = file names give no
+title / year / machine; anyhost = the modem answers every host locally; nokeepalive = no fillers.
+Exit 0 = all PASS.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
 import http.server
@@ -39,9 +38,11 @@ import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import m65esp
+import m65zxncat
 import m65zxnlib
 from m65esp import PipeEsp
-from m65zxnlib import Library, LOCAL_ID_BASE, REMOTE_HOST, INDEX_NAME
+from m65zxncat import API_HOST
+from m65zxnlib import Library, LOCAL_ID_BASE, INDEX_NAME
 
 _real_connect = socket.create_connection
 
@@ -57,7 +58,7 @@ m65esp.socket.create_connection = local_only_connect
 
 
 class FakeCatalogue:
-    """the online service on 127.0.0.1: 25 results for any term, /v2/get/<id> = id as text"""
+    """the app's own online service on 127.0.0.1: 25 results for any term, /v2/get/<id> = id as text"""
     TOTAL = 25
 
     def __init__(self):
@@ -89,6 +90,15 @@ class FakeCatalogue:
     def close(self):
         self.srv.shutdown()
         self.srv.server_close()
+
+
+def catalogue(root, cat, online=True):
+    """the modem's catalogue: the folder, then the fake online service"""
+    srcs = [m65zxncat.LocalSource(Library(root))]
+    if online:
+        h = m65zxncat.Http(min_interval=0, timeout=5)
+        srcs.append(m65zxncat.RemySource(h, base="http://127.0.0.1:%d" % cat.port))
+    return m65zxncat.Merger(srcs, log=lambda *a: None)
 
 
 def make_library(root):
@@ -127,11 +137,9 @@ class LibraryTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = self.tmp.name
         self.files = make_library(self.root)
-        self.cat = FakeCatalogue()
-        self.lib = Library(self.root, remote="127.0.0.1", remote_port=self.cat.port)
+        self.lib = Library(self.root)
 
     def tearDown(self):
-        self.cat.close()
         self.tmp.cleanup()
 
     def by_title(self):
@@ -186,70 +194,23 @@ class LibraryTests(unittest.TestCase):
             self.assertEqual(second[k], v)                    # old ids kept
         self.assertEqual(second["Aardvark"], max(ids.values()) + 1)
 
-    def test_search_pages(self):
-        p0 = self.lib.search("dizzy", 0)
-        self.assertEqual(len(p0), 10)
-        self.assertEqual([ln.split("^")[2] for ln in p0[:5]],
-                         ["Fantasy World Dizzy", "Magicland Dizzy", "Panic Dizzy", "Treasure Island Dizzy",
-                          "Wonderful Dizzy"])
-        self.assertEqual([ln.split("^")[1] for ln in p0[5:]], [str(100 + i) for i in range(5)])
-        p1 = self.lib.search("dizzy", 1)
-        self.assertEqual([ln.split("^")[1] for ln in p1], [str(100 + i) for i in range(5, 15)])
-        p3 = self.lib.search("dizzy", 3)                       # 5 local + 25 online = 30: page 3 empty
-        self.assertEqual(p3, [])
-        p2 = self.lib.search("dizzy", 2)
-        self.assertEqual([ln.split("^")[1] for ln in p2], [str(100 + i) for i in range(15, 25)])
-        self.assertEqual(Library.line(self.by_title()["Wonderful Dizzy"]),
-                         "^%d^Wonderful Dizzy^WonderfulDizzy.tap^120000^1^2020^1^"
-                         % self.by_title()["Wonderful Dizzy"]["id"])
-        path, headers = self.cat.requests[0]
-        self.assertEqual({k.lower() for k in headers}, {"host", "accept-encoding"})   # no client name
-        self.assertEqual(headers["Host"], REMOTE_HOST)
-
-    def test_online_down_and_local_only(self):
-        self.cat.close()
-        self.assertEqual(len(self.lib.search("dizzy", 0)), 5)
-        cat = FakeCatalogue()
-        try:
-            lib = Library(self.root, remote="127.0.0.1", remote_port=cat.port, use_remote=False)
-            self.assertEqual(len(lib.search("dizzy", 0)), 5)
-            self.assertEqual(lib.handle("GET", "/v2/get/123")[0], 404)
-            self.assertEqual(cat.requests, [])
-        finally:
-            cat.close()
-        self.cat = FakeCatalogue()
-
-    def test_online_timeout_asked_once(self):
-        hang = socket.socket()
-        hang.bind(("127.0.0.1", 0))
-        hang.listen(4)                                  # accepts, never answers
-        old, m65zxnlib.REMOTE_TIMEOUT = m65zxnlib.REMOTE_TIMEOUT, 0.5
-        try:
-            lib = Library(self.root, remote="127.0.0.1", remote_port=hang.getsockname()[1])
-            t0 = time.monotonic()
-            lines = lib.search("dizzy", 0)
-            took = time.monotonic() - t0
-        finally:
-            m65zxnlib.REMOTE_TIMEOUT = old
-            hang.close()
-        self.assertEqual(len(lines), 5)
-        self.assertLess(took, 0.9)                      # one time-out, not two
-
     def test_downloads(self):
         t = self.by_title()
-        st, body = self.lib.handle("GET", "/v2/get/%d" % t["Wonderful Dizzy"]["id"])
+        m = catalogue(self.root, None, online=False)
+        st, body = m.handle("GET", "/v2/get/%d" % t["Wonderful Dizzy"]["id"])
         self.assertEqual((st, body), (200, self.files["games/Wonderful Dizzy (2020)(Team Yolkfolk)[128K].tap"]))
-        st, body = self.lib.handle("GET", "/v2/get/%d" % t["Magicland Dizzy"]["id"])
+        st, body = m.handle("GET", "/v2/get/%d" % t["Magicland Dizzy"]["id"])
         self.assertEqual((st, body), (200, b"magic" * 100))
-        self.assertEqual(self.lib.handle("GET", "/v2/get/999998")[0], 404)
-        self.assertEqual(self.lib.handle("GET", "/v2/get/4321"), (200, b"file 4321"))
-        st, body = self.lib.handle("POST", "/v2/?s=laser")
+        self.assertEqual(m.handle("GET", "/v2/get/999998")[0], 404)
+        self.assertEqual(m.handle("GET", "/v2/get/4321")[0], 404)          # no online source here
+        st, body = m.handle("POST", "/v2/?s=laser")
         self.assertEqual(body.split(b"\n")[0].split(b"^")[2], b"Laser Squad")
+        self.assertEqual(self.lib.get_local(t["Laser Squad"]["id"]), b"ls")
 
     def test_keep_alive_server(self):
         a, b = socket.socketpair()
-        self.lib.use_remote = False
-        threading.Thread(target=m65zxnlib.serve_connection, args=(self.lib, b), daemon=True).start()
+        m = catalogue(self.root, None, online=False)
+        threading.Thread(target=m65zxnlib.serve_connection, args=(m, b), daemon=True).start()
         a.settimeout(5)
         a.sendall(b"POST /v2/?s=wonderful HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbody"
                   b"\r\nGET /v2/?s=nothing*here&p=0 HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -277,7 +238,7 @@ class ModemTests(unittest.TestCase):
         lst.close()
         self.proxy = PipeEsp(cli, None, window=1 << 30)
         self.proxy.taken = lambda: 0
-        self.proxy.library = Library(self.tmp.name, remote="127.0.0.1", remote_port=self.cat.port)
+        self.proxy.library = catalogue(self.tmp.name, self.cat)
         self.pending = bytearray()
         self.thread = threading.Thread(target=self.run_proxy, daemon=True)
         self.thread.start()
@@ -325,7 +286,7 @@ class ModemTests(unittest.TestCase):
         return r
 
     def start_api(self):
-        self.command(f'AT+CIPSTART="TCP","{REMOTE_HOST}",80'.encode())
+        self.command(f'AT+CIPSTART="TCP","{API_HOST}",80'.encode())
         self.assertEqual(self.read_until(b"OK\r\n"), b"CONNECT\r\nOK\r\n")
 
     def send(self, data):
@@ -335,10 +296,13 @@ class ModemTests(unittest.TestCase):
         self.assertEqual(self.read_until(b"SEND OK\r\n"), b"SEND OK\r\n")
 
     def response(self):
-        """one HTTP response from +IPD frames -> (head, body)"""
+        """one HTTP response from +IPD frames -> (head, body); fillers (CR LF) before frames are counted"""
         data = bytearray()
+        self.fillers = 0
         while True:
             h = self.read_until(b":")
+            self.fillers += h.count(b"\r\n")
+            h = h.lstrip(b"\r\n")
             self.assertTrue(h.startswith(b"+IPD,"), h)
             data.extend(self.read_exact(int(h[5:-1])))
             if b"\r\n\r\n" in data:
@@ -350,7 +314,7 @@ class ModemTests(unittest.TestCase):
 
     def test_search_and_download_through_the_modem(self):
         self.start_api()
-        self.send(b"GET /v2/?s=wonderful*dizzy HTTP/1.1\r\nHost: " + REMOTE_HOST.encode() + b"\r\n\r\n")
+        self.send(b"GET /v2/?s=wonderful*dizzy HTTP/1.1\r\nHost: " + API_HOST.encode() + b"\r\n\r\n")
         head, body = self.response()
         self.assertTrue(head.startswith(b"HTTP/1.1 200"))
         first = body.split(b"\n")[0].split(b"^")
@@ -358,6 +322,39 @@ class ModemTests(unittest.TestCase):
         self.send(b"GET /v2/get/" + first[1] + b" HTTP/1.1\r\nHost: x\r\n\r\n")
         head, body = self.response()
         self.assertEqual(body, self.files["games/Wonderful Dizzy (2020)(Team Yolkfolk)[128K].tap"])
+
+    def test_local_first_then_online_through_the_modem(self):
+        self.start_api()
+        self.send(b"GET /v2/?s=dizzy HTTP/1.1\r\nHost: x\r\n\r\n")
+        head, body = self.response()
+        lines = body.decode().strip().split("\n")
+        self.assertEqual(len(lines), m65zxncat.PAGE)
+        ids = [int(ln.split("^")[1]) for ln in lines]
+        self.assertTrue(all(i >= LOCAL_ID_BASE for i in ids[:5]))           # the 5 local Dizzy titles
+        self.assertEqual(ids[5:], [100, 101, 102, 103])                     # then the online lines
+        self.send(b"GET /v2/get/101 HTTP/1.1\r\nHost: x\r\n\r\n")
+        head, body = self.response()
+        self.assertEqual(body, b"file 101")
+
+    def test_fillers_while_a_reply_is_slow(self):
+        lib = self.proxy.library
+        slow = {"s": 0.0}
+        _handle = lib.handle
+
+        def handle(method, target):
+            time.sleep(slow["s"])
+            return _handle(method, target)
+        lib.handle = handle
+        self.start_api()
+        slow["s"] = 1.7
+        self.send(b"GET /v2/?s=laser HTTP/1.1\r\nHost: x\r\n\r\n")
+        head, body = self.response()
+        self.assertIn(b"^Laser Squad^", body)
+        self.assertGreaterEqual(self.fillers, 2)                            # about every 0.5 s
+        slow["s"] = 0.0
+        self.send(b"GET /v2/?s=laser HTTP/1.1\r\nHost: x\r\n\r\n")
+        head, body = self.response()
+        self.assertEqual(self.fillers, 0)
 
     def test_http_empty_post_through_the_modem(self):
         self.start_api()
@@ -393,7 +390,7 @@ class ModemTests(unittest.TestCase):
         srv.close()
         self.assertEqual(seen, [b"hello"])
         self.proxy.library = None                       # no library: the API host goes to the network
-        self.command(f'AT+CIPSTART="TCP","{REMOTE_HOST}",80'.encode())
+        self.command(f'AT+CIPSTART="TCP","{API_HOST}",80'.encode())
         self.assertEqual(self.read_until(b"ERROR\r\n"), b"ERROR\r\n")   # (refused by the test's no-network rule)
 
 
@@ -405,28 +402,13 @@ if __name__ == "__main__":
         if c == "nolocal":
             Library.local_matches = lambda self, term: []
         elif c == "noremote":
-            Library.remote_page = lambda self, term, page: []
+            m65zxncat.RemySource.search = lambda self, words, page: ([], False)
         elif c == "nohook":
-            m65zxnlib.REMOTE_PORT = -1
+            m65zxncat.API_PORT = -1
         elif c == "noindex":
             Library._save_ids = lambda self, ids: None
         elif c == "nozero":
             m65esp.EspProxy.RUNAWAY_ZERO_SEND = 0
-        elif c == "asktwice":                           # the online page asked again after a time-out
-            def search(self, term, page):
-                local = [self.line(e) for e in self.local_matches(term)]
-                start = page * m65zxnlib.PAGE
-                out = local[start:start + m65zxnlib.PAGE]
-                if len(out) < m65zxnlib.PAGE and self.use_remote:
-                    r_start = max(0, start - len(local))
-                    need = m65zxnlib.PAGE - len(out)
-                    rp = r_start // m65zxnlib.PAGE
-                    remote = self.remote_page(term, rp)[r_start % m65zxnlib.PAGE:]
-                    if len(remote) < need and len(self.remote_page(term, rp)) == m65zxnlib.PAGE:
-                        remote += self.remote_page(term, rp + 1)
-                    out += remote[:need]
-                return out
-            Library.search = search
         elif c == "noname":
             m65zxnlib.parse_name = lambda name: (os.path.splitext(os.path.basename(name))[0], "?", "?")
         elif c == "anyhost":
@@ -441,7 +423,9 @@ if __name__ == "__main__":
 
                 def __eq__(self, other):
                     return True
-            m65zxnlib.REMOTE_HOST, m65zxnlib.REMOTE_PORT = Any(REMOTE_HOST), AnyPort(80)
+            m65zxncat.API_HOST, m65zxncat.API_PORT = Any(API_HOST), AnyPort(80)
+        elif c == "nokeepalive":
+            m65esp.EspProxy.keepalive = lambda self, sock, busy: None
         else:
             sys.exit("unknown control " + c)
     unittest.main()

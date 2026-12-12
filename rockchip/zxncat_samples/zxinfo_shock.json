@@ -1,0 +1,89 @@
+{
+ "hits": {
+  "total": {
+   "value": 3,
+   "relation": "eq"
+  },
+  "hits": [
+   {
+    "_id": "0007726",
+    "_source": {
+     "title": "Shock Megademo",
+     "availability": "Available",
+     "machineType": "ZX-Spectrum 48K",
+     "genreType": "Demoscene",
+     "originalYearOfRelease": 1992,
+     "publishers": [
+      {
+       "name": "ESI"
+      }
+     ],
+     "releases": [
+      {
+       "files": [
+        {
+         "path": "/pub/sinclair/demos/s/ShockMegademo.tap.zip",
+         "size": 78853,
+         "type": "Tape image",
+         "format": "Tape (TAP)",
+         "origin": null
+        },
+        {
+         "path": "/zxdb/sinclair/entries/0007726/ShockMegademo.tzx.zip",
+         "size": 22031,
+         "type": "Tape image",
+         "format": "Perfect tape (TZX)",
+         "origin": null
+        }
+       ]
+      }
+     ]
+    }
+   },
+   {
+    "_id": "0010186",
+    "_source": {
+     "title": "Shock Wave",
+     "availability": "Available",
+     "machineType": "ZX-Spectrum 16K",
+     "genreType": "Arcade Game",
+     "originalYearOfRelease": 1983,
+     "publishers": [
+      {
+       "name": "Impulse Software"
+      }
+     ],
+     "releases": [
+      {
+       "files": [
+        {
+         "path": "/pub/sinclair/games/s/ShockWave.tzx.zip",
+         "size": 7525,
+         "type": "Tape image",
+         "format": "Perfect tape (TZX)",
+         "origin": "Original release (O)"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   {
+    "_id": "0024324",
+    "_source": {
+     "title": "ShellShock",
+     "availability": "Never released",
+     "machineType": "ZX-Spectrum 48K",
+     "genreType": "Arcade Game",
+     "originalYearOfRelease": null,
+     "publishers": [
+      {
+       "name": "Beyond Belief"
+      }
+     ],
+     "releases": []
+    }
+   }
+  ]
+ }
+}

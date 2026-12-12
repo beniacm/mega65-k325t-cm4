@@ -1,0 +1,184 @@
+{
+ "totalAmount": 7,
+ "responseData": {
+  "zxRelease": [
+   {
+    "id": 121616,
+    "title": "Shock Megademo",
+    "file": "https://zxart.ee/releasefile/id:121616/ShockMegademo.tap.zip",
+    "fileName": "ShockMegademo.tap.zip",
+    "year": 1992,
+    "releaseType": "original",
+    "releaseFormat": [
+     "tap"
+    ],
+    "releaseStructure": [
+     {
+      "fileName": "ShockMegademo.tap.zip",
+      "size": 78853,
+      "type": "zip",
+      "internalType": "binary",
+      "items": [
+       {
+        "fileName": "SHOCK.TAP",
+        "size": 99937,
+        "type": "tap",
+        "internalType": "binary"
+       }
+      ]
+     }
+    ],
+    "prodId": 121613
+   },
+   {
+    "id": 271573,
+    "title": "Shock Megademo",
+    "file": "https://zxart.ee/releasefile/id:271573/shock.zip",
+    "fileName": "shock.zip",
+    "releaseType": "unknown",
+    "releaseFormat": [
+     "scl"
+    ],
+    "releaseStructure": [
+     {
+      "fileName": "shock.zip",
+      "size": 78989,
+      "type": "zip",
+      "internalType": "binary",
+      "items": [
+       {
+        "fileName": "shock.scl",
+        "size": 101273,
+        "type": "scl",
+        "internalType": "binary"
+       }
+      ]
+     }
+    ],
+    "prodId": 121613
+   },
+   {
+    "id": 297270,
+    "title": "Shock Megademo",
+    "file": "https://zxart.ee/releasefile/id:297270/shockmder.zip",
+    "fileName": "shockmder.zip",
+    "releaseType": "unknown",
+    "releaseFormat": [
+     "trd"
+    ],
+    "releaseStructure": [
+     {
+      "fileName": "shockmder.zip",
+      "size": 79213,
+      "type": "zip",
+      "internalType": "binary",
+      "items": [
+       {
+        "fileName": "SHOCKMD.TRD",
+        "size": 100608,
+        "type": "trd",
+        "internalType": "binary"
+       }
+      ]
+     }
+    ],
+    "prodId": 121613
+   },
+   {
+    "id": 340574,
+    "title": "ShellShock",
+    "file": "https://zxart.ee/releasefile/id:340574/",
+    "releaseType": "original",
+    "prodId": 162350
+   },
+   {
+    "id": 277018,
+    "title": "Indian Shock",
+    "file": "https://zxart.ee/releasefile/id:277018/indishoc.zip",
+    "fileName": "indishoc.zip",
+    "releaseType": "unknown",
+    "releaseFormat": [
+     "trd"
+    ],
+    "releaseStructure": [
+     {
+      "fileName": "indishoc.zip",
+      "size": 9904,
+      "type": "zip",
+      "internalType": "binary",
+      "items": [
+       {
+        "fileName": "indishoc.trd",
+        "size": 655360,
+        "type": "trd",
+        "internalType": "binary"
+       }
+      ]
+     }
+    ],
+    "prodId": 277017
+   },
+   {
+    "id": 297349,
+    "title": "Shock?",
+    "file": "https://zxart.ee/releasefile/id:297349/shock.zip",
+    "fileName": "shock.zip",
+    "releaseType": "unknown",
+    "releaseFormat": [
+     "scl"
+    ],
+    "releaseStructure": [
+     {
+      "fileName": "shock.zip",
+      "size": 8171,
+      "type": "zip",
+      "internalType": "binary",
+      "items": [
+       {
+        "fileName": "shock.scl",
+        "size": 15145,
+        "type": "scl",
+        "internalType": "binary"
+       }
+      ]
+     }
+    ],
+    "prodId": 297348
+   },
+   {
+    "id": 316322,
+    "title": "Shock?",
+    "file": "https://zxart.ee/releasefile/id:316322/shock.zip",
+    "fileName": "shock.zip",
+    "releaseType": "unknown",
+    "releaseFormat": [
+     "tap"
+    ],
+    "releaseStructure": [
+     {
+      "fileName": "shock.zip",
+      "size": 3339,
+      "type": "zip",
+      "internalType": "binary",
+      "items": [
+       {
+        "fileName": "Shock_.tap",
+        "size": 3294,
+        "type": "tap",
+        "internalType": "binary"
+       },
+       {
+        "fileName": "scene.org.txt",
+        "size": 2714,
+        "type": "file",
+        "internalType": "plain_text"
+       }
+      ]
+     }
+    ],
+    "prodId": 297348
+   }
+  ]
+ },
+ "responseStatus": "success"
+}

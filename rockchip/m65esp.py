@@ -14,13 +14,16 @@ m65d starts it while such a core runs and stops it on a core change (M65_ZXN_ESP
   * writes to m65io are paced: never more than PIPE_WINDOW bytes the bridge has not taken yet
     (m65io's stats file, mon_in), so m65io's 64 KB input queue never fills
 
-  * --library DIR: a connection to the API host of the Next's zxdb-dl app (m65zxnlib.REMOTE_HOST,
-    port 80) is answered on the module by m65zxnlib: the files in DIR first, then the online results
-    (--library-only: DIR alone); every other host is a normal TCP connection
+  * --library DIR: a connection to the API host of the Next's zxdb-dl app (m65zxncat.API_HOST, port 80)
+    is answered on the module (m65zxnlib.serve_connection with m65zxncat's catalogue): the files in DIR
+    first, then the online sources of --sources (--library-only: DIR alone); while such a reply is
+    being made the modem sends CR LF every KEEPALIVE_S (the app's .http skips bytes between frames and
+    restarts its no-data time-out on each); every other host is a normal TCP connection
 
 Run:   python3 m65esp.py [--host 127.0.0.1] [--port 4510] [--stats /run/m65io.stats]
-                         [--library DIR [--library-only]] [-v]
-Test:  python3 test_m65esp.py; python3 test_m65zxnlib.py (the library)
+                         [--library DIR [--library-only] [--sources local,zxdb,zxart]
+                          [--max-size BYTES] [--state-dir /dev/shm/m65zxncat]] [-v]
+Test:  python3 test_m65esp.py; python3 test_m65zxnlib.py, test_m65zxncat.py (the library)
 
 Derived from the author's ESP8266 AT bridge of an earlier Next port (serial transport), with its
 fixes: the whole CR LF of a command line is consumed before a CIPSEND payload is read; SEND OK goes
@@ -40,6 +43,7 @@ import sys
 import threading
 import time
 
+import m65zxncat
 import m65zxnlib
 
 FAKE_IP = "192.0.2.2"            # documentation addresses (RFC 5737): nothing on the LAN
@@ -48,6 +52,8 @@ FAKE_SSID = "k325t-module"
 VERSION = "1.0"
 LINE_BPS = 11520                 # 115200 baud, 8N1
 PIPE_WINDOW = 8192               # bytes written to m65io that the bridge has not taken yet
+KEEPALIVE_S = 0.5                # filler period while the library makes a reply
+STATE_DIR = "/dev/shm/m65zxncat" # the catalogue's ids and sizes (RAM)
 
 
 class EspProxy:
@@ -68,7 +74,7 @@ class EspProxy:
         self.running = True
         self.transport_error = None
         self.hold_ipd_until = 0.0  # see cip_send_zero
-        self.library = None        # m65zxnlib.Library: answers zxdb-dl's API host on the module
+        self.library = None        # m65zxncat.Merger: answers zxdb-dl's API host on the module
 
     def out(self, data):
         if isinstance(data, str):
@@ -203,11 +209,13 @@ class EspProxy:
             return self.error()
         self.close_tcp(quiet=True)
         try:
-            if self.library is not None and host.lower() == m65zxnlib.REMOTE_HOST and port == m65zxnlib.REMOTE_PORT:
-                # zxdb-dl's API host: the local library (+ the online results) answers
+            busy = None
+            if self.library is not None and host.lower() == m65zxncat.API_HOST and port == m65zxncat.API_PORT:
+                # zxdb-dl's API host: the local library (+ the online sources) answers
                 sock, server_end = socket.socketpair()
-                threading.Thread(target=m65zxnlib.serve_connection, args=(self.library, server_end, self.library.log),
-                                 daemon=True).start()
+                busy = threading.Event()
+                threading.Thread(target=m65zxnlib.serve_connection,
+                                 args=(self.library, server_end, self.library.log, busy), daemon=True).start()
             else:
                 sock = socket.create_connection((host, port), timeout=10)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -222,6 +230,24 @@ class EspProxy:
             self.out("CONNECT\r\nOK\r\n")
             self.recv_thread = threading.Thread(target=self.receive, args=(sock,), daemon=True)
             self.recv_thread.start()
+            if busy is not None:
+                threading.Thread(target=self.keepalive, args=(sock, busy), daemon=True).start()
+
+    def keepalive(self, sock, busy):
+        """CR LF between frames while the library makes a reply (a slow online search): .http waits for
+        '+IPD' and skips other bytes, each byte restarts its no-data time-out"""
+        while self.running and self.sock is sock:
+            busy.wait(1.0)
+            if not busy.is_set():
+                continue
+            time.sleep(KEEPALIVE_S)
+            with self.txlock:
+                if (self.sock is sock and busy.is_set() and self.running
+                        and time.monotonic() >= self.hold_ipd_until):
+                    try:
+                        self.out(b"\r\n")
+                    except OSError:
+                        return
 
     # .http v1.0.0 sends a POST with an empty body as AT+CIPSEND=0, then its write loop decrements BC
     # from 0 and writes 65536 bytes of Z80 memory.  ERROR does not help: it keeps scanning the UART
@@ -473,16 +499,26 @@ def main():
     ap.add_argument("--port", type=int, default=4510, help="m65io's monitor pipe")
     ap.add_argument("--stats", default="/run/m65io.stats", help="m65io's stats file (mon_in)")
     ap.add_argument("--library", metavar="DIR", help="answer zxdb-dl's API host from DIR (+ the online results)")
-    ap.add_argument("--library-only", action="store_true", help="with --library: no online results")
+    ap.add_argument("--library-only", action="store_true", help="with --library: no online sources")
+    ap.add_argument("--sources", default=",".join(m65zxncat.DEFAULT_SOURCES),
+                    help="with --library: sources in order (%s)" % ",".join(m65zxncat.ALL_SOURCES))
+    ap.add_argument("--max-size", type=int, default=m65zxncat.MAX_SIZE, help="largest online file listed")
+    ap.add_argument("--state-dir", default=STATE_DIR, help="the catalogue's ids and sizes ('' = RAM only)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
     library = None
     if args.library:
-        library = m65zxnlib.Library(args.library, use_remote=not args.library_only,
-                                    log=lambda m: print("m65esp: " + m, flush=True))
-        library.scan(force=True)
-        print("m65esp: library %s: %d files%s" % (library.root, len(library.entries),
-              " (local only)" if args.library_only else " + online results"), flush=True)
+        say = lambda m: print("m65esp: " + m, flush=True)       # noqa: E731
+        folder = m65zxnlib.Library(args.library, log=say)
+        folder.scan(force=True)
+        sources = ["local"] if args.library_only else [s for s in args.sources.split(",") if s]
+        try:
+            library = m65zxncat.build(sources, folder, args.state_dir or None, args.max_size, log=say)
+        except ValueError as e:
+            ap.error(str(e))
+        library.log = say
+        print("m65esp: library %s: %d files; sources %s" % (folder.root, len(folder.entries), ",".join(sources)),
+              flush=True)
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
