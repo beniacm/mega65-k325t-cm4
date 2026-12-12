@@ -27,9 +27,9 @@ The combination running on the reference rig (Radxa CM3), tested together:
 
 | part | version |
 |---|---|
-| this repository | tag `rig-2026-12-11b` (adds the Next-compatible core and JTAG loads through a Digilent cable; `rig-2026-12-11a` fixed the switch from the MEGA65 to flash slot 1, which tag `rig-2026-12-11` cannot do with this slot 0 build) |
-| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` tag `rig-2026-12-11` (built at commit `5ba87f7cf` with the pinned command in that repository's README; documentation on top), target `qmtech-k325t-cm4-radxacm3` with the 54 MHz CPU mode, without the module picture, with the VERA-compatible extension and its turbo access mode (both off by default; configuration data 8,035,144 bytes as `m65flash.py` counts, md5 0321529f85efb33da51f398d729342ab). The builds before it: tag `rig-2026-12-10` (the extension without the turbo access mode, md5 fdc3e79fbead5c88e371069e8aff479f), tag `rig-2026-12-09` (without the extension, md5 5237d38eaaa010c16e8a27d713164bb7) |
-| MEGA65 freezer | `FREEZER.M65` with the 54 MHz entry, `patches/freezer/` (md5 e13de3bdda774c422dcc94b6aaf8cf4a) |
+| this repository | tag `TBD-BY-LEAD` (adds the 54 / 81 MHz freezer patch; daemons as in `rig-2026-12-11b`); `rig-2026-12-11b` (adds the Next-compatible core and JTAG loads through a Digilent cable; `rig-2026-12-11a` fixed the switch from the MEGA65 to flash slot 1, which tag `rig-2026-12-11` cannot do with this slot 0 build) |
+| MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` tag `TBD-BY-LEAD` (built at commit `191cac6d2` with the pinned command in that repository's README, section "81 MHz turbo"), target `qmtech-k325t-cm4-radxacm3` with the 40.5 / 81 MHz CPU clock switch, an overclock that fails static timing at 81 MHz (tested on two boards, no guarantee on others), otherwise as the build before (configuration data 7,864,012 bytes as `m65flash.py` counts, md5 a1ce6ac65b0ef5f2c1c0c1e059e16559; TBD-BY-LEAD: confirm against the flashed slot). The builds before it: tag `rig-2026-12-11` (40.5 / 54 MHz, meets timing, the choice for a board not tested at 81 MHz; built at commit `5ba87f7cf`; without the module picture, with the VERA-compatible extension and its turbo access mode, both off by default; md5 0321529f85efb33da51f398d729342ab), tag `rig-2026-12-10` (the extension without the turbo access mode, md5 fdc3e79fbead5c88e371069e8aff479f), tag `rig-2026-12-09` (without the extension, md5 5237d38eaaa010c16e8a27d713164bb7) |
+| MEGA65 freezer | `FREEZER.M65` with the 54 / 81 MHz entry (for both slot 0 builds), `patches/freezer/` (md5 ddcde5b73b564334cd6c93d1adf35ad2; the 54 MHz-only one before: e13de3bdda774c422dcc94b6aaf8cf4a) |
 | Second Reality X16 for the MEGA65 (`2RX16M65.D81`, `REALITY.M65`) | [`beniacm/2RX16`](https://github.com/beniacm/2RX16) tag `rig-2026-12-10`, built with `make blob TARGET=m65 GIT_REV=e70f262c` (`REALITY.M65` sha256 489536e2..., loader `SECOND.M65` sha256 70d1806e...) |
 | Another World for the MEGA65 (`AW65.D81`; data file `ANOTHER.M65` built from your own copy of the MS-DOS version) | [`beniacm/anotherx16`](https://github.com/beniacm/anotherx16) commit `b2ae508`, built with `make TARGET=m65 d81`; the native version for the stock MEGA65 core (no extension needed): release `m65-native-v0.1` of the same repository |
 | X16 core, flash slot 1 | `x16-k325t` tag `rig-2026-12-09` (bitstream "t4b": 1 MB banked RAM, no module picture; configuration data md5 d5f293f85196e603fff9ada848a8cd85, X16 interface version 6) |
@@ -158,16 +158,17 @@ and 33 MHz on the Luckfox.  m65io tests the link at start and steps down to the 
    ```
    Check out the commits of the known-good set.  `mega65-core/` and `x16-k325t/` are separate
    repositories inside this one's directory (git-ignored here).
-2. **Bitstreams.**  MEGA65 (slot 0 build, 54 MHz CPU mode):
+2. **Bitstreams.**  MEGA65, slot 0 build with the 54 MHz CPU mode (meets timing):
    ```
    K325T_CPU_HZ=54000000 K325T_CLKSW=1 K325T_IMPL=extratiming K325T_PLACE=ExtraPostPlacementOpt \
      K325T_THREADS=4 scripts/build.sh qmtech-k325t-cm4-radxacm3
    ```
    → `mega65-core/bin/qmtech-k325t-cm4-radxacm3.bit`; without the variables the build has the 40.5 MHz
-   clock only.  The Radxa build has no module picture (`K325T_LINUXFB=1` puts it back, for
-   `M65_HDMI=fpga`); the core fork's README gives the pinned command that reproduces the flashed
-   bitstream bit for bit.  Check the timing summary: the 54 MHz clock (`cpu54`) has little slack; if a build
-   misses it, try another `K325T_PLACE` (the core fork's README).  The card's 13 system files, in
+   clock only.  `K325T_CPU_HZ=81000000` instead gives the 81 MHz CPU mode of the known-good set, an
+   overclock that fails static timing at 81 MHz (the core fork's README, "81 MHz turbo").  The Radxa build has no module picture (`K325T_LINUXFB=1` puts it back, for
+   `M65_HDMI=fpga`); the core fork's README gives the pinned commands of the slot 0 bitstreams (the
+   54 MHz one is repeated bit for bit).  Check the timing summary: the 54 MHz clock (`cpu54`) has little slack; if a build
+   misses it, try another `K325T_PLACE` (the core fork's README); at 81 MHz only `cpu81` fails.  The card's 13 system files, in
    `mega65-core`: `make freezer_files sdcard-files/BANNER.M65 sdcard-files/ONBOARD.M65`
    (→ `mega65-core/sdcard-files/*.M65`); then build the patched freezer as in
    `patches/freezer/README.md` and copy it over `sdcard-files/FREEZER.M65`.  X16: as described
@@ -630,9 +631,10 @@ The [mega65-tools](https://github.com/MEGA65/mega65-tools) reach the board like 
 ### MEGA65 (`mega65-core-k325t-cm4`)
 
 Targets `qmtech-k325t-cm4-radxacm3` (Radxa) and `qmtech-k325t-cm4` (Luckfox); board id `$62`, 40.5 MHz
-CPU; the Radxa slot 0 build also runs the CPU at 54 MHz on request (`POKE $D7E2,1`, `$FFD71F1` bit 1
-or the freezer's CPU (F)REQ entry `54MHZ`; reset returns to 40.5 MHz; details, differences and test
-coverage in the core fork's README).  HYPPO on this target boots from the card only (no flash menu, no onboarding); the bitstream
+CPU; the Radxa slot 0 build also runs the CPU at 54 MHz, or 81 MHz on the 40.5 / 81 MHz build
+(overclock), on request (`POKE $D7E2,1`, `$FFD71F1` bit 1 or the freezer's CPU (F)REQ entry `54MHZ` /
+`81MHZ`; `$FFD71F1` bit 6 reads 1 on the 81 MHz build; reset returns to 40.5 MHz; details, differences,
+timing and test coverage in the core fork's README).  HYPPO on this target boots from the card only (no flash menu, no onboarding); the bitstream
 pre-loads OpenROM for the boot utility menu (`K325T_CHIPRAM_PRELOAD = openrom`, the default).
 Board-specific parts:
 - **Attic RAM** in the DDR3: 8 MB after every reset (as a real MEGA65's HyperRAM), 64 MB after
@@ -651,7 +653,8 @@ Board-specific parts:
   | XCTL 5 / 6 | RRB list mode v1 (per-row object lists) / v2+ (global object table, collisions) |
   | XCTL 7 | fast token path (with bit 4) |
   | XCTL2 0 | 4 px painting (with XCTL 4 and 7) |
-  | XCTL2 1 | CPU at 54 MHz (the same bit as `$D7E2` bit 0; slot 0 build) |
+  | XCTL2 1 | CPU at 54 MHz, or 81 MHz on the 40.5 / 81 MHz build (the same bit as `$D7E2` bit 0; slot 0 build) |
+  | XCTL2 6 | read only: 1 = the turbo clock is 81 MHz |
 
   Details: `docs/rrb_list_mode.md`, `docs/rrb_gotox_hw.md`.  Tests: `scripts/chipram_test.py`,
   `scripts/colourram_test.py`, `scripts/rasterdma_test.py`, `scripts/rrb_list_test.py`,
@@ -864,7 +867,7 @@ build, load and run on the MEGA65 via `m65run`, K = `m65doc`), cc65 2.19 built b
 | `scripts/b65_run.sh`, `scripts/bas65_run.sh` | B65 BASIC ([b65-basic](https://github.com/beniacm/b65-basic)); BASIC 65 programs from text files |
 | `scripts/bit_syncscan.py` | stray sync words in a slot 0 bitstream (see "Known limits") |
 | `scripts/sdlinktest.py`, `scripts/eth_test.py`, `scripts/attic_test.py`, `scripts/attic_bench.py`, `scripts/chipram_test.py`, `scripts/colourram_test.py`, `scripts/rasterdma_test.py`, `scripts/rrb_list_test.py`, `scripts/rrb_stress.py`, `scripts/rrb_diag.py` | board tests |
-| `patches/freezer/` | MEGA65 freezer with the 54 MHz entry: patch and build note |
+| `patches/freezer/` | MEGA65 freezer with the 54 / 81 MHz entry: patches and build note |
 
 The PC scripts take the module's address from `M65_HOST`: set it (`export M65_HOST=<module>`).
 
@@ -895,7 +898,7 @@ The PC scripts take the module's address from `M65_HOST`: set it (`export M65_HO
 - Warm boot to flash slot 1 through a core's own bridge IPROG (`rk_iprog.vhdl` in the core repositories)
   is wrong until those cores are rebuilt: it gives the FPGA the slot address divided by 256, which
   reaches slot 1 only when slot 0's data holds no stray sync word (`scripts/bit_syncscan.py FILE.bit`
-  lists them; the slot 0 build of tag `rig-2026-12-11` has one at 0x6ABEE6).  m65d switches through
+  lists them; the slot 0 build of tag `rig-2026-12-11` has one at 0x6ABEE6, the 81 MHz build of `191cac6d2` none).  m65d switches through
   the MEGA65's reconfig with the byte address, and `m65flash.py boot` accepts only slot 0.
 - JTAG cores: the Platform Cable USB II (and the clone on the Radxa rig, which keeps running its
   uploaded firmware as 03fd:0013), or an FTDI cable that openFPGALoader drives as `digilent` (tested:
