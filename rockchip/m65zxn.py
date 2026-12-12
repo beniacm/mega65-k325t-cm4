@@ -24,7 +24,7 @@ AT modem, TCP through Linux) running on m65io's monitor pipe; on a core change i
 M65_ZXN_ESP=0: never started.  Library (m65zxnlib.py, m65zxncat.py): when the folder M65_ZXN_LIBRARY
 (default /root/m65/zxnext/library; 0 or empty = off) exists at the modem's start, the modem gets --library
 and answers the zxdb-dl app's API host from it plus the online sources M65_ZXN_LIBRARY_SOURCES (in order;
-default local,zxdb,zxart; also pouet, remy) up to M65_ZXN_LIBRARY_MAX_SIZE bytes per online file
+default local,zxdb; also pouet, remy) up to M65_ZXN_LIBRARY_MAX_SIZE bytes per online file
 (default 163840); M65_ZXN_LIBRARY_ONLINE=0: the folder alone.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """

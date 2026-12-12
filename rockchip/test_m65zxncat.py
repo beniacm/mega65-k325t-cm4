@@ -2,24 +2,24 @@
 """test_m65zxncat.py -- the online catalogue (m65zxncat.py) on the PC, offline: recorded API replies
 (rockchip/zxncat_samples/, trimmed) and synthetic zips through a fake transport; no network.
 
-  python3 rockchip/test_m65zxncat.py [--control norights_zxdb|norights_zxart|serialprobe|nomaxsize|
-                                                 noprobe|samename]
+  python3 rockchip/test_m65zxncat.py [--control norights_zxdb|serialprobe|nomaxsize|noprobe|samename|
+                                                 range5]
 
 Every test checks the real case and a mutated case that must fail (in-test control).  Checks: zip
 listing from the tail (and a second range request when the directory starts earlier), best file, one
 member unpacked with a size guard; ZXDB: only "Available" / "Never released - recovered", no other
 machines, denied paths never fetched, exact sizes from the zip directory; a denied title neither listed
-nor fetched by id; ZX-Art: ZXDB status followed (denied / unknown = out), own legal status otherwise
-(allowedzxart = in), best release and the member's size; Pouet: platform filter, only scene archives;
+nor fetched by id; Pouet: platform filter, only scene archives;
 merger: source order, duplicates once, disjoint id ranges, one source failing or timing out leaves the
 others, the served bytes have the listed size for every line of two pages, pages of 9 lines under 8 KB,
 online files over the size limit and archives without a loadable file not listed, save names unique,
 the app's own service's lines of denied files dropped; HTTP: 403 / 429 stop a host, only User-Agent
 (and Range) sent; probes run in parallel and spread over both ZXDB mirrors; ids and sizes kept in the
-state directory (nothing written without one); host names only in the constants block.
-Controls (each must FAIL): norights_zxdb = every ZXDB availability accepted; norights_zxart = every
-ZX-Art production allowed; serialprobe = one probe at a time; nomaxsize = no size limit; noprobe =
-sizes never probed (ZXDB entries unsized); samename = save names not made unique.  Exit 0 = all PASS.
+state directory (nothing written without one); host names only in the constants block; no source
+"zxart" can be chosen and no id in 500000-899999 is produced.
+Controls (each must FAIL): norights_zxdb = every ZXDB availability accepted; serialprobe = one probe at
+a time; nomaxsize = no size limit; noprobe = sizes never probed (ZXDB entries unsized); samename = save
+names not made unique; range5 = Pouet ids placed in 500000-899999.  Exit 0 = all PASS.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
 import copy
@@ -49,7 +49,6 @@ def host_rx(url_or_host):
 
 
 ZXINFO = host_rx(cat.ZXINFO_API)
-ZXART = host_rx(cat.ZXART_API)
 POUET = host_rx(cat.POUET_API)
 MIRRORS = [urllib.parse.urlsplit(h).hostname for h in cat.ZXDB_FILE_HOSTS]
 
@@ -109,23 +108,6 @@ def zip_for_url(url):
     return make_zip([(inner, tape(4000 + len(inner))), ("readme.txt", b"hello")])
 
 
-def zxart_file(url):
-    """the ZX-Art release file of the recorded sample, rebuilt from its releaseStructure (names, sizes)"""
-    rels = json.loads(fixture("zxart_shock_releases.json"))["responseData"]["zxRelease"]
-    r = next(r for r in rels if cat.clean_url(r.get("file") or "") == url)
-    root = r["releaseStructure"][0]
-    if root.get("type") != "zip":
-        return tape(int(root["size"]))
-    members, todo = [], list(root.get("items") or [])
-    while todo:
-        c = todo.pop(0)
-        if c.get("type") == "folder":
-            todo.extend(c.get("items") or [])
-        elif c.get("size"):
-            members.append((c["fileName"], tape(int(c["size"]))))
-    return make_zip(members)
-
-
 def denied_entry(url):
     d = json.loads(fixture("zxinfo_manic.json"))
     h = next(x for x in d["hits"]["hits"] if x["_id"] == "0003012")
@@ -137,10 +119,7 @@ def standard_net(latency=0.0):
         (ZXINFO + r"/v5/search/titles/shock", fixture("zxinfo_shock.json")),
         (ZXINFO + r"/v5/search/titles/manic", fixture("zxinfo_manic.json")),
         (ZXINFO + r"/v5/entries/0003012", denied_entry),
-        (ZXART + r"/api/export:zxProd/", fixture("zxart_shock_prods.json")),
-        (ZXART + r"/api/export:zxRelease/", fixture("zxart_shock_releases.json")),
         (POUET + r"/v1/search/prod", fixture("pouet_shock.json")),
-        (ZXART + r"/releasefile/", zxart_file),
         (host_rx(cat.API_HOST) + r"/v2/\?s=manic", fixture("remy_manic_p0.txt")),
         (r"\.zip$", zip_for_url),
     ], latency=latency)
@@ -158,7 +137,7 @@ class Base(unittest.TestCase):
     def merger(self, net=None, state=None, sources=None, **kw):
         h = http(net or standard_net())
         zxdb = cat.ZxdbSource(h, state)
-        srcs = sources or [zxdb, cat.ZxartSource(h, zxdb_status=zxdb.availability), cat.PouetSource(h)]
+        srcs = sources or [zxdb, cat.PouetSource(h)]
         return cat.Merger(srcs, state=state, log=quiet, **kw)
 
     def control(self, check, *args):
@@ -290,43 +269,6 @@ class TestZxdb(Base):
         self.assertTrue(any(r == "bytes=-8192" for _, r in net.calls))
 
 
-class TestZxart(Base):
-    def run_search(self, status):
-        src = cat.ZxartSource(http(standard_net()), zxdb_status=status.get)
-        return {e.native: e for e in src.search(["shock"], 0)[0]}
-
-    def test_follows_zxdb_status(self):
-        def check(status):
-            by = self.run_search(status)
-            self.assertIn(121613, by)                  # ZXDB 7726 Available
-            self.assertNotIn(162350, by)               # ZXDB 24324 never released
-            self.assertIn(297348, by)                  # no ZXDB id, legal status unknown
-        check({7726: "Available", 24324: "Never released"})
-        self.control(check, {7726: "Distribution denied", 24324: "Never released"})
-        self.control(check, {24324: "Never released"})                   # 7726 unknown: out
-
-    def test_best_release_and_exact_size(self):
-        def check(by):
-            self.assertEqual((by[121613].inner, by[121613].size, by[121613].ext), ("SHOCK.TAP", 99937, ".tap"))
-        by = self.run_search({7726: "Available"})
-        check(by)
-        by[121613].size = 78853                        # the zip's size, not the member's
-        self.control(check, by)
-
-    def test_legal_status(self):
-        prods = json.loads(fixture("zxart_shock_prods.json"))
-        src = cat.ZxartSource(http(FakeNet()), zxdb_status={}.get)
-
-        def check(p):
-            self.assertTrue(src._allowed(p))
-        p = next(x for x in prods["responseData"]["zxProd"] if x["id"] == 277017)
-        check(p)
-        check(dict(p, legalStatus="allowedzxart"))
-        for bad in ("forbidden", "forbiddenzxart", "insales", "mia", "unreleased"):
-            self.control(check, dict(p, legalStatus=bad))
-        self.control(check, dict(p, importIds={"zxdb": "3012"}))       # a ZXDB id, status unknown: out
-
-
 class TestPouet(Base):
     def test_platform_filter_and_direct_links(self):
         def check(data):
@@ -358,8 +300,7 @@ class TestMerger(Base):
 
         def check(rows):
             srcs = [e.source for e in rows]
-            self.assertEqual(srcs, sorted(srcs, key=["zxdb", "zxart", "pouet"].index))
-            self.assertNotIn(("zxart", 121613), [(e.source, e.native) for e in rows])   # = ZXDB 7726
+            self.assertEqual(srcs, sorted(srcs, key=["zxdb", "pouet"].index))
             ids = [e.id for e in rows]
             self.assertEqual(len(ids), len(set(ids)))
             for e in rows:
@@ -370,16 +311,33 @@ class TestMerger(Base):
         check(rows)
         bad = copy.deepcopy(rows)
         dup = copy.copy(next(e for e in rows if e.source == "zxdb"))
-        dup.source, dup.id = "zxart", 621613
+        dup.source, dup.id = "pouet", 302120
         bad += [dup, dup]
         self.control(check, bad)
 
-    def test_page_of_9_under_8k(self):
-        class Many(cat.Source):
-            name = "zxart"
+    def test_duplicates_listed_once(self):
+        class Src(cat.Source):
+            def __init__(self, name, entries):
+                self.name, self.entries = name, entries
 
             def search(self, words, page):
-                return [cat.Entry("zxart", 1000 + i, "Shock " + "x" * 300, "1999", "1", "demo", 1000 + i, ".tap")
+                return [copy.copy(e) for e in self.entries], False
+        a = Src("zxdb", [cat.Entry("zxdb", 7726, "Shock Megademo", "1992", size=5, ext=".tap", refs={"zxdb": 7726})])
+
+        def check(other):
+            rows = cat.Merger([a, Src("pouet", other)], log=quiet).search("shock", 0)
+            self.assertEqual([(e.source, e.native) for e in rows], [("zxdb", 7726)])
+        check([cat.Entry("pouet", 2120, "The Shock Megademo", "1992", size=6, ext=".tap")])      # title + year
+        check([cat.Entry("pouet", 2121, "Shock!", "1993", size=7, ext=".tap", refs={"zxdb": 7726})])   # cross id
+        check([cat.Entry("pouet", 2122, "Shock MD", "1992", size=5, ext=".tap")])                # same file
+        self.control(check, [cat.Entry("pouet", 2123, "Shock Two", "1993", size=8, ext=".tap")])
+
+    def test_page_of_9_under_8k(self):
+        class Many(cat.Source):
+            name = "pouet"
+
+            def search(self, words, page):
+                return [cat.Entry("pouet", 1000 + i, "Shock " + "x" * 300, "1999", "1", "demo", 1000 + i, ".tap")
                         for i in range(30)], False
 
         def check(m, lines_expected):
@@ -400,7 +358,7 @@ class TestMerger(Base):
         def check(m):
             rows = m.search("shock", 0)
             self.assertTrue(rows)
-            self.assertTrue({e.source for e in rows} <= {"zxart", "pouet"})
+            self.assertTrue({e.source for e in rows} <= {"pouet"})
         check(self.merger(net))
         self.control(check, cat.Merger([cat.ZxdbSource(http(net))], log=quiet))
 
@@ -421,7 +379,7 @@ class TestMerger(Base):
         rows = m.search("shock", 0) + m.search("manic miner", 0)
 
         def check(rows, served):
-            self.assertEqual({e.source for e in rows}, {"zxdb", "zxart", "pouet"})
+            self.assertEqual({e.source for e in rows}, {"zxdb", "pouet"})
             for e in rows:
                 line = cat.Merger.line(e)
                 self.assertEqual(int(line.split("^")[4]), len(served(e.id)), line)
@@ -467,11 +425,11 @@ class TestMerger(Base):
 
     def test_unique_save_names(self):
         class Same(cat.Source):
-            name = "zxart"
+            name = "pouet"
 
             def search(self, words, page):
-                return [cat.Entry("zxart", 1, "Manic Miner 2", "1985", size=10, ext=".tap"),
-                        cat.Entry("zxart", 2, "Manic Miner #2", "1986", size=11, ext=".tap")], False
+                return [cat.Entry("pouet", 1, "Manic Miner 2", "1985", size=10, ext=".tap"),
+                        cat.Entry("pouet", 2, "Manic Miner #2", "1986", size=11, ext=".tap")], False
 
         def check(m):
             names = [cat.Merger.line(e).split("^")[3] for e in m.search("manic", 0)]
@@ -576,7 +534,7 @@ class TestHttpStateHosts(Base):
             def check(state_dir):
                 m1 = self.merger(state=cat.State(state_dir))
                 rows = m1.search("shock", 0)
-                ident = next(e.id for e in rows if e.source == "zxart")
+                ident = next(e.id for e in rows if e.source == "pouet")
                 net = standard_net()
                 m2 = self.merger(net, state=cat.State(state_dir))     # "after a restart"
                 self.assertIn(ident, m2.rev)
@@ -599,17 +557,35 @@ class TestHttpStateHosts(Base):
         check(cat.ID_RANGES)
         self.control(check, dict(cat.ID_RANGES, pouet=(250000, 499999)))
 
-    def test_zxart_id_wraps_and_probes(self):
+    def test_id_collision_probes(self):
         def check(m, a, b):
-            ia = m.assign(cat.Entry("zxart", a, "A"))
-            ib = m.assign(cat.Entry("zxart", b, "B"))
+            ia = m.assign(cat.Entry("pouet", a, "A"))
+            ib = m.assign(cat.Entry("pouet", b, "B"))
             self.assertNotEqual(ia, ib)
-            lo, hi = cat.ID_RANGES["zxart"]
+            lo, hi = cat.ID_RANGES["pouet"]
             self.assertTrue(lo <= ia <= hi and lo <= ib <= hi)
-        check(cat.Merger([], log=quiet), 121613, 521613)       # same slot mod 400000 -> probed
+        check(cat.Merger([], log=quiet), 2120, 202120)          # same slot -> probed to the next one
         broken = cat.Merger([], log=quiet)
-        broken.assign = lambda e: 600000
-        self.control(check, broken, 1, 400001)
+        broken.assign = lambda e: 302120
+        self.control(check, broken, 1, 200001)
+
+    def test_no_zxart_and_no_ids_500000_899999(self):
+        def check(ranges, names):
+            with self.assertRaises(ValueError):
+                cat.build(["local", "zxart"], None, None, fetch=standard_net(), min_interval=0)
+            self.assertNotIn("zxart", names)
+            for lo, hi in ranges.values():
+                self.assertTrue(hi < 500000 or lo > 899999)
+            m = cat.build([n for n in names if n != "local"], None, None, fetch=standard_net(), min_interval=0,
+                          log=quiet)
+            ids = [e.id for t in ("shock", "manic miner") for p in (0, 1, 2) for e in m.search(t, p)]
+            self.assertTrue(ids)
+            self.assertFalse([i for i in ids if 500000 <= i <= 899999])
+            for native in (1, 199999, 399999):
+                self.assertFalse(500000 <= m.assign(cat.Entry("pouet", native, "x")) <= 899999)
+        check(cat.ID_RANGES, cat.ALL_SOURCES)
+        self.control(check, dict(cat.ID_RANGES, pouet=(500000, 699999)), cat.ALL_SOURCES)
+        self.control(check, cat.ID_RANGES, cat.ALL_SOURCES + ("zxart",))
 
     def test_host_names_only_in_the_constants_block(self):
         rx = re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|co\.uk|uk|dk|ee|net|org)\b")
@@ -651,8 +627,8 @@ if __name__ == "__main__":
                 return True
         if c == "norights_zxdb":
             cat.ZXDB_OK = Everything()
-        elif c == "norights_zxart":
-            cat.ZxartSource._allowed = lambda self, prod: True
+        elif c == "range5":
+            cat.ID_RANGES["pouet"] = (500000, 699999)
         elif c == "serialprobe":
             cat.PROBE_WORKERS = 1
         elif c == "nomaxsize":

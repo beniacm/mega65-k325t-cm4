@@ -21,7 +21,7 @@ m65d starts it while such a core runs and stops it on a core change (M65_ZXN_ESP
     restarts its no-data time-out on each); every other host is a normal TCP connection
 
 Run:   python3 m65esp.py [--host 127.0.0.1] [--port 4510] [--stats /run/m65io.stats]
-                         [--library DIR [--library-only] [--sources local,zxdb,zxart]
+                         [--library DIR [--library-only] [--sources local,zxdb]
                           [--max-size BYTES] [--state-dir /dev/shm/m65zxncat]] [-v]
 Test:  python3 test_m65esp.py; python3 test_m65zxnlib.py, test_m65zxncat.py (the library)
 

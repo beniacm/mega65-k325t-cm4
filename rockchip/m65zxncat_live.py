@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """m65zxncat_live.py -- live check of the catalogue (network; not part of the tests), on the PC or the module.
 
-  python3 m65zxncat_live.py [--modem] [--library DIR] [--sources local,zxdb,zxart] [--state-dir DIR]
+  python3 m65zxncat_live.py [--modem] [--library DIR] [--sources local,zxdb] [--state-dir DIR]
                             [--gets N] [--deny TERM:ID[,ID..]] [--limit S] TERM [TERM ...]
 
 Without --modem the catalogue is asked directly.  With --modem the request takes the Next's path: an

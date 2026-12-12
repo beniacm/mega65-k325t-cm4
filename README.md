@@ -781,11 +781,11 @@ is gone after a power cycle.
   `/root/m65/zxnext/library` exists when the modem starts, the modem answers the `zxdb-dl` app's API
   host itself (`API_HOST` in `m65zxncat.py`, port 80).  A search lists, in this order and as one list of
   9-line pages (the app shows 9 lines per page): the folder's matches, then ZXDB (through the ZXInfo
-  API), then ZX-Art; duplicates once.  `M65_ZXN_LIBRARY_SOURCES` sets the sources and their order
-  (default `local,zxdb,zxart`; also `pouet` and `remy`, the app's own service), `M65_ZXN_LIBRARY_ONLINE=0`
+  API); duplicates once.  `M65_ZXN_LIBRARY_SOURCES` sets the sources and their order (default
+  `local,zxdb`; also `pouet` and `remy`, the app's own service), `M65_ZXN_LIBRARY_ONLINE=0`
   the folder alone, `M65_ZXN_LIBRARY=<dir>` another folder, `=0` off.  Only titles that may be
   distributed are listed or fetched (ZXDB "Available" / "Never released - recovered", its public file
-  trees; ZX-Art titles follow ZXDB's status when they have a ZXDB id, else their own legal status).
+  trees).
   Online files are listed only when the Next can take them: a loadable format (`.tap .tzx .z80 .sna
   .snx .nex .dsk .trd .scl`, also as the one member of a zip), at most `M65_ZXN_LIBRARY_MAX_SIZE` bytes
   (default 163840, the largest size proven with the app); the size in a line is the exact size served

@@ -11,18 +11,15 @@ listed size is the exact size of the bytes served.
 Sources, in the order of --sources / M65_ZXN_LIBRARY_SOURCES (default DEFAULT_SOURCES):
     local  the folder (m65zxnlib.Library), ids 900000-999999
     zxdb   the ZXDB database through the ZXInfo API (ZXINFO_API); files from ZXDB_FILE_HOSTS (two mirrors)
-    zxart  ZX-Art (ZXART_API)
     pouet  Pouet (POUET_API), files from the scene archives SCENE_HOSTS          (off by default)
     remy   the app's own online service (API_HOST), its ids passed through      (off by default)
 Rights (fixed, not configurable): ZXDB entries only with availability "Available" or "Never released -
-recovered", files only from its public trees (/pub/, /zxdb/; never /denied/); a ZX-Art production that
-carries a ZXDB id follows ZXDB's availability (denied or unknown = left out), otherwise its own legal
-status (forbidden, forbiddenzxart, insales, unreleased, mia = left out; allowedzxart counts as allowed);
-the app's own service: lines of files ZXDB marks denied are dropped.
+recovered", files only from its public trees (/pub/, /zxdb/; never /denied/); the app's own service:
+lines of files ZXDB marks denied are dropped.
 Entries the Next cannot take are not listed: online files above max_size (default MAX_SIZE, the largest
 size proven with the app), no loadable file (.tap .tzx .z80 .sna .snx .nex .dsk .trd .scl), archives
 other than zip.  Duplicates across sources (title + year, cross ids, same size + format + year) are
-listed once, from the earliest source.  zxdb-dl ids: ID_RANGES.
+listed once, from the earliest source.  zxdb-dl ids: ID_RANGES (500000-899999 unused).
 
 Network manners: User-Agent UA; at least MIN_INTERVAL between two requests to one host (Pouet's API
 POUET_INTERVAL); a host answering 403 / 429 is left alone (Retry-After, else 15 min); sizes of zipped
@@ -31,14 +28,13 @@ ZXDB mirrors.  Caches: HTTP replies in RAM (bounded), ids and probed sizes in RA
 directory (m65esp default /dev/shm/m65zxncat, RAM), in one small JSON file there.  Downloaded archives
 are untrusted: read in memory, one member unpacked after a size check, never written or executed here.
 
-PC check:  python3 m65zxncat.py search TERM [PAGE] [--sources local,zxdb,zxart] [--library DIR]
+PC check:  python3 m65zxncat.py search TERM [PAGE] [--sources local,zxdb] [--library DIR]
            python3 m65zxncat.py get ID OUTFILE [...]
 Test:      python3 test_m65zxncat.py      (offline; live check: m65zxncat_live.py, network)
 Derived from a prototype of the author's.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
 import concurrent.futures
-import html
 import http.client
 import io
 import json
@@ -58,16 +54,15 @@ from dataclasses import dataclass, field
 API_HOST = "zxdb.remysharp.com"                      # the app's API host (intercepted; source "remy")
 ZXINFO_API = "https://api.zxinfo.dk/v5"
 ZXDB_FILE_HOSTS = ("https://spectrumcomputing.co.uk", "https://zxinfo.dk/media")
-ZXART_API = "https://zxart.ee/api"
 POUET_API = "https://api.pouet.net/v1"
-SCENE_HOSTS = ("files.zxdemo.org", "files.scene.org", "zxart.ee", "ftp.untergrund.net", "ftp.scene.org")
+SCENE_HOSTS = ("files.zxdemo.org", "files.scene.org", "ftp.untergrund.net", "ftp.scene.org")
 SCENE_ORG_GET = ("files.scene.org", "https://files.scene.org/get")   # its /view/ pages -> the file itself
 API_PORT = 80
 
 UA = "m65zxncat/1.0 (catalogue bridge for a retro computer core)"
 PAGE = 9                         # lines the app shows on one page
-DEFAULT_SOURCES = ("local", "zxdb", "zxart")
-ALL_SOURCES = ("local", "zxdb", "zxart", "pouet", "remy")
+DEFAULT_SOURCES = ("local", "zxdb")
+ALL_SOURCES = ("local", "zxdb", "pouet", "remy")
 MAX_SIZE = 160 * 1024            # largest file proven with the app (about 157 KB): bigger ones are not listed
 MAX_TITLE = 60                   # one page stays far below the app's 8 KB bank
 MIN_INTERVAL = 1.0
@@ -83,7 +78,7 @@ ID_RANGES = {
     "remy":  (1, 199999),        # the app's own service: its ids pass through
     "zxdb":  (200000, 299999),   # 200000 + ZXDB entry id (software ids < 100000)
     "pouet": (300000, 499999),   # 300000 + Pouet prod id
-    "zxart": (500000, 899999),   # 500000 + ZX-Art prod id mod 400000, probed
+                                 # 500000-899999: unused
     "local": (900000, 999999),   # m65zxnlib.LOCAL_ID_BASE ..
 }
 
@@ -95,10 +90,6 @@ ZXINFO_MACHINES = ["ZXSPECTRUM", "PENTAGON", NEXT_MACHINE, "ATM", "ZX-Evolution"
                    "Timex Tx2068"]
 ZXDB_OK = ("Available", "Never released - recovered")
 ZXDB_FILE_TYPES = ("Tape image", "Snapshot image", "Disk image", "BUGFIX tape image", "Archive file")
-ZXART_DENY = {"forbidden", "forbiddenzxart", "insales", "unreleased", "mia"}
-ZXART_BAD_RELEASE = {"mia", "corrupted", "incomplete"}
-ZXART_RELEASE_RANK = ["original", "rerelease", "unknown", "bugfix", "localization", "adaptation", "mod",
-                      "demoversion", "crack", "compilation"]
 POUET_PLATFORMS = ("82", "156")          # Pouet platform ids of the machine family (156 = enhanced models)
 
 
@@ -508,16 +499,6 @@ class ZxdbSource(Source):
                 out.append(e)
         return out, (page + 1) * self.page_size < total
 
-    def availability(self, eid):
-        """ZXDB availability of an entry id (cached; one request when unseen) or None"""
-        if eid not in self.status:
-            try:
-                d = self.http.json(f"{ZXINFO_API}/entries/{eid:07d}?mode=tiny")
-                self.status[eid] = (d.get("_source", d) or {}).get("availability") or ""
-            except (SourceError, AttributeError):
-                return None
-        return self.status[eid]
-
     @staticmethod
     def _urls(path, slot=0):
         if path.startswith("/denied/") or not path.startswith(("/pub/", "/zxdb/")):
@@ -590,106 +571,6 @@ def zxdb_file_ok(f):
 def _zxdb_rank(path):
     r = ext_rank(_zxdb_inner_name(path))
     return len(EXT_RANK) if r is None else r
-
-
-class ZxartSource(Source):
-    name = "zxart"
-
-    def __init__(self, http, zxdb_status=None, page_size=25):
-        """zxdb_status(entry id) -> ZXDB availability text or None (unknown)"""
-        self.http, self.page_size, self.zxdb_status = http, page_size, zxdb_status
-
-    def _allowed(self, prod):
-        ids = prod.get("importIds") or {}
-        zid = ids.get("zxdb") or ids.get("sc")
-        if zid and str(zid).isdigit():
-            if self.zxdb_status is None:
-                return False                     # ZXDB cannot be asked: left out
-            return self.zxdb_status(int(zid)) in ZXDB_OK      # denied / unknown in ZXDB: left out
-        return (prod.get("legalStatus") or "unknown") not in ZXART_DENY
-
-    def search(self, words, page):
-        q = urllib.parse.quote(" ".join(words))
-        d = self.http.json(f"{ZXART_API}/export:zxProd/language:eng/start:{page * self.page_size}/"
-                           f"limit:{self.page_size}/filter:zxProdSearch={q}")
-        prods = (d.get("responseData") or {}).get("zxProd") or []
-        total = int(d.get("totalAmount") or 0)
-        prods = [p for p in prods if isinstance(p, dict) and words_match(words, html.unescape(p.get("title", "")))]
-        allowed = [p for p in prods if self._allowed(p)]
-        out = []
-        if allowed:
-            ids = ",".join(str(p["id"]) for p in allowed)
-            rd = self.http.json(f"{ZXART_API}/export:zxRelease/language:eng/filter:zxProdId={ids}")
-            rels = (rd.get("responseData") or {}).get("zxRelease") or []
-            for p in allowed:
-                try:
-                    e = self._entry(p, [r for r in rels if r.get("prodId") == p["id"]])
-                except (KeyError, TypeError, ValueError, AttributeError):
-                    continue
-                if e:
-                    out.append(e)
-        return out, (page + 1) * self.page_size < total
-
-    def _entry(self, p, rels):
-        best = None
-        for r in rels:
-            if r.get("releaseType") in ZXART_BAD_RELEASE or not r.get("file"):
-                continue
-            pick = _zxart_pick(r)
-            if not pick:
-                continue
-            rt = r.get("releaseType") or "unknown"
-            key = (ext_rank(pick[0]), ZXART_RELEASE_RANK.index(rt) if rt in ZXART_RELEASE_RANK else 99, r["id"])
-            if best is None or key < best[0]:
-                best = (key, r, pick)
-        if best is None:
-            return None
-        _, r, (inner, size, archived) = best
-        cats = p.get("categoriesString") or ""
-        kind = "demo" if cats.startswith("Demoscene") else ("game" if cats.startswith("Games") else "other")
-        hw = " ".join(r.get("hardwareRequired") or []) + " " + " ".join(r.get("releaseFormat") or [])
-        refs = {k: int(v) for k, v in (p.get("importIds") or {}).items()
-                if k in ("zxdb", "pouet", "dzoo") and str(v).isdigit()}
-        return Entry("zxart", int(p["id"]), html.unescape(p.get("title") or "?"), str(p.get("year") or "?"),
-                     machine_code(hw), kind, size, ext_of(inner), r["file"], inner if archived else None, "", refs)
-
-    def fetch(self, entry):
-        body, _ = self.http.get(entry.url, cache=False)
-        _, data = unpack_best(body, entry.inner)
-        return data, entry.save_name
-
-    def lookup(self, native):
-        try:
-            d = self.http.json(f"{ZXART_API}/export:zxProd/language:eng/filter:zxProdId={native}")
-            prods = (d.get("responseData") or {}).get("zxProd") or []
-            if not prods or not self._allowed(prods[0]):
-                return None
-            rd = self.http.json(f"{ZXART_API}/export:zxRelease/language:eng/filter:zxProdId={native}")
-            return self._entry(prods[0], (rd.get("responseData") or {}).get("zxRelease") or [])
-        except (SourceError, KeyError, TypeError, ValueError, AttributeError):
-            return None
-
-
-def _zxart_pick(rel):
-    """the best (member name, size, inside a zip) of a ZX-Art release, from its releaseStructure"""
-    top = rel.get("releaseStructure") or []
-    if not top:
-        return None
-    root = top[0]
-    if root.get("type") == "zip":
-        members, todo = [], list(root.get("items") or [])
-        while todo:
-            c = todo.pop(0)
-            if c.get("type") == "folder":
-                todo.extend(c.get("items") or [])
-            elif c.get("size"):
-                members.append((c.get("fileName", ""), c.get("size")))
-        best = pick_best(members)
-        return (best[0], int(best[1]), True) if best else None
-    name = root.get("fileName") or rel.get("fileName") or ""
-    if ext_rank(name) is not None and root.get("size"):
-        return name, int(root["size"]), False
-    return None
 
 
 class PouetSource(Source):
@@ -984,11 +865,8 @@ class Merger:
 
     @staticmethod
     def _candidates(name, ident):
-        lo, hi = ID_RANGES[name]
-        span, off = hi - lo + 1, ident - lo
-        if name == "local":
-            return [ident]
-        return [off + k * span for k in range(2 if name == "zxart" else 1)]
+        """native ids an id from before a restart (no state file) stands for"""
+        return [ident] if name == "local" else [ident - ID_RANGES[name][0]]
 
     # ---- the app's HTTP requests --------------------------------------------------------------------
     def handle(self, method, target):
@@ -1036,8 +914,6 @@ def build(sources=DEFAULT_SOURCES, library=None, state_dir=None, max_size=MAX_SI
             made.append(LocalSource(library))
         elif name == "zxdb":
             made.append(zxdb)
-        elif name == "zxart":
-            made.append(ZxartSource(h, zxdb_status=zxdb.availability))
         elif name == "pouet":
             made.append(PouetSource(h))
         elif name == "remy":
