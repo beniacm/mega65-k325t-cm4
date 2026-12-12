@@ -765,11 +765,11 @@ is gone after a power cycle.
   (each key with its PC key); buttons NMI, Drive, Reset, Hard reset, 50/60, Turbo; Files: the card
   image (list, get, copy, delete, new folder).
 - **Network** (bitstreams built with `ZXN_NET_ESP=1`, STATUS 51 b1): the core's ESP UART runs on the
-  bridge's monitor UART (115200 8N1) and m65d keeps `rockchip/m65esp.py`, an ESP8266 AT-command modem,
+  bridge's monitor UART (8N1 at the rate the core's software sets for 115,200 baud) and m65d keeps `rockchip/m65esp.py`, an ESP8266 AT-command modem,
   running on m65io's monitor pipe (TCP 4510) while the core runs.  The system's network software
   (espat driver, `.http`, `.tcpping`, the WiFi set-up program) then reaches the LAN and the internet
   through the module: joining a network always succeeds and stores nothing, single-connection TCP, no
-  TLS, no baud-rate change (AT+UART_CUR answers ERROR).  `zxn status` shows `esp=on(pid ..)`.
+  TLS, no change of the baud rate by AT command (AT+UART_CUR answers ERROR).  `zxn status` shows `esp=on(pid ..)`.
   `M65_ZXN_ESP=0` in m65d's environment: no modem.  While it runs, nothing else may write to TCP 4510:
   `m65ctl.py mon` refuses on core 6 (`--force`), m65d's `temps` and the viewer's character-set read
   skip the monitor.
