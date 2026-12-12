@@ -21,7 +21,10 @@ Commands (m65d control port; `zxn_command` answers them while core 6 runs, None 
 Network: a bitstream built with ZXN_NET_ESP=1 has the core's ESP UART on the bridge's monitor UART and
 says so in STATUS 51 b1 (CAP_ESP).  While such a core runs, EspModem keeps m65esp.py (an ESP8266
 AT modem, TCP through Linux) running on m65io's monitor pipe; on a core change it is stopped.
-M65_ZXN_ESP=0: never started.
+M65_ZXN_ESP=0: never started.  Library (m65zxnlib.py): when the folder M65_ZXN_LIBRARY (default
+/root/m65/zxnext/library; 0 or empty = off) exists at the modem's start, the modem gets --library and
+answers the zxdb-dl app's API host from it plus the online results (M65_ZXN_LIBRARY_ONLINE=0: the folder
+alone).
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
 import ctypes
@@ -139,6 +142,7 @@ class Next:
 
 
 CAP_VALID, CAP_ESP = 0x80, 0x02      # STATUS 51: b7 the byte is valid, b1 the ESP UART on the monitor UART
+LIBRARY_DIR = "/root/m65/zxnext/library"
 
 
 def _die_with_parent():
@@ -159,6 +163,9 @@ class EspModem:
         self.want = False
         self.started_at = 0.0
         self.enabled = os.environ.get("M65_ZXN_ESP", "1") != "0"
+        lib = os.environ.get("M65_ZXN_LIBRARY", LIBRARY_DIR)
+        self.library = None if lib in ("", "0") else lib
+        self.library_online = os.environ.get("M65_ZXN_LIBRARY_ONLINE", "1") != "0"
 
     def update(self, core, cap):
         """a core has appeared (its id and STATUS 51)"""
@@ -173,10 +180,13 @@ class EspModem:
 
     def start(self):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "m65esp.py")
-        self.proc = self.popen([sys.executable, "-u", script, "--port", str(self.mon_port), "--stats", self.stats],
-                               preexec_fn=_die_with_parent)
+        args = [sys.executable, "-u", script, "--port", str(self.mon_port), "--stats", self.stats]
+        lib = self.library if self.library and os.path.isdir(self.library) else None
+        if lib:
+            args += ["--library", lib] + ([] if self.library_online else ["--library-only"])
+        self.proc = self.popen(args, preexec_fn=_die_with_parent)
         self.started_at = time.monotonic()
-        self.log("m65d: ESP modem started (pid %d) on the monitor pipe" % self.proc.pid)
+        self.log("m65d: ESP modem started (pid %d) on the monitor pipe%s" % (self.proc.pid, ", library " + lib if lib else ""))
 
     def stop(self):
         p, self.proc = self.proc, None

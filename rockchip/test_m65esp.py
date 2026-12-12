@@ -3,7 +3,7 @@
 listener: what the test writes there is what the Next sends) and real local TCP servers; no FPGA, no
 external network.
 
-  python3 rockchip/test_m65esp.py [--control nopace|cronly]
+  python3 rockchip/test_m65esp.py [--control nopace|cronly|nogmr|oldclose|noclose]
 
 Checks: queries, reset, CIPMUX=1 / UART_CUR refused; a 64 KB binary HTTP reply byte-exact with CR and
 LF of the CIPSEND line in separate writes; a binary upload and an idle connection kept across receive
@@ -11,8 +11,10 @@ time-outs; the .http empty-body CIPSEND=0 runaway absorbed (no +IPD before SEND 
 server); an empty Content-Length sent as 0; a second CIPSTART does not get closed by the first
 connection's receiver; the pipe closing ends service(); pacing: with a stats file that never shows
 the bytes taken, the modem stops writing at PIPE_WINDOW bytes.
-Controls (each must FAIL): nopace = the pacing never waits; cronly = a command line ends at its CR
-(the LF is left in the pipe and becomes the first CIPSEND payload byte).  Exit 0 = all PASS.
+Controls (each must FAIL; together every test fails under at least one): nopace = the pacing never
+waits; cronly = a command line ends at its CR (the LF is left in the pipe and becomes the first CIPSEND
+payload byte); nogmr = AT+GMR answers ERROR; oldclose = a replaced connection's receiver closes the
+current one; noclose = a closed pipe is not noticed.  Exit 0 = all PASS.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
 import os
@@ -330,6 +332,29 @@ def control_cronly():
     PipeEsp.service = service
 
 
+def control_oldclose():
+    """a receiver closes whatever connection is current when its own socket ends"""
+    def receive(self, sock):
+        try:
+            while self.running:
+                try:
+                    data = sock.recv(1024)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    data = b""
+                if not data:
+                    time.sleep(0.02)  # the new connection is in place by then
+                with self.txlock:
+                    if not data:
+                        self.close_tcp()
+                        return
+                    self.out(f"+IPD,{len(data)}:".encode() + data)
+        except OSError:
+            pass
+    PipeEsp.receive = receive
+
+
 if __name__ == "__main__":
     if "--control" in sys.argv:
         i = sys.argv.index("--control")
@@ -339,6 +364,23 @@ if __name__ == "__main__":
             PipeEsp.taken = lambda self: 1 << 40
         elif c == "cronly":
             control_cronly()
+        elif c == "nogmr":
+            _hc = PipeEsp.handle_command
+            PipeEsp.handle_command = lambda self, line: (self.error() if line.strip().upper() == "AT+GMR"
+                                                         else _hc(self, line))
+        elif c == "oldclose":
+            control_oldclose()
+        elif c == "noclose":
+            def read_byte(self, timeout):
+                with self.rx_cv:
+                    if not self.rx:
+                        self.rx_cv.wait(timeout)
+                    if self.rx:
+                        b = bytes(self.rx[:1])
+                        del self.rx[:1]
+                        return b
+                    return b""
+            PipeEsp.read_byte = read_byte
         else:
             sys.exit("unknown control " + c)
     unittest.main()

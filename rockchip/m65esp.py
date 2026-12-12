@@ -14,8 +14,13 @@ m65d starts it while such a core runs and stops it on a core change (M65_ZXN_ESP
   * writes to m65io are paced: never more than PIPE_WINDOW bytes the bridge has not taken yet
     (m65io's stats file, mon_in), so m65io's 64 KB input queue never fills
 
-Run:   python3 m65esp.py [--host 127.0.0.1] [--port 4510] [--stats /run/m65io.stats] [-v]
-Test:  python3 test_m65esp.py
+  * --library DIR: a connection to the API host of the Next's zxdb-dl app (m65zxnlib.REMOTE_HOST,
+    port 80) is answered on the module by m65zxnlib: the files in DIR first, then the online results
+    (--library-only: DIR alone); every other host is a normal TCP connection
+
+Run:   python3 m65esp.py [--host 127.0.0.1] [--port 4510] [--stats /run/m65io.stats]
+                         [--library DIR [--library-only]] [-v]
+Test:  python3 test_m65esp.py; python3 test_m65zxnlib.py (the library)
 
 Derived from the author's ESP8266 AT bridge of an earlier Next port (serial transport), with its
 fixes: the whole CR LF of a command line is consumed before a CIPSEND payload is read; SEND OK goes
@@ -34,6 +39,8 @@ import socket
 import sys
 import threading
 import time
+
+import m65zxnlib
 
 FAKE_IP = "192.0.2.2"            # documentation addresses (RFC 5737): nothing on the LAN
 FAKE_GW = "192.0.2.1"
@@ -61,6 +68,7 @@ class EspProxy:
         self.running = True
         self.transport_error = None
         self.hold_ipd_until = 0.0  # see cip_send_zero
+        self.library = None        # m65zxnlib.Library: answers zxdb-dl's API host on the module
 
     def out(self, data):
         if isinstance(data, str):
@@ -195,8 +203,14 @@ class EspProxy:
             return self.error()
         self.close_tcp(quiet=True)
         try:
-            sock = socket.create_connection((host, port), timeout=10)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if self.library is not None and host.lower() == m65zxnlib.REMOTE_HOST and port == m65zxnlib.REMOTE_PORT:
+                # zxdb-dl's API host: the local library (+ the online results) answers
+                sock, server_end = socket.socketpair()
+                threading.Thread(target=m65zxnlib.serve_connection, args=(self.library, server_end, self.library.log),
+                                 daemon=True).start()
+            else:
+                sock = socket.create_connection((host, port), timeout=10)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.settimeout(0.5)
         except OSError as exc:
             self.log("connect failed:", exc)
@@ -458,8 +472,17 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=4510, help="m65io's monitor pipe")
     ap.add_argument("--stats", default="/run/m65io.stats", help="m65io's stats file (mon_in)")
+    ap.add_argument("--library", metavar="DIR", help="answer zxdb-dl's API host from DIR (+ the online results)")
+    ap.add_argument("--library-only", action="store_true", help="with --library: no online results")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+    library = None
+    if args.library:
+        library = m65zxnlib.Library(args.library, use_remote=not args.library_only,
+                                    log=lambda m: print("m65esp: " + m, flush=True))
+        library.scan(force=True)
+        print("m65esp: library %s: %d files%s" % (library.root, len(library.entries),
+              " (local only)" if args.library_only else " + online results"), flush=True)
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
@@ -471,6 +494,7 @@ def main():
             conn.settimeout(None)
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             esp = PipeEsp(conn, args.stats if os.path.exists(args.stats) else None, args.verbose)
+            esp.library = library
             t = threading.Thread(target=esp.service, daemon=True)
             t.start()
             while t.is_alive() and not stop.is_set():

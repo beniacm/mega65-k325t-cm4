@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """test_m65zxn_esp.py -- m65d's ESP modem life cycle (m65zxn.EspModem), on the PC, with a fake Popen.
 
-  python3 rockchip/test_m65zxn_esp.py [--control nocap|norestart]
+  python3 rockchip/test_m65zxn_esp.py [--control nocap|norestart|nolib]
 
 Checks: core 6 with STATUS 51 = 0x82 starts m65esp.py with the monitor port and the stats file; the
 same core again does not start a second one; core 6 with 0x80 (no ESP UART), core 1 with 0x82 and an
 invalid byte (0x02) stop / do not start it; a modem that exits while wanted is restarted, not sooner
 than RESTART_S; M65_ZXN_ESP=0 never starts it; stop() terminates by the process object (its pid).
+Library: an existing M65_ZXN_LIBRARY folder adds --library DIR (M65_ZXN_LIBRARY_ONLINE=0: also
+--library-only); a missing folder, M65_ZXN_LIBRARY=0 or empty add nothing.
 Controls (each must FAIL): nocap = the STATUS 51 bit is ignored (core 6 alone starts it); norestart =
-poll() never restarts.  Exit 0 = all PASS.
+poll() never restarts; nolib = the library folder is never passed.  Exit 0 = all PASS.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
 import os
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import m65zxn
@@ -62,6 +65,13 @@ if "--control" in sys.argv:
         m65zxn.EspModem.update = update
     elif c == "norestart":
         m65zxn.EspModem.poll = lambda self: None
+    elif c == "nolib":
+        _init = m65zxn.EspModem.__init__
+
+        def init(self, *a, **kw):                   # the library setting is dropped
+            _init(self, *a, **kw)
+            self.library = None
+        m65zxn.EspModem.__init__ = init
     else:
         sys.exit("unknown control " + c)
 
@@ -84,6 +94,7 @@ def popen(args, **kw):
 
 
 logs = []
+os.environ["M65_ZXN_LIBRARY"] = os.path.join(tempfile.gettempdir(), "m65zxn-no-such-library-%d" % os.getpid())
 e = m65zxn.EspModem(4510, "/run/m65io.stats", log=logs.append, popen=popen)
 e.update(6, 0x82)
 check(len(procs) == 1 and P(0).args[-4:] == ["--port", "4510", "--stats", "/run/m65io.stats"]
@@ -122,5 +133,27 @@ os.environ["M65_ZXN_ESP"] = "0"
 e2 = m65zxn.EspModem(4510, "/run/m65io.stats", log=logs.append, popen=popen)
 e2.update(6, 0x82)
 check(len(procs) == n0 + 1, "M65_ZXN_ESP=0: never started")
+os.environ.pop("M65_ZXN_ESP")
+with tempfile.TemporaryDirectory() as lib:
+    def started(env):
+        for k in ("M65_ZXN_LIBRARY", "M65_ZXN_LIBRARY_ONLINE"):
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        m = m65zxn.EspModem(4510, "/run/m65io.stats", log=logs.append, popen=popen)
+        m.update(6, 0x82)
+        m.update(5, 0x80)
+        return procs[-1].args
+    a = started({"M65_ZXN_LIBRARY": lib})
+    check(a[-6:] == ["--port", "4510", "--stats", "/run/m65io.stats", "--library", lib],
+          "an existing library folder: --library DIR")
+    check(any(("library " + lib) in x for x in logs), "the start log names the library")
+    a = started({"M65_ZXN_LIBRARY": lib, "M65_ZXN_LIBRARY_ONLINE": "0"})
+    check(a[-3:] == ["--library", lib, "--library-only"], "M65_ZXN_LIBRARY_ONLINE=0: --library-only")
+    for env, what in (({"M65_ZXN_LIBRARY": lib + "/missing"}, "a missing folder"),
+                      ({"M65_ZXN_LIBRARY": "0"}, "M65_ZXN_LIBRARY=0"),
+                      ({"M65_ZXN_LIBRARY": ""}, "M65_ZXN_LIBRARY empty")):
+        a = started(env)
+        check("--library" not in a and a[-2:] == ["--stats", "/run/m65io.stats"], what + ": no --library")
+    check(m65zxn.LIBRARY_DIR == "/root/m65/zxnext/library", "default folder /root/m65/zxnext/library")
 print("ALL PASS (0 failed)" if not fails else "FAILED: %d" % len(fails))
 sys.exit(1 if fails else 0)
