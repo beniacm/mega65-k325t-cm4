@@ -16,8 +16,18 @@ Commands (m65d control port; `zxn_command` answers them while core 6 runs, None 
     zxn status               the core's STATUS bytes 60..71, decoded
     pckeys <codes>           the held PC keys (Linux key codes, the browser viewer), as PS/2 bytes
     zxncard ...              the card image (m65zxncard.py; m65d dispatches it)
+
+Network: a bitstream built with ZXN_NET_ESP=1 has the core's ESP UART on the bridge's monitor UART and
+says so in STATUS 51 b1 (CAP_ESP).  While such a core runs, EspModem keeps m65esp.py (an ESP8266
+AT modem, TCP through Linux) running on m65io's monitor pipe; on a core change it is stopped.
+M65_ZXN_ESP=0: never started.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
+import ctypes
+import os
+import signal
+import subprocess
+import sys
 import time
 
 import zxnkeys
@@ -127,6 +137,69 @@ class Next:
         self.q, self.pc_down, self.pads_sent = [], [], None
 
 
+CAP_VALID, CAP_ESP = 0x80, 0x02      # STATUS 51: b7 the byte is valid, b1 the ESP UART on the monitor UART
+
+
+def _die_with_parent():
+    """the modem ends with m65d (prctl PR_SET_PDEATHSIG = SIGTERM)"""
+    try:
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+class EspModem:
+    """m65esp.py as a child of m65d while a Next-compatible core with CAP_ESP runs"""
+    RESTART_S = 5.0
+
+    def __init__(self, mon_port=4510, stats="/run/m65io.stats", log=print, popen=subprocess.Popen):
+        self.mon_port, self.stats, self.log, self.popen = mon_port, stats, log, popen
+        self.proc = None
+        self.want = False
+        self.started_at = 0.0
+        self.enabled = os.environ.get("M65_ZXN_ESP", "1") != "0"
+
+    def update(self, core, cap):
+        """a core has appeared (its id and STATUS 51)"""
+        self.want = self.enabled and core == ZXN_CORE_ID and cap & CAP_VALID != 0 and cap & CAP_ESP != 0
+        if self.want and not self.running():
+            self.start()
+        elif not self.want and self.proc is not None:
+            self.stop()
+
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "m65esp.py")
+        self.proc = self.popen([sys.executable, "-u", script, "--port", str(self.mon_port), "--stats", self.stats],
+                               preexec_fn=_die_with_parent)
+        self.started_at = time.monotonic()
+        self.log("m65d: ESP modem started (pid %d) on the monitor pipe" % self.proc.pid)
+
+    def stop(self):
+        p, self.proc = self.proc, None
+        if p is None:
+            return
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(3)
+        self.log("m65d: ESP modem stopped (pid %d)" % p.pid)
+
+    def poll(self):
+        """restart a modem that ended while it is wanted (at most every RESTART_S)"""
+        if self.want and not self.running() and time.monotonic() - self.started_at >= self.RESTART_S:
+            self.log("m65d: ESP modem ended (exit %s): restarting" % (self.proc.poll() if self.proc else None))
+            self.start()
+
+    def state(self):
+        return ("on(pid %d)" % self.proc.pid) if self.running() else "off"
+
+
 def zxn_command(d, cmd, rest):
     """m65d's commands while core 6 runs (d = the Daemon, d.zxn = its Next); None = not handled"""
     a = rest.split()
@@ -136,7 +209,9 @@ def zxn_command(d, cmd, rest):
             st = z.status()
             if st is None:
                 return "err zxn: core 6 does not answer"
-            return "ok zxn " + " ".join("%s=%s" % kv for kv in st.items()) + " lost=%d" % z.lost
+            esp = getattr(d, "esp", None)
+            return "ok zxn " + " ".join("%s=%s" % kv for kv in st.items()) + " lost=%d" % z.lost + \
+                (" esp=%s" % esp.state() if esp else "")
         if a[0] == "audio_bypass" and len(a) > 1 and a[1] in ("0", "1"):
             # diagnosis: mailbox DIAG b0 = the official audio path instead of the DC blocker
             ok = z.put(bytes([0x06, int(a[1])]))

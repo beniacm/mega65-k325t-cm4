@@ -369,6 +369,8 @@ class Daemon:
                               log=lambda m: print(m, flush=True))
         self.x16_retry = 0.0
         self.zxn = m65zxn.Next(self.br)          # Next-compatible core (core id 6)
+        # its ESP modem on m65io's monitor pipe (bitstreams with STATUS 51 b1)
+        self.esp = m65zxn.EspModem(self.args.mon_port, self.args.stats, log=lambda m: print(m, flush=True))
         # X16 NVRAM (the clock chip's 64-byte SRAM): preloaded from this file at core start, written
         # back when the core marks it dirty -- at most once per X16_NV_MIN_S and only if it changed
         # (no continuous writer on the module's flash)
@@ -726,7 +728,11 @@ class Daemon:
                                          int(open(z + "/temp").read()) / 1000.0))
             except OSError:
                 pass
-        # FPGA die temperature: $D6DF:$D6DE (12-bit XADC) via the serial monitor
+        # FPGA die temperature: $D6DF:$D6DE (12-bit XADC) via the serial monitor -- not while the
+        # monitor pipe carries the Next's ESP UART (a monitor command would reach its modem software)
+        if self.esp and self.esp.running():
+            out.append("fpga=n/a(monitor pipe = ESP UART)")
+            return " ".join(out)
         try:
             with socket.create_connection(("127.0.0.1", self.args.mon_port), timeout=2) as s:
                 s.sendall(b"mffd36de\r")
@@ -755,6 +761,7 @@ class Daemon:
     hdmi = "fpga"               # where the module's picture goes (hdmi_mode(); class default: tests)
     hdmi_cfg = ""               # M65_HDMI as configured
     core_cap = 0                # STATUS 51 of the running core, as last read
+    esp = None                  # the Next's ESP modem (m65zxn.EspModem; class default: tests)
     reg = None                  # the core registry (m65cores.Registry, made on first use)
     jtag = None                 # a JTAG load in progress: dict (name, entry, proc, t0, est, pct, ...)
     jtag_loaded = None          # (name, id) of the JTAG core whose bitstream runs now
@@ -2006,6 +2013,8 @@ class Daemon:
             self.x16_run_keys(now)
         if self.zxn.q and self.core == m65zxn.ZXN_CORE_ID:
             self.zxn.step(now)
+        if self.esp:
+            self.esp.poll()
         if self.util_alt_until and now >= self.util_alt_until:
             self.util_alt_until = 0.0
             self.input_dirty = True
@@ -2046,6 +2055,8 @@ class Daemon:
                     self.kbdmap_close("core change")
                 self.core = c
                 self.core_check_picture(c)
+                if self.esp:
+                    self.esp.update(c, self.core_cap)
                 if c == 1:
                     self.rtc_write(immediate=True)    # MEGA65 (re)configured: its RTC is unset;
                     self.rtc_schedule(2.0)            # write now, aligned again in 2 s and 5 s

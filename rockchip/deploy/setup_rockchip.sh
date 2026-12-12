@@ -54,7 +54,7 @@ DEST=/root/m65
 FILES="m65d_restart.sh m65d_stop.sh m65_bootreset.py m65io.c m65d.py m65input.py m65kbdmap.py m65flash.py
        m65jtag.py m65cores.py cores.conf.example
        m65x16.py m65x16card.py x16/x16part.py
-       m65zxn.py zxnkeys.py m65zxncard.py
+       m65zxn.py zxnkeys.py m65zxncard.py m65esp.py
        uinput_test.py input_bench.py input_selftest.py linktest.py usbtest.sh
        m65run lxshell/lxcore/__init__.py
        lxshell/lxcore/bus.py lxshell/lxcore/display.py lxshell/lxcore/keys.py lxshell/lxcore/menu.py

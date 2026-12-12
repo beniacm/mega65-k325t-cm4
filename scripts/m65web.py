@@ -3018,7 +3018,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(d)
         elif path == "/chargen":
-            d = self.chargen.get()
+            # never through the monitor pipe while the Next-compatible core runs: there it can carry the
+            # core's ESP UART (its modem would get the monitor command)
+            d = None if self.coreinfo.fam == "zxn" else self.chargen.get()
             if d is None:
                 self.reply(503, "{}")
             else:

@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""m65esp.py -- an ESP8266 AT-command modem for the Next-compatible core (core id 6), on the module.
+
+The core's ESP UART (UART 0, 115200 8N1) reaches the module through the bridge's monitor UART when the
+bitstream is built with ZXN_NET_ESP=1 (STATUS 51 b1); m65io pipes that UART to TCP 4510.  This
+program is the modem on the other end: the Next's network software (the espat driver, .http,
+.tcpping, the WiFi set-up program) talks AT commands, the TCP connections are made by Linux.
+m65d starts it while such a core runs and stops it on a core change (M65_ZXN_ESP=0: never).
+
+  * WiFi is faked: a join always succeeds, nothing is stored, the password is never logged
+  * single-connection TCP only (AT+CIPMUX=0), CIPSEND payloads are binary-safe, data from the server
+    comes as +IPD,<n>:<data>; UDP, CIPMUX=1 and transparent mode answer ERROR
+  * AT+UART_CUR / AT+UART_DEF answer ERROR: the bridge's bit time is fixed at 115200 baud
+  * writes to m65io are paced: never more than PIPE_WINDOW bytes the bridge has not taken yet
+    (m65io's stats file, mon_in), so m65io's 64 KB input queue never fills
+
+Run:   python3 m65esp.py [--host 127.0.0.1] [--port 4510] [--stats /run/m65io.stats] [-v]
+Test:  python3 test_m65esp.py
+
+Derived from the author's ESP8266 AT bridge of an earlier Next port (serial transport), with its
+fixes: the whole CR LF of a command line is consumed before a CIPSEND payload is read; SEND OK goes
+out before any +IPD of the reply; each +IPD header and its data are written together; a receiver
+thread owns its socket (an old one cannot close a newer connection); idle connections survive
+receive time-outs; the .http v1.0.0 empty-body POST (AT+CIPSEND=0 followed by 64 KB of the client's
+memory) is absorbed; an empty Content-Length header is sent as 0.
+Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
+"""
+import argparse
+import csv
+import os
+import re
+import signal
+import socket
+import sys
+import threading
+import time
+
+FAKE_IP = "192.0.2.2"            # documentation addresses (RFC 5737): nothing on the LAN
+FAKE_GW = "192.0.2.1"
+FAKE_SSID = "k325t-module"
+VERSION = "1.0"
+LINE_BPS = 11520                 # 115200 baud, 8N1
+PIPE_WINDOW = 8192               # bytes written to m65io that the bridge has not taken yet
+
+
+class EspProxy:
+    """The AT command set over an abstract transport: write(bytes), read_exact(), drain()."""
+
+    def __init__(self, writer, verbose=False):
+        self.write = writer
+        self.verbose = verbose
+        self.echo = True
+        self.joined = True       # the virtual station is backed by the module's network
+        self.ssid = FAKE_SSID
+        self.mode = 1
+        self.sock = None
+        self.host = None
+        self.port = None
+        self.txlock = threading.RLock()
+        self.recv_thread = None
+        self.running = True
+        self.transport_error = None
+        self.hold_ipd_until = 0.0  # see cip_send_zero
+
+    def out(self, data):
+        if isinstance(data, str):
+            data = data.encode("ascii", "replace")
+        with self.txlock:
+            try:
+                self.write(data)
+            except OSError as exc:
+                self.transport_error = exc
+                self.running = False
+                raise
+
+    def log(self, *args):
+        if self.verbose:
+            print("m65esp:", *args, file=sys.stderr, flush=True)
+
+    def ok(self):
+        self.out("OK\r\n")
+
+    def error(self):
+        self.out("ERROR\r\n")
+
+    def reply(self, text):
+        self.out(text + "OK\r\n")
+
+    def handle_command(self, line):
+        line = line.strip()
+        if not line:
+            return
+        if not line.upper().startswith("AT"):
+            self.log("non-AT line:", repr(line[:80]))
+            return self.error()
+        raw = line[2:].strip()
+        cmd = raw.upper()
+        # the WiFi password never reaches a log
+        self.log("cmd:", "AT+CWJAP=<redacted>" if cmd.startswith("+CWJAP") and "=" in cmd else line)
+        if cmd.startswith("+UART"):
+            return self.error()  # the bridge's bit time is fixed (115200)
+        name, separator, value = raw.partition("=")
+        raw = name.upper().replace("_CUR", "").replace("_DEF", "") + separator + value
+        cmd = raw.upper()
+        if cmd == "":
+            return self.ok()
+        if cmd in ("E0", "E1"):
+            self.echo = cmd == "E1"
+            return self.ok()
+        if cmd in ("+RST", "+RESTORE"):
+            self.close_tcp(quiet=True)
+            self.echo = True
+            self.joined = True
+            return self.out("OK\r\nready\r\nWIFI CONNECTED\r\nWIFI GOT IP\r\n")
+        if cmd == "+GMR":
+            return self.reply("AT version:1.7.4.0(module)\r\nSDK version:2.2.2\r\n"
+                              f"m65esp {VERSION}\r\n")
+        if cmd == "+CWMODE?":
+            return self.reply(f"+CWMODE:{self.mode}\r\n")
+        if cmd.startswith("+CWMODE="):
+            if cmd not in ("+CWMODE=1", "+CWMODE=2", "+CWMODE=3"):
+                return self.error()
+            self.mode = int(cmd[-1])
+            return self.ok()
+        if cmd == "+CWJAP?":
+            if not self.joined:
+                return self.reply("No AP\r\n")
+            return self.reply(f'+CWJAP:"{self.ssid}","02:00:00:00:00:01",1,-30\r\n')
+        if cmd.startswith("+CWJAP="):
+            try:
+                fields = self.fields(raw)
+                if len(fields) < 2:
+                    return self.error()
+                self.ssid = fields[0] or FAKE_SSID
+            except (ValueError, csv.Error):
+                return self.error()
+            self.joined = True
+            return self.reply("WIFI CONNECTED\r\nWIFI GOT IP\r\n")
+        if cmd == "+CWQAP":
+            self.close_tcp(quiet=True)
+            self.joined = False
+            return self.ok()
+        if cmd == "+CWLAP":
+            return self.reply(f'+CWLAP:(0,"{FAKE_SSID}",-30,"02:00:00:00:00:01",1)\r\n')
+        if cmd == "+CIPMUX?":
+            return self.reply("+CIPMUX:0\r\n")
+        if cmd == "+CIPMUX=0":
+            return self.ok()
+        if cmd.startswith("+CIPSTART="):
+            return self.cip_start(raw)
+        if cmd.startswith("+CIPSEND="):
+            return self.cip_send(raw)
+        if cmd == "+CIPCLOSE":
+            if self.sock is None:
+                return self.error()
+            self.close_tcp()
+            return self.ok()
+        if cmd == "+CIPSTATUS":
+            with self.txlock:
+                status = 3 if self.sock else (2 if self.joined else 5)
+                info = f"STATUS:{status}\r\n"
+                if self.sock:
+                    info += f'+CIPSTATUS:0,"TCP","{self.host}",{self.port},0,0\r\n'
+                return self.reply(info)
+        if cmd in ("+CIPSTA?", "+CIFSR"):
+            if cmd == "+CIFSR":
+                return self.reply(f'+CIFSR:STAIP,"{FAKE_IP}"\r\n+CIFSR:STAMAC,"02:00:00:00:00:02"\r\n')
+            return self.reply(f'+CIPSTA:ip:"{FAKE_IP}"\r\n'
+                              f'+CIPSTA:gateway:"{FAKE_GW}"\r\n'
+                              '+CIPSTA:netmask:"255.255.255.0"\r\n')
+        if cmd == "+CIPDNS?":
+            return self.reply(f'+CIPDNS:1,"{FAKE_GW}"\r\n')
+        if cmd in ("+CIPMODE?", "+CIPRECVMODE?"):
+            return self.reply(cmd[:-1] + ":0\r\n")
+        if cmd in ("+CIPMODE=0", "+CIPRECVMODE=0", "+SLEEP=0", "+CWAUTOCONN=1"):
+            return self.ok()
+        # station configuration: the module owns the real addressing and DNS
+        if cmd.startswith(("+CWDHCP=", "+CIPSTA=", "+CIPDNS=", "+CWLAPOPT=")):
+            return self.ok()
+        return self.error()
+
+    @staticmethod
+    def fields(raw):
+        return next(csv.reader([raw.split("=", 1)[1]], escapechar="\\", strict=True))
+
+    def cip_start(self, raw):
+        try:
+            fields = self.fields(raw)
+            if len(fields) != 3 or fields[0].upper() != "TCP":
+                return self.error()
+            host, port = fields[1], int(fields[2])
+            if not 1 <= port <= 65535:
+                return self.error()
+        except (ValueError, csv.Error):
+            return self.error()
+        self.close_tcp(quiet=True)
+        try:
+            sock = socket.create_connection((host, port), timeout=10)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(0.5)
+        except OSError as exc:
+            self.log("connect failed:", exc)
+            return self.error()
+        with self.txlock:
+            self.sock = sock
+            self.host, self.port = host, port
+            self.log("TCP connected:", host, port)
+            self.out("CONNECT\r\nOK\r\n")
+            self.recv_thread = threading.Thread(target=self.receive, args=(sock,), daemon=True)
+            self.recv_thread.start()
+
+    # .http v1.0.0 sends a POST with an empty body as AT+CIPSEND=0, then its write loop decrements BC
+    # from 0 and writes 65536 bytes of Z80 memory.  ERROR does not help: it keeps scanning the UART
+    # for '>' and finds one inside the server's +IPD reply, then sends memory as AT "commands".  So
+    # the frame is accepted, the runaway bytes are dropped (never sent to the server) and any +IPD is
+    # held back until SEND OK: the client sees the normal sequence.
+    RUNAWAY_ZERO_SEND = 65536
+
+    # the server answers as soon as it has the headers, so its reply could otherwise reach the client
+    # (and its '>') before CIPSEND=0 is issued
+    EMPTY_BODY = re.compile(rb"content-length:[ \t]*0+\r\n(?:.*\r\n)*\r\n\Z", re.IGNORECASE)
+    ZERO_SEND_GRACE = 2.0
+    # a POST with "Content-Length: " and no value (.http called without -l): servers answer 400; the
+    # value meant is 0
+    EMPTY_LENGTH = re.compile(rb"(?im)^(content-length:)[ \t]*\r\n")
+
+    def cip_send_zero(self):
+        with self.txlock:        # the receiver blocks here; the server's reply stays queued
+            self.out("OK\r\n> ")
+            dropped = self.drain(self.RUNAWAY_ZERO_SEND)
+            self.log("CIPSEND=0: discarded", dropped, "runaway client bytes")
+            self.out("SEND OK\r\n")
+            self.hold_ipd_until = 0.0
+
+    def cip_send(self, raw):
+        try:
+            size = int(raw.split("=", 1)[1])
+            if size == 0 and self.sock is not None:
+                return self.cip_send_zero()
+            if not 1 <= size <= 2048 or self.sock is None:
+                return self.error()
+        except ValueError:
+            return self.error()
+        self.out("OK\r\n> ")
+        data = self.read_exact(size)
+        if data is None:
+            self.close_tcp(quiet=True)
+            return self.out("SEND FAIL\r\n")
+        # a fast server can answer before sendall returns: SEND OK before any +IPD, each frame whole
+        with self.txlock:
+            sock = self.sock
+            try:
+                if sock is None:
+                    raise OSError("connection closed")
+                fixed = self.EMPTY_LENGTH.sub(rb"\1 0\r\n", data)
+                if fixed != data:
+                    self.log("empty Content-Length header sent as 0")
+                    data = fixed
+                sock.sendall(data)
+            except OSError as exc:
+                self.log("send failed:", exc)
+                self.out("SEND FAIL\r\n")
+                return self.close_tcp(quiet=True)
+            self.log("TCP sent:", len(data), "bytes")
+            self.out("SEND OK\r\n")
+            if self.EMPTY_BODY.search(data):
+                self.hold_ipd_until = time.monotonic() + self.ZERO_SEND_GRACE
+
+    def receive(self, sock):
+        try:
+            while self.running:
+                try:
+                    data = sock.recv(1024)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    data = b""
+                while time.monotonic() < self.hold_ipd_until and self.running:
+                    time.sleep(0.01)  # an empty-body CIPSEND=0 is expected
+                with self.txlock:
+                    if self.sock is not sock:
+                        return  # an old receiver cannot close a new connection
+                    if not data:
+                        self.close_tcp()
+                        return
+                    self.log("TCP received:", len(data), "bytes")
+                    self.out(f"+IPD,{len(data)}:".encode() + data)
+        except OSError:
+            self.close_tcp(quiet=True, expected=sock)
+
+    def close_tcp(self, quiet=False, expected=None):
+        with self.txlock:
+            if expected is not None and self.sock is not expected:
+                return
+            sock, self.sock = self.sock, None
+            if sock:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                sock.close()
+                if not quiet:
+                    self.out("CLOSED\r\n")
+
+    def read_exact(self, size, timeout=30):
+        raise NotImplementedError
+
+    def drain(self, limit, idle=1.0, timeout=30):
+        raise NotImplementedError
+
+    def read_byte(self, timeout):
+        raise NotImplementedError
+
+    def service(self):
+        """command lines until the transport fails or running is cleared"""
+        buf = bytearray()
+        overflow = False
+        while self.running:
+            byte = self.read_byte(0.2)
+            if not byte:
+                continue
+            # echo text only: binary bytes (a runaway memory dump) are never echoed
+            if self.echo and (32 <= byte[0] < 127 or byte in b"\r\n"):
+                self.out(byte)
+            # the whole CR LF is consumed before a CIPSEND payload is read
+            if byte == b"\n":
+                if overflow:
+                    self.error()
+                elif buf:
+                    self.handle_command(buf.decode("ascii", "replace"))
+                buf.clear()
+                overflow = False
+            elif not overflow:
+                buf.extend(byte)
+                if len(buf) > 1024:
+                    buf.clear()
+                    overflow = True
+        if self.transport_error:
+            raise self.transport_error
+
+
+def stats_mon_in(path):
+    """m65io's count of monitor bytes the bridge has taken (stats file, rewritten twice a second)"""
+    try:
+        with open(path) as fh:
+            text = fh.read()
+        for f in text.split():
+            if f.startswith("mon_in="):
+                return int(f[7:])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+class PipeEsp(EspProxy):
+    """the modem on m65io's monitor pipe (a TCP connection; m65io's other clients see the same
+    bytes, so it must be the only one while the Next-compatible core runs)"""
+
+    def __init__(self, conn, stats=None, verbose=False, window=PIPE_WINDOW):
+        super().__init__(self.write_pipe, verbose)
+        self.conn = conn
+        self.stats = stats
+        self.window = window
+        self.rx = bytearray()
+        self.rx_cv = threading.Condition()
+        self.closed = False
+        self.sent = 0
+        self.base = stats_mon_in(stats) if stats else None
+        self.t0 = time.monotonic()
+        threading.Thread(target=self.reader, daemon=True).start()
+
+    def reader(self):
+        try:
+            while self.running:
+                d = self.conn.recv(4096)
+                if not d:
+                    break
+                with self.rx_cv:
+                    self.rx.extend(d)
+                    self.rx_cv.notify_all()
+        except OSError:
+            pass
+        with self.rx_cv:
+            self.closed = True
+            self.rx_cv.notify_all()
+
+    def taken(self):
+        """bytes the bridge has taken since the start: m65io's stats, else the line rate"""
+        if self.base is not None:
+            m = stats_mon_in(self.stats)
+            if m is not None:
+                return m - self.base
+        return int((time.monotonic() - self.t0) * LINE_BPS)
+
+    def write_pipe(self, data):
+        off = 0
+        while off < len(data):
+            room = self.window - (self.sent - self.taken())
+            if room <= 0:
+                if not self.running:
+                    raise OSError("stopped")
+                time.sleep(0.05)
+                continue
+            n = min(room, len(data) - off)
+            self.conn.sendall(data[off:off + n])
+            self.sent += n
+            off += n
+
+    def read_byte(self, timeout):
+        with self.rx_cv:
+            if not self.rx and not self.closed:
+                self.rx_cv.wait(timeout)
+            if self.rx:
+                b = bytes(self.rx[:1])
+                del self.rx[:1]
+                return b
+            if self.closed:
+                self.running = False
+                self.transport_error = OSError("monitor pipe closed")
+            return b""
+
+    def read_exact(self, size, timeout=30):
+        deadline = time.monotonic() + timeout
+        with self.rx_cv:
+            while len(self.rx) < size and not self.closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.rx_cv.wait(min(0.2, remaining))
+            if len(self.rx) < size:
+                return None
+            d = bytes(self.rx[:size])
+            del self.rx[:size]
+            return d
+
+    def drain(self, limit, idle=1.0, timeout=30):
+        """discard up to limit bytes; stop early once the line is idle"""
+        deadline = time.monotonic() + timeout
+        last = time.monotonic()
+        count = 0
+        with self.rx_cv:
+            while count < limit and not self.closed:
+                now = time.monotonic()
+                if now >= deadline or now - last >= idle:
+                    break
+                if self.rx:
+                    n = min(len(self.rx), limit - count)
+                    del self.rx[:n]
+                    count += n
+                    last = time.monotonic()
+                else:
+                    self.rx_cv.wait(0.1)
+        return count
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=4510, help="m65io's monitor pipe")
+    ap.add_argument("--stats", default="/run/m65io.stats", help="m65io's stats file (mon_in)")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    print("m65esp: modem on %s:%d (virtual network %s)" % (args.host, args.port, FAKE_SSID), flush=True)
+    while not stop.is_set():
+        esp = None
+        try:
+            conn = socket.create_connection((args.host, args.port), timeout=5)
+            conn.settimeout(None)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            esp = PipeEsp(conn, args.stats if os.path.exists(args.stats) else None, args.verbose)
+            t = threading.Thread(target=esp.service, daemon=True)
+            t.start()
+            while t.is_alive() and not stop.is_set():
+                t.join(0.5)
+        except OSError as exc:
+            print("m65esp: monitor pipe unavailable: %s; again in 2 s" % exc, flush=True)
+        finally:
+            if esp:
+                esp.running = False
+                esp.close_tcp(quiet=True)
+                try:
+                    esp.conn.close()
+                except OSError:
+                    pass
+        stop.wait(2.0)
+    print("m65esp: stopped", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

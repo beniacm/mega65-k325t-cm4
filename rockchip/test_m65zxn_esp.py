@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""test_m65zxn_esp.py -- m65d's ESP modem life cycle (m65zxn.EspModem), on the PC, with a fake Popen.
+
+  python3 rockchip/test_m65zxn_esp.py [--control nocap|norestart]
+
+Checks: core 6 with STATUS 51 = 0x82 starts m65esp.py with the monitor port and the stats file; the
+same core again does not start a second one; core 6 with 0x80 (no ESP UART), core 1 with 0x82 and an
+invalid byte (0x02) stop / do not start it; a modem that exits while wanted is restarted, not sooner
+than RESTART_S; M65_ZXN_ESP=0 never starts it; stop() terminates by the process object (its pid).
+Controls (each must FAIL): nocap = the STATUS 51 bit is ignored (core 6 alone starts it); norestart =
+poll() never restarts.  Exit 0 = all PASS.
+Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import m65zxn
+
+fails = []
+
+
+def check(ok, what):
+    print("%s  %s" % ("PASS" if ok else "FAIL", what))
+    if not ok:
+        fails.append(what)
+
+
+class FakeProc:
+    n = 0
+
+    def __init__(self, args, **kw):
+        FakeProc.n += 1
+        self.pid = 1000 + FakeProc.n
+        self.args, self.kw = args, kw
+        self.rc = None
+        self.terminated = False
+
+    def poll(self):
+        return self.rc
+
+    def terminate(self):
+        self.terminated = True
+        self.rc = -15
+
+    def kill(self):
+        self.rc = -9
+
+    def wait(self, t=None):
+        return self.rc
+
+
+if "--control" in sys.argv:
+    c = sys.argv[sys.argv.index("--control") + 1]
+    if c == "nocap":
+        def update(self, core, cap):                # STATUS 51 ignored: core 6 alone starts it
+            self.want = self.enabled and core == m65zxn.ZXN_CORE_ID
+            if self.want and not self.running():
+                self.start()
+            elif not self.want and self.proc is not None:
+                self.stop()
+        m65zxn.EspModem.update = update
+    elif c == "norestart":
+        m65zxn.EspModem.poll = lambda self: None
+    else:
+        sys.exit("unknown control " + c)
+
+procs = []
+
+
+class Missing:
+    terminated = False
+    args, kw, rc = [""] * 4, {}, None
+
+
+def P(i):
+    return procs[i] if i < len(procs) else Missing()
+
+
+def popen(args, **kw):
+    p = FakeProc(args, **kw)
+    procs.append(p)
+    return p
+
+
+logs = []
+e = m65zxn.EspModem(4510, "/run/m65io.stats", log=logs.append, popen=popen)
+e.update(6, 0x82)
+check(len(procs) == 1 and P(0).args[-4:] == ["--port", "4510", "--stats", "/run/m65io.stats"]
+      and P(0).args[2].endswith("m65esp.py") and "preexec_fn" in P(0).kw, "core 6 + 0x82: m65esp.py started")
+e.update(6, 0x82)
+check(len(procs) == 1, "the same core again: no second modem")
+e.update(6, 0x80)
+check(P(0).terminated and not e.running(), "core 6 without the ESP UART (0x80): stopped")
+e.update(1, 0x82)
+check(len(procs) == 1, "core 1 with 0x82: not started")
+e.update(6, 0x02)
+check(len(procs) == 1, "an invalid STATUS 51 (0x02): not started")
+e.update(6, 0x82)
+check(len(procs) == 2 and e.running(), "core 6 + 0x82 again: started")
+P(1).rc = 1                                # the modem ended by itself
+e.poll()
+check(len(procs) == 2, "ended: not restarted sooner than RESTART_S")
+e.started_at -= e.RESTART_S + 0.1
+e.poll()
+check(len(procs) == 3 and e.running(), "ended: restarted after RESTART_S")
+e.update(5, 0x80)
+check(P(2).terminated and e.state() == "off", "core change (X16): stopped, state off")
+os.environ["M65_ZXN_ESP"] = "0"
+e2 = m65zxn.EspModem(4510, "/run/m65io.stats", log=logs.append, popen=popen)
+e2.update(6, 0x82)
+check(len(procs) == 3, "M65_ZXN_ESP=0: never started")
+print("ALL PASS (0 failed)" if not fails else "FAILED: %d" % len(fails))
+sys.exit(1 if fails else 0)

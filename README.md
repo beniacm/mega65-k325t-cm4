@@ -281,6 +281,7 @@ Optional on the module: `apt install evtest ethtool xxd wget libdrm-tests`; cc65
 | `cm3/pads.py` | read-only state of the nine BT.656 pads (function, direction, bias); used by `check` |
 | `m65x16.py`, `m65x16card.py`, `x16/x16part.py` | X16 core: bridge mailbox, card file operations, partition tool |
 | `m65zxn.py`, `zxnkeys.py`, `m65zxncard.py` | Next-compatible core: m65d's commands and frames, PS/2 key / mouse / pad translation, card image file operations |
+| `m65esp.py` | Next-compatible core, network builds: the ESP8266 AT modem on m65io's monitor pipe (started by m65d) |
 | `lxshell/` | the Amiga core's menu, run on the module for Linux-menu bitstreams |
 | `m65flash.py` | configuration flash: `id`, `read`, `backup`, `write`, `verify`, `boot` |
 | `m65jtag.py`, `m65cores.py`, `cores.conf.example` | JTAG cores: SRAM loader for the cable on the module's USB port; the core registry (`/root/m65/cores.conf`) |
@@ -763,6 +764,15 @@ is gone after a power cycle.
   keyboard as a PC keyboard (each key with what the core makes of it) or as the Next's own keyboard
   (each key with its PC key); buttons NMI, Drive, Reset, Hard reset, 50/60, Turbo; Files: the card
   image (list, get, copy, delete, new folder).
+- **Network** (bitstreams built with `ZXN_NET_ESP=1`, STATUS 51 b1): the core's ESP UART runs on the
+  bridge's monitor UART (115200 8N1) and m65d keeps `rockchip/m65esp.py`, an ESP8266 AT-command modem,
+  running on m65io's monitor pipe (TCP 4510) while the core runs.  The system's network software
+  (espat driver, `.http`, `.tcpping`, the WiFi set-up program) then reaches the LAN and the internet
+  through the module: joining a network always succeeds and stores nothing, single-connection TCP, no
+  TLS, no baud-rate change (AT+UART_CUR answers ERROR).  `zxn status` shows `esp=on(pid ..)`.
+  `M65_ZXN_ESP=0` in m65d's environment: no modem.  While it runs, nothing else may write to TCP 4510:
+  `m65ctl.py mon` refuses on core 6 (`--force`), m65d's `temps` and the viewer's character-set read
+  skip the monitor.
 - **Limits:** JTAG only (no flash slot); the firmware's core updater cannot run; no module picture
   (Linux) in this bitstream.  Card writes from the module stop the machine (reset held) while they
   run.
@@ -831,7 +841,9 @@ installed by the set-up script).
   m65d before JTAG cores), `scripts/test_m65web_cores.py` (viewer).
 - Next-compatible core: `rockchip/test_m65io_cards.sh` (m65io's card per core id), `rockchip/test_m65zxn.py`
   (m65d + m65input with a fake bridge and keyboard), `rockchip/test_zxnkeys.py`,
-  `rockchip/test_m65zxncard.py`, `scripts/test_m65web_zxn.py` (viewer); each with failing controls.
+  `rockchip/test_m65zxncard.py`, `scripts/test_m65web_zxn.py` (viewer), `rockchip/test_m65esp.py` (the
+  ESP modem against a fake monitor pipe and local TCP servers), `rockchip/test_m65zxn_esp.py` (m65d's
+  modem life cycle); each with failing controls.
 
 ## Power-off
 

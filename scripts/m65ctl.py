@@ -3,7 +3,9 @@
    scripts/m65ctl.py status
    scripts/m65ctl.py type 'PRINT 6*7\n'
    scripts/m65ctl.py key RETURN
-   scripts/m65ctl.py mon 'h'        # raw serial-monitor command, prints the reply
+   scripts/m65ctl.py mon 'h'        # raw serial-monitor command, prints the reply (refused while the
+                                    # Next-compatible core runs: the pipe may carry its ESP UART;
+                                    # mon --force sends anyway)
    scripts/m65ctl.py cores          # the core registry, a JTAG load in progress, the last outcome
    scripts/m65ctl.py core NAME      # a JTAG core: follows the load until it has ended (--nowait: not)
 Host via $M65_HOST (required)."""
@@ -90,7 +92,11 @@ if __name__ == "__main__":
     if not args:
         sys.exit(__doc__)
     if args[0] == "mon":
-        print(mon(" ".join(args[1:])))
+        force = "--force" in args
+        if not force and ctl("zxn status").startswith("ok zxn"):
+            sys.exit("m65ctl: the Next-compatible core runs: the monitor pipe may carry its ESP UART "
+                     "(mon --force to send anyway)")
+        print(mon(" ".join(a for a in args[1:] if a != "--force")))
     elif args == ["cores"]:
         show_cores()
     else:
