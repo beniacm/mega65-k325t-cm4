@@ -14,6 +14,7 @@ Commands (m65d control port; `zxn_command` answers them while core 6 runs, None 
     zxn <special>            nmi drive soft_reset 5060 turbo expbus_on expbus_off kbd_reset (zxnkeys.SPECIAL);
                              hard_reset = reload the running JTAG core (no key for it on this board)
     zxn status               the core's STATUS bytes 60..71, decoded
+    zxn esp on|off           the ESP modem (network builds) on / off
     pckeys <codes>           the held PC keys (Linux key codes, the browser viewer), as PS/2 bytes
     zxncard ...              the card image (m65zxncard.py; m65d dispatches it)
 
@@ -216,6 +217,14 @@ def zxn_command(d, cmd, rest):
             # diagnosis: mailbox DIAG b0 = the official audio path instead of the DC blocker
             ok = z.put(bytes([0x06, int(a[1])]))
             return "ok zxn audio_bypass %s" % a[1] if ok else "err zxn audio_bypass: mailbox full"
+        if a[0] == "esp" and len(a) > 1 and a[1] in ("on", "off"):
+            # the ESP modem on (as at start: M65_ZXN_ESP) or off until `zxn esp on` / an m65d restart
+            esp = getattr(d, "esp", None)
+            if esp is None:
+                return "err zxn esp: no modem in this m65d"
+            esp.enabled = a[1] == "on"
+            esp.update(d.core, d.core_cap)
+            return "ok zxn esp %s" % esp.state()
         if a[0] == "hard_reset":
             # the official board reloads its core from flash; this core has no key for it (F1 has no
             # entry in the default keymap, NMI + 1 needs the membrane): reload the running JTAG core
@@ -226,7 +235,7 @@ def zxn_command(d, cmd, rest):
         if a[0] in zxnkeys.SPECIAL:
             z.queue(zxnkeys.SPECIAL[a[0]], gap=zxnkeys.STEP_S)
             return "ok zxn %s" % a[0]
-        return "err zxn status | hard_reset | audio_bypass 0|1 | " + " | ".join(sorted(zxnkeys.SPECIAL))
+        return "err zxn status | hard_reset | audio_bypass 0|1 | esp on|off | " + " | ".join(sorted(zxnkeys.SPECIAL))
     if cmd in ("type", "typecase"):
         strokes, skipped = zxnkeys.text_strokes(rest.replace("\\n", "\n"))
         z.queue_strokes(strokes)

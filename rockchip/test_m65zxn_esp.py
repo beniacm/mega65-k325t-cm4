@@ -106,9 +106,21 @@ e.poll()
 check(len(procs) == 3 and e.running(), "ended: restarted after RESTART_S")
 e.update(5, 0x80)
 check(P(2).terminated and e.state() == "off", "core change (X16): stopped, state off")
+class D:                                        # `zxn esp off|on` through zxn_command
+    core, core_cap = 6, 0x82
+    zxn = None
+d = D()
+d.esp = m65zxn.EspModem(4510, "/run/m65io.stats", log=logs.append, popen=popen)
+d.esp.update(6, 0x82)
+n0 = len(procs)
+r1 = m65zxn.zxn_command(d, "zxn", "esp off")
+r2 = m65zxn.zxn_command(d, "zxn", "esp on")
+check(r1 == "ok zxn esp off" and P(n0 - 1).terminated and r2.startswith("ok zxn esp on(pid") and len(procs) == n0 + 1,
+      "zxn esp off stops it, zxn esp on starts it again")
+d.esp.update(5, 0x80)
 os.environ["M65_ZXN_ESP"] = "0"
 e2 = m65zxn.EspModem(4510, "/run/m65io.stats", log=logs.append, popen=popen)
 e2.update(6, 0x82)
-check(len(procs) == 3, "M65_ZXN_ESP=0: never started")
+check(len(procs) == n0 + 1, "M65_ZXN_ESP=0: never started")
 print("ALL PASS (0 failed)" if not fails else "FAILED: %d" % len(fails))
 sys.exit(1 if fails else 0)
