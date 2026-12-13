@@ -4,7 +4,8 @@ listener: what the test writes there is what the Next sends) and real local TCP 
 external network.
 
   python3 rockchip/test_m65esp.py [--control nouart|nopace|cronly|nogmr|oldclose|noclose|nomux|noudp|noping|
-                                             noblank|notrace|leaktrace|noserver|nofilter|nostop|nosto|fakeip|noroute|noswitch|nogarbage]
+                                             noblank|notrace|leaktrace|noserver|nofilter|nostop|nosto|fakeip|noroute|noswitch|nogarbage|
+                                             nopassive|nopressure|earlyclose|colonform|nodinfo|norecvlen|renotify]
 
 Checks: queries, reset, SSL / CIPSERVER / transparent mode refused; the rate commands (AT+UART_CUR / _DEF / AT+UART set and
 query, 8N1 only, AT+RST back to the permanent rate) and .espbaud's sequence; a 64 KB binary HTTP reply byte-exact with CR and
@@ -33,7 +34,16 @@ gateway / netmask from the route table; noswitch = --no-server is ignored; nogar
 "AT" make the line an ERROR (test_garbage_before_at).
 Controls: nomux = CIPMUX=1 answers ERROR; noudp = UDP refused;
 noping = AT+PING answers ERROR; noblank = blanks before AT are kept in the line; notrace = nothing is
-written to the trace; leaktrace = the AT+CWJAP line is traced unredacted.  Exit 0 = all PASS.
+written to the trace; leaktrace = the AT+CWJAP line is traced unredacted.
+Passive receive mode (test_passive_*, test_cipdinfo, test_trace_passive, test_getit2_driver_sequence): mode switch and
+AT+RST, one +IPD,<len> notice per read, AT+CIPRECVDATA reads binary-exact in the AT 1.7 form, CLOSED only after the
+buffer is read empty, back-pressure (a server's 1 MB send stalls while nothing is read, the buffer stays at RECV_BUFFER,
+then every byte arrives), both links of CIPMUX=1, UDP datagrams that do not fit dropped, CIPRECVMODE=0 hands the buffer
+out, AT+CIPRECVLEN?, AT+CIPDINFO, the trace, and GetIt II 2.0.0's driver (GetIt2Driver, re-coded from its
+disassembly) fetching 200 KB in passive mode.  Controls: nopassive = AT+CIPRECVMODE=1 answers ERROR (the modem
+before); nopressure = the socket is read whatever the buffer holds; earlyclose = CLOSED at the socket's end, the
+buffer dropped; colonform = the ESP-AT 2.x form +CIPRECVDATA:<n>,; nodinfo = AT+CIPDINFO answers ERROR; norecvlen =
+AT+CIPRECVLEN answers ERROR; renotify = a notice for every received piece.  Exit 0 = all PASS.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
 import os
@@ -49,6 +59,164 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import m65esp
 from m65esp import PipeEsp
+
+
+class GetIt2Driver:
+    """GetIt II 2.0.0's ESP driver, re-coded from its disassembly (GetIt-II.nex, bank 14 at 0x4000, entry
+    0x6000): the commands, the byte-wise multi-pattern matcher (a pattern restarts at its first byte on a
+    mismatch), its time-outs (in units of one 64K-poll loop, `unit` seconds) and the limits on non-matching
+    bytes.  sock = the Next's side of the monitor pipe; pending = bytes read from it but not used yet."""
+
+    OK, ERROR, FAIL, CLOSED = b"OK\r\n", b"ERROR\r\n", b"FAIL\r\n", b"CLOSED\r\n"
+
+    class Result:
+        status = filename = None
+        body = b""
+
+    def __init__(self, sock, pending=None, unit=0.15, chunk=2048, pace=None):
+        self.sock, self.pending, self.unit, self.chunk = sock, bytearray() if pending is None else pending, unit, chunk
+        self.pace = pace                           # bytes/s: a slow reader (the Z80 saving to the card)
+        self.passive = False
+        self.reads, self.log = [], []
+
+    def byte(self, units):
+        if not self.pending:
+            if not select.select([self.sock], [], [], units * self.unit)[0]:
+                raise TimeoutError("driver: no byte in %d units" % units)
+            d = self.sock.recv(65536)
+            if not d:
+                raise TimeoutError("driver: pipe closed")
+            self.pending.extend(d)
+        c = self.pending[0]
+        del self.pending[0]
+        return c
+
+    def wait(self, patterns, units, junk):
+        """the number (1..) of the first pattern completed; 0 after `junk` bytes that complete none"""
+        idx = [0] * len(patterns)
+        while junk:
+            c = self.byte(units)
+            for i, p in enumerate(patterns):
+                if p[idx[i]] == c:
+                    idx[i] += 1
+                    if idx[i] == len(p):
+                        return i + 1
+                else:
+                    idx[i] = 1 if p[0] == c else 0
+            junk -= 1
+        return 0
+
+    def command(self, text, units, patterns=None, junk=1024):
+        self.sock.sendall(text + b"\r\n")
+        r = self.wait(patterns or [self.OK, self.ERROR, self.FAIL, self.CLOSED], units, junk)
+        self.log.append("%s -> %d" % (text.decode(), r))
+        return r
+
+    def digits(self, units, first=None):
+        """up to 5 digits; (value, the byte that ended them)"""
+        value, n = 0, 0
+        c = self.byte(units) if first is None else first
+        while 0x30 <= c <= 0x39 and n < 6:
+            value, n = value * 10 + c - 0x30, n + 1
+            c = self.byte(units)
+        return value, c
+
+    def get(self, host, port, path):
+        """one HTTP GET the way GetIt II makes it; a Result (body = what arrived after the headers)"""
+        res, self.reads = self.Result(), []
+        self.pending.clear()                       # 0x6a42: the UART is emptied before "AT"
+        if self.command(b"AT", 3, [self.OK]) != 1:
+            raise AssertionError("driver: no answer to AT")
+        self.command(b"AT+CIPCLOSE", 3)
+        for c in (b"ATE0", b"AT+CIPMODE=0", b"AT+CIPMUX=0"):
+            if self.command(c, 16) != 1:
+                raise AssertionError("driver: %s failed" % c)
+        self.passive = self.command(b"AT+CIPRECVMODE=1", 16) == 1   # ERROR: active mode
+        self.command(b"AT+CIPDINFO=0", 16)
+        if self.command(b'AT+CIPSTART="TCP","%s",%d' % (host.encode(), port), 78) != 1:
+            raise AssertionError("driver: CIPSTART failed")
+        req = b"GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % (path.encode(), host.encode())
+        if self.command(b"AT+CIPSEND=%d" % len(req), 16, [b">", self.ERROR, self.FAIL, self.CLOSED]) != 1:
+            raise AssertionError("driver: no prompt")
+        self.sock.sendall(req)
+        if self.wait([b"SEND OK\r\n", self.ERROR, self.FAIL, self.CLOSED], 78, 1024) != 1:
+            raise AssertionError("driver: no SEND OK")
+        head, body, length = bytearray(), bytearray(), None
+
+        def consume(n):
+            """n data bytes; True when Content-Length is complete (the rest of the frame is left unread)"""
+            nonlocal length
+            for _ in range(n):
+                c = self.byte(78)
+                if length is None or b"\r\n\r\n" not in head:
+                    head.extend(bytes([c]))
+                    if head.endswith(b"\r\n\r\n"):
+                        lines = bytes(head).split(b"\r\n")
+                        res.status = lines[0].split(b" ")[1]
+                        for line in lines[1:]:
+                            k, _, v = line.partition(b":")
+                            if k.lower() == b"content-length":
+                                length = int(v)
+                            if k.lower() == b"content-disposition" and b"filename=" in v:
+                                res.filename = v.split(b"filename=")[1].strip().strip(b'"')
+                        if length == 0:
+                            return True
+                else:
+                    body.extend(bytes([c]))
+                    if len(body) == length:
+                        return True
+            return False
+
+        closed, done = False, False
+        by_length = False
+        while not done:
+            r = self.wait([b"+IPD,", self.CLOSED, b"SEND FAIL"], 78, 2048)
+            if r in (0, 3):
+                raise AssertionError("driver: receive failed (%d)" % r)
+            if r == 2 and not self.passive:
+                break
+            if r == 1:
+                n, end = self.digits(78)
+                if end == 0x3A:                    # +IPD,<n>:<data> (active mode)
+                    done = by_length = consume(n)
+                    continue
+                if end != 0x0D:                    # 0x2C (CIPDINFO=1) is not used with CIPDINFO=0
+                    continue
+            else:
+                closed = True
+            while not done:                        # 0x6630: passive mode, fetch
+                want = self.chunk if b"\r\n\r\n" in head else 256
+                self.sock.sendall(b"AT+CIPRECVDATA=%d\r\n" % want)
+                r = self.wait([b"+CIPRECVDATA", self.ERROR, self.CLOSED], 16, 1024)
+                while r == 3:
+                    closed = True
+                    r = self.wait([b"+CIPRECVDATA", self.ERROR, self.CLOSED], 16, 1024)
+                if r == 0:
+                    raise AssertionError("driver: no answer to CIPRECVDATA")
+                if r == 2:
+                    if closed:
+                        done = True
+                    break
+                self.byte(78)                      # one byte skipped (',' or ':'), then the digits
+                n, _ = self.digits(78)
+                self.reads.append(n)
+                if n:
+                    done = by_length = consume(n)
+                    if self.pace:
+                        time.sleep(n / self.pace)
+                if self.wait([self.OK], 3, 1024) != 1:
+                    raise AssertionError("driver: no OK after CIPRECVDATA")
+                if done or n >= want:
+                    continue
+                if closed:
+                    done = True
+                break
+        if by_length:                              # 0x673d: Content-Length complete
+            self.command(b"AT+CIPCLOSE", 3, [self.OK, self.ERROR])
+        if self.passive:                           # 0x636a
+            self.command(b"AT+CIPRECVMODE=0", 3)
+        res.body = bytes(body)
+        return res
 
 
 class PipeTests(unittest.TestCase):
@@ -120,8 +288,10 @@ class PipeTests(unittest.TestCase):
         del self.pending[:size]
         return result
 
-    def server(self, handler):
+    def server(self, handler, mss=None):
         server = socket.socket()
+        if mss:     # segments as on a network (loopback's 64 KB MSS keeps a small receive window shut)
+            server.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, mss)
         server.bind(("127.0.0.1", 0))
         server.listen(1)
         server.settimeout(5)
@@ -732,6 +902,341 @@ class PipeTests(unittest.TestCase):
         self.assertFalse(self.thread.is_alive())
         self.assertTrue(self.errors)
 
+    # ---- passive receive mode (AT+CIPRECVMODE=1), AT+CIPRECVDATA / CIPRECVLEN / CIPDINFO ----
+
+    def passive_event(self, timeout=5):
+        """('notice', link, len) / ('data', bytes) / ('line', text) in passive mode; blank lines skipped"""
+        deadline = time.monotonic() + timeout
+        while True:
+            if self.pending.startswith(b"+CIPRECVDATA") and b":" in self.pending:
+                head = self.read_until(b":")
+                m = re.match(rb"\+CIPRECVDATA,(\d+):\Z", head)
+                self.assertTrue(m, head)
+                return ("data", self.read_exact(int(m.group(1))))
+            if b"\r\n" in self.pending and not b"+CIPRECVDATA".startswith(bytes(self.pending[:12])):
+                line = self.read_until(b"\r\n")[:-2]
+                if not line:
+                    continue
+                m = re.match(rb"\+IPD,(?:(\d),)?(\d+)\Z", line)
+                if m:
+                    return ("notice", None if m.group(1) is None else int(m.group(1)), int(m.group(2)))
+                return ("line", line.decode())
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.master], [], [], remaining)[0]:
+                self.fail(f"Timeout waiting for a passive event: {bytes(self.pending[:200])!r}")
+            self.pending.extend(self.master.recv(65536))
+
+    def quiet_for(self, seconds):
+        """everything the modem writes within seconds"""
+        end = time.monotonic() + seconds
+        while True:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return bytes(self.pending)
+            if select.select([self.master], [], [], remaining)[0]:
+                d = self.master.recv(65536)
+                if not d:
+                    return bytes(self.pending)
+                self.pending.extend(d)
+
+    def passive_on(self):
+        self.command(b"AT+CIPRECVMODE=1")
+        self.assertEqual(self.read_until(b"\r\n"), b"OK\r\n")
+
+    def read_link(self, link, size=2048, notices=None, timeout=5):
+        """AT+CIPRECVDATA until the link's CLOSED: (data, reads, ERRORs)"""
+        got, reads = bytearray(), []
+        prefix = b"AT+CIPRECVDATA=" + (b"" if link is None else b"%d," % link)
+        closed = "CLOSED" if link is None else f"{link},CLOSED"
+        while True:
+            self.command(prefix + str(size).encode())
+            event = self.passive_event(timeout)
+            while event[0] == "notice":
+                if notices is not None:
+                    notices.append(event)
+                event = self.passive_event(timeout)
+            if event == ("line", "ERROR"):           # nothing buffered now: wait for a notice or CLOSED
+                event = self.passive_event(timeout)
+                if event == ("line", closed):
+                    return bytes(got), reads
+                self.assertEqual(event[0], "notice", event)
+                if notices is not None:
+                    notices.append(event)
+                continue
+            self.assertEqual(event[0], "data", event)
+            self.assertLessEqual(len(event[1]), size)
+            got.extend(event[1])
+            reads.append(len(event[1]))
+            self.assertEqual(self.passive_event(timeout), ("line", "OK"))
+            end = time.monotonic() + 0.05            # a notice (data left) or CLOSED follows at once
+            while b"\r\n" not in self.pending and time.monotonic() < end:
+                if select.select([self.master], [], [], end - time.monotonic())[0]:
+                    self.pending.extend(self.master.recv(65536))
+            if self.pending.startswith(closed.encode() + b"\r\n"):
+                self.read_until(b"\r\n")
+                return bytes(got), reads
+
+    def test_passive_mode_switch_and_reset(self):
+        for command, expected in [(b"AT+CIPRECVMODE?", b"+CIPRECVMODE:0\r\nOK\r\n"),
+                                  (b"AT+CIPRECVDATA=10", b"ERROR\r\n"),        # active mode
+                                  (b"AT+CIPRECVMODE=1", b"OK\r\n"),
+                                  (b"AT+CIPRECVMODE?", b"+CIPRECVMODE:1\r\nOK\r\n"),
+                                  (b"AT+CIPRECVDATA=10", b"ERROR\r\n"),        # no link, nothing buffered
+                                  (b"AT+CIPRECVDATA=0", b"ERROR\r\n"),
+                                  (b"AT+CIPRECVDATA=1,10", b"ERROR\r\n"),      # the multi form in single mode
+                                  (b"AT+CIPRECVMODE=2", b"ERROR\r\n")]:
+            self.command(command)
+            self.assertEqual(self.read_until(b"\r\n" if expected.count(b"\r\n") == 1 else b"OK\r\n"),
+                             expected, command)
+        self.command(b"AT+RST")
+        self.read_until(b"WIFI GOT IP\r\n")
+        self.command(b"ATE0")
+        self.read_until(b"OK\r\n")
+        self.command(b"AT+CIPRECVMODE?")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"+CIPRECVMODE:0\r\nOK\r\n")
+
+    def test_passive_single_notice_read_close(self):
+        """one notice until a read, reads binary-exact in the AT 1.7 form, CLOSED only after the last byte"""
+        body = os.urandom(10000) + b"\r\nOK\r\n+IPD,5:" + bytes(range(256))
+        sent = threading.Event()
+
+        def handler(connection):
+            connection.recv(100)
+            connection.sendall(body[:1000])
+            time.sleep(0.3)
+            connection.sendall(body[1000:])
+            sent.set()
+        self.passive_on()
+        self.connect(self.server(handler))
+        self.command(b"AT+CIPSEND=3")
+        self.read_until(b"> ")
+        self.send(b"GET")
+        self.assertEqual(self.read_until(b"SEND OK\r\n"), b"SEND OK\r\n")
+        self.assertTrue(sent.wait(5))
+        early = self.quiet_for(0.8)
+        self.assertRegex(early, rb"\A\+IPD,\d+\r\n\Z")       # one notice, no CLOSED, no data
+        first = int(early[5:-2])
+        self.assertTrue(1 <= first <= m65esp.RECV_BUFFER, first)
+        del self.pending[:]
+        self.command(b"AT+CIPRECVLEN?")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"+CIPRECVLEN:%d\r\nOK\r\n" % m65esp.RECV_BUFFER)
+        notices = []
+        got, reads = self.read_link(None, 2048, notices)
+        self.assertEqual(got, body)
+        self.assertEqual(max(reads), 2048)
+        self.assertTrue(notices)                     # data left after a read: a new notice
+        self.command(b"AT+CIPRECVDATA=10")           # closed and read: nothing left
+        self.assertEqual(self.read_until(b"\r\n"), b"ERROR\r\n")
+        self.assertFalse(self.proxy.rbufs)
+        self.assertFalse(self.errors)
+
+    def test_passive_back_pressure(self):
+        """a full buffer is not refilled: the server's 1 MB send stalls until the program reads; nothing lost"""
+        body = os.urandom(1 << 20)
+        done = threading.Event()
+
+        def handler(connection):
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+            connection.settimeout(30)
+            connection.sendall(body)
+            done.set()
+        self.passive_on()
+        self.connect(self.server(handler, mss=1460))
+        self.assertEqual(self.passive_event()[0], "notice")
+        time.sleep(1.5)
+        self.assertFalse(done.is_set(), "the server could send 1 MB while nothing was read")
+        with self.proxy.txlock:
+            held = [len(rb.data) for rb in self.proxy.rbufs.values()]
+        self.assertEqual(held, [m65esp.RECV_BUFFER])
+        del self.pending[:]
+        t0 = time.monotonic()
+        got, reads = self.read_link(None, 2048, timeout=10)
+        self.assertLess(time.monotonic() - t0, 15)    # the window reopens as the program reads
+        self.assertTrue(done.is_set())
+        self.assertEqual(len(got), len(body))
+        self.assertEqual(got, body)
+        self.assertFalse(self.errors)
+
+    def test_passive_mux_two_links(self):
+        bodies = {0: os.urandom(9000), 1: os.urandom(7001)}
+        release = threading.Event()
+
+        def handler_for(link):
+            def handler(connection):
+                connection.recv(100)
+                release.wait(5)          # both links are set up before the data comes
+                connection.sendall(bodies[link])
+            return handler
+        ports = {link: self.server(handler_for(link)) for link in (0, 1)}
+        self.command(b"AT+CIPMUX=1")
+        self.read_until(b"OK\r\n")
+        self.passive_on()
+        for link in (0, 1):
+            self.command(f'AT+CIPSTART={link},"TCP","127.0.0.1",{ports[link]}'.encode())
+            self.assertEqual(self.read_until(b"OK\r\n"), f"{link},CONNECT\r\n\r\nOK\r\n".encode())
+            self.command(f"AT+CIPSEND={link},2".encode())
+            self.read_until(b"> ")
+            self.send(b"go")
+            self.read_until(b"SEND OK\r\n")
+        release.set()
+        seen = set()
+        while seen != {0, 1}:
+            event = self.passive_event()
+            self.assertEqual(event[0], "notice", event)
+            seen.add(event[1])
+        self.quiet_for(0.5)
+        self.assertNotIn(b"CLOSED", self.pending)
+        del self.pending[:]
+        self.command(b"AT+CIPRECVLEN?")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"+CIPRECVLEN:%d,%d,0,0,0\r\nOK\r\n"
+                         % (min(9000, m65esp.RECV_BUFFER), min(7001, m65esp.RECV_BUFFER)))
+        for refused in (b"AT+CIPRECVDATA=2048", b"AT+CIPRECVDATA=7,10", b"AT+CIPRECVDATA=3,10"):
+            self.command(refused)
+            self.assertEqual(self.read_until(b"\r\n"), b"ERROR\r\n", refused)
+        got = {}
+        for link in (1, 0):
+            got[link], _ = self.read_link(link, 1500)
+        self.assertEqual(got, bodies)
+        self.assertFalse(self.errors)
+
+    def test_passive_udp_drops_what_does_not_fit(self):
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(5)
+        self.servers.append(server)
+        grams = [os.urandom(2000), os.urandom(2000), os.urandom(2000), os.urandom(500)]
+
+        def answer():
+            try:
+                _, peer = server.recvfrom(100)
+                for g in grams:
+                    server.sendto(g, peer)
+                    time.sleep(0.05)
+            except OSError as exc:
+                self.errors.append(exc)
+        t = threading.Thread(target=answer, daemon=True)
+        self.threads.append(t)
+        t.start()
+        self.passive_on()
+        self.command(f'AT+CIPSTART="UDP","127.0.0.1",{server.getsockname()[1]}'.encode())
+        self.assertEqual(self.read_until(b"OK\r\n"), b"CONNECT\r\nOK\r\n")
+        self.command(b"AT+CIPSEND=1")
+        self.read_until(b"> ")
+        self.send(b"?")
+        self.read_until(b"SEND OK\r\n")
+        t.join(3)
+        self.assertEqual(self.passive_event(), ("notice", None, 2000))
+        self.command(b"AT+CIPRECVLEN?")      # 2000 + 2000 + 500: the third datagram did not fit (5760)
+        self.assertEqual(self.read_until(b"OK\r\n"), b"+CIPRECVLEN:4500\r\nOK\r\n")
+        self.command(b"AT+CIPRECVDATA=8000")
+        self.assertEqual(self.passive_event(), ("data", grams[0] + grams[1] + grams[3]))
+        self.assertEqual(self.passive_event(), ("line", "OK"))
+        self.command(b"AT+CIPCLOSE")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"CLOSED\r\nOK\r\n")
+
+    def test_passive_off_delivers_the_buffer(self):
+        body = os.urandom(3000)
+        later = threading.Event()
+
+        def handler(connection):
+            connection.sendall(body)
+            later.wait(5)
+            connection.sendall(b"after")
+            connection.recv(10)
+        self.passive_on()
+        self.connect(self.server(handler))
+        self.assertEqual(self.passive_event(timeout=5)[0], "notice")
+        self.quiet_for(0.3)
+        del self.pending[:]
+        self.command(b"AT+CIPRECVMODE=0")
+        self.assertEqual(self.read_event(), ("ipd", None, body))
+        self.assertEqual(self.read_event(), ("line", "OK"))
+        later.set()
+        self.assertEqual(self.read_event(), ("ipd", None, b"after"))
+        self.command(b"AT+CIPCLOSE")
+        self.read_until(b"OK\r\n")
+
+    def test_cipdinfo(self):
+        def handler(connection):
+            connection.sendall(b"hello")
+            connection.recv(10)
+        for command, expected in [(b"AT+CIPDINFO?", b"+CIPDINFO:0\r\nOK\r\n"), (b"AT+CIPDINFO=2", b"ERROR\r\n"),
+                                  (b"AT+CIPDINFO=1", b"OK\r\n"), (b"AT+CIPDINFO?", b"+CIPDINFO:1\r\nOK\r\n")]:
+            self.command(command)
+            self.assertEqual(self.read_until(b"OK\r\n" if expected.endswith(b"OK\r\n") else b"\r\n"), expected)
+        port = self.server(handler)
+        self.connect(port)
+        self.assertEqual(self.read_until(b"hello"), b"+IPD,5,127.0.0.1,%d:hello" % port)
+        self.command(b"AT+CIPCLOSE")
+        self.read_until(b"OK\r\n")
+        self.command(b"AT+CIPMUX=1")
+        self.read_until(b"OK\r\n")
+        port = self.server(handler)
+        self.command(f'AT+CIPSTART=2,"TCP","127.0.0.1",{port}'.encode())
+        self.read_until(b"OK\r\n")
+        self.assertEqual(self.read_until(b"hello"), b"+IPD,2,5,127.0.0.1,%d:hello" % port)
+        self.command(b"AT+CIPCLOSE=2")
+        self.read_until(b"OK\r\n")
+        self.command(b"AT+CIPDINFO=0")
+        self.read_until(b"OK\r\n")
+        port = self.server(handler)
+        self.command(f'AT+CIPSTART=2,"TCP","127.0.0.1",{port}'.encode())
+        self.read_until(b"OK\r\n")
+        self.assertEqual(self.read_until(b"hello"), b"+IPD,2,5:hello")
+
+    def test_trace_passive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "trace")
+            self.proxy.trace = m65esp.Trace(path)
+
+            def handler(connection):
+                connection.sendall(bytes(range(100)))
+            self.passive_on()
+            self.connect(self.server(handler))
+            self.assertEqual(self.passive_event(), ("notice", None, 100))
+            got, _ = self.read_link(None, 256)
+            self.assertEqual(got, bytes(range(100)))
+            time.sleep(0.1)
+            self.proxy.trace.fh.close()
+            with open(path) as fh:
+                text = fh.read()
+        self.assertIn("N> AT+CIPRECVMODE=1", text)
+        self.assertIn("M< +IPD,100\\r\\n", text)
+        self.assertIn("N> AT+CIPRECVDATA=256", text)
+        self.assertIn("M< +CIPRECVDATA,100: 100 bytes: " + bytes(range(64)).hex() + "\n", text)
+
+    def test_getit2_driver_sequence(self):
+        """GetIt II 2.0.0's own ESP driver (GetIt2Driver) fetches a 200 KB binary body in passive mode"""
+        body = os.urandom(200_000)
+        requests = []
+
+        def handler(connection):
+            req = bytearray()
+            while b"\r\n\r\n" not in req:
+                req.extend(connection.recv(4096))
+            requests.append(bytes(req))
+            connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: %d\r\n"
+                               b'Content-Disposition: attachment; filename="item.zip"\r\n'
+                               b"Connection: close\r\n\r\n" % len(body) + body)
+            connection.settimeout(10)
+            try:
+                connection.recv(10)      # the client closes after Content-Length bytes
+            except OSError:
+                pass
+        port = self.server(handler)
+        drv = GetIt2Driver(self.master, self.pending, unit=0.05)
+        result = drv.get("127.0.0.1", port, "/nx/033991/")
+        self.assertTrue(drv.passive, drv.log[-20:])
+        self.assertEqual(result.status, b"200")
+        self.assertEqual(result.filename, b"item.zip")
+        self.assertEqual(len(result.body), len(body))
+        self.assertEqual(result.body, body)
+        self.assertIn(256, drv.reads)
+        self.assertIn(2048, drv.reads)
+        self.assertEqual(requests, [b"GET /nx/033991/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"])
+        self.assertEqual(drv.log[-2:], ["AT+CIPCLOSE -> 1", "AT+CIPRECVMODE=0 -> 1"])
+        self.assertFalse(self.errors)
+
 
 class PacingTest(unittest.TestCase):
     def test_window(self):
@@ -873,6 +1378,24 @@ if __name__ == "__main__":
             PipeEsp.handle_command = leak
         elif c == "oldclose":
             control_oldclose()
+        elif c == "nopassive":
+            _hc4 = PipeEsp.handle_command
+            PipeEsp.handle_command = lambda self, line: (self.error() if line.strip().upper() == "AT+CIPRECVMODE=1"
+                                                         else _hc4(self, line))
+        elif c == "nopressure":
+            PipeEsp.passive_room = lambda self, sock: (self.rbufs.setdefault(sock, m65esp.RecvBuffer()), 1024)[1]
+        elif c == "earlyclose":
+            PipeEsp.passive_eof = lambda self, sock: (self.rbufs.pop(sock, None), False)[1]
+        elif c == "colonform":
+            PipeEsp.RECVDATA_HEAD = "+CIPRECVDATA:%d,"
+        elif c == "nodinfo":
+            _hc5 = PipeEsp.handle_command
+            PipeEsp.handle_command = lambda self, line: (self.error() if line.strip().upper().startswith("AT+CIPDINFO")
+                                                         else _hc5(self, line))
+        elif c == "norecvlen":
+            PipeEsp.recv_len = lambda self: self.error()
+        elif c == "renotify":
+            PipeEsp.ONE_NOTICE = False
         elif c == "noclose":
             def read_byte(self, timeout):
                 with self.rx_cv:

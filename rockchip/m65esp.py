@@ -30,6 +30,17 @@ m65d starts it while such a core runs and stops it on a core change (M65_ZXN_ESP
     the module's LAN address (the program shows it as its URL); --no-server (M65_ZXN_ESP_SERVER=0):
     CIPSERVER answers ERROR and the addresses are the documentation ones.  The listener's state is in
     SERVER_STATE (RAM) for m65d's `zxn status`.
+  * passive receive mode (AT+CIPRECVMODE=1, as the ESP-AT firmware; GetIt II asks for it): each link's data
+    waits in a buffer of RECV_BUFFER bytes (the firmware's TCP window) and the program fetches it with
+    AT+CIPRECVDATA=[<id>,]<len> -> +CIPRECVDATA,<n>:<data> CR LF OK (the AT 1.7 form, n = min(len, buffered));
+    one notice +IPD,<len> / +IPD,<id>,<len> (len = bytes buffered) until the next read, again after a read
+    that leaves data; a full buffer is not refilled: the socket is not read (its kernel buffer is lowered to
+    PASSIVE_RCVBUF), so TCP holds the server back and nothing is lost (UDP: a datagram that does not fit is
+    dropped, as on the ESP); a link the server closed stays readable, its CLOSED comes after the read that
+    empties the buffer; nothing buffered (or active mode) -> ERROR; AT+CIPRECVLEN? reports the buffered bytes;
+    AT+CIPRECVMODE=0 hands what is buffered out as +IPD frames; AT+RST returns to active mode
+  * AT+CIPDINFO=1: the active +IPD frames carry the peer: +IPD,[<id>,]<len>,<ip>,<port>:<data> (=0, the default,
+    and AT+RST: without)
   * TLS (SSL) and transparent mode answer ERROR
   * blanks before "AT" are skipped (a client flushes a stuck CIPSEND with 2 KB of spaces, then "AT"), and
     so are bytes in front of the printable tail that holds "AT" (sent at a rate the bridge did not have)
@@ -100,6 +111,8 @@ TRACE_FILE = "/dev/shm/m65esp.trace"
 TRACE_FLAG = "/dev/shm/m65esp.trace.on"   # exists when a modem starts: trace to TRACE_FILE
 TRACE_LIMIT = 16 << 20           # bytes of trace per modem start
 TRACE_HEX = 64                   # payload bytes shown in hex
+RECV_BUFFER = 5760               # passive mode: bytes buffered per link (the ESP8266 firmware's socket window)
+PASSIVE_RCVBUF = 32768           # passive mode: SO_RCVBUF of a link's socket (the kernel holds about twice that)
 
 
 class Trace:
@@ -126,14 +139,27 @@ class Trace:
 
     @staticmethod
     def show(data):
-        """modem output: text with CR / LF visible; +IPD frames as header, length and hex"""
-        if data.startswith(b"+IPD,") and b":" in data[:24]:
+        """modem output: text with CR / LF visible; +IPD / +CIPRECVDATA frames as header, length and hex"""
+        if data.startswith((b"+IPD,", b"+CIPRECVDATA")) and b":" in data[:48]:
             head, _, body = data.partition(b":")
             return "%s: %d bytes: %s" % (head.decode("ascii", "replace"), len(body), body[:TRACE_HEX].hex())
         return data.decode("ascii", "backslashreplace").replace("\r", "\\r").replace("\n", "\\n")
 
     def payload(self, data):
         self.line("N>", "payload %d bytes: %s" % (len(data), data[:TRACE_HEX].hex()))
+
+
+class RecvBuffer:
+    """passive receive mode: what one link has received and the program has not read yet"""
+
+    def __init__(self):
+        self.data = bytearray()
+        self.notified = False    # a +IPD notice is out and no AT+CIPRECVDATA has followed it
+        self.eof = False         # the peer has closed: CLOSED once the buffer is read empty
+        self.room = threading.Event()
+        self.room.set()
+        self.limited = False     # the socket's SO_RCVBUF is lowered
+        self.peak = 0            # most bytes held at once
 
 
 def allowed_peer(addr):
@@ -226,6 +252,9 @@ class EspProxy:
         self.state_file = SERVER_STATE
         self.baud = 115200         # AT+UART_CUR (what the queries report; the bridge follows the Next)
         self.baud_def = 115200     # AT+UART_DEF / AT+UART: the rate after AT+RST
+        self.passive = False       # AT+CIPRECVMODE=1
+        self.dinfo = False         # AT+CIPDINFO=1
+        self.rbufs = {}            # socket -> RecvBuffer (passive mode)
 
     def out(self, data, traced=True):
         if isinstance(data, str):
@@ -295,6 +324,8 @@ class EspProxy:
             self.stop_server()
             self.close_links(quiet=True)
             self.mux = False
+            self.passive = self.dinfo = False
+            self.rbufs.clear()
             if cmd == "+RESTORE":
                 self.baud_def = 115200
             self.baud = self.baud_def
@@ -398,9 +429,22 @@ class EspProxy:
             return self.reply(f'+CIPDNS:1,"{FAKE_GW}"\r\n')
         if cmd.startswith("+PING="):
             return self.ping(raw)
-        if cmd in ("+CIPMODE?", "+CIPRECVMODE?"):
-            return self.reply(cmd[:-1] + ":0\r\n")
-        if cmd in ("+CIPMODE=0", "+CIPRECVMODE=0", "+SLEEP=0", "+CWAUTOCONN=1"):
+        if cmd == "+CIPMODE?":
+            return self.reply("+CIPMODE:0\r\n")
+        if cmd == "+CIPRECVMODE?":
+            return self.reply("+CIPRECVMODE:%d\r\n" % self.passive)
+        if cmd in ("+CIPRECVMODE=0", "+CIPRECVMODE=1"):
+            return self.recv_mode(cmd[-1] == "1")
+        if cmd.startswith("+CIPRECVDATA="):
+            return self.recv_data(raw)
+        if cmd == "+CIPRECVLEN?":
+            return self.recv_len()
+        if cmd == "+CIPDINFO?":
+            return self.reply("+CIPDINFO:%d\r\n" % self.dinfo)
+        if cmd in ("+CIPDINFO=0", "+CIPDINFO=1"):
+            self.dinfo = cmd[-1] == "1"
+            return self.ok()
+        if cmd in ("+CIPMODE=0", "+SLEEP=0", "+CWAUTOCONN=1"):
             return self.ok()
         # station configuration: the module owns the real addressing and DNS
         if cmd.startswith(("+CWDHCP=", "+CIPSTA=", "+CIPDNS=", "+CWLAPOPT=")):
@@ -544,6 +588,138 @@ class EspProxy:
         finally:
             sock.close()
 
+    # ---- passive receive mode (AT+CIPRECVMODE=1), AT+CIPDINFO ----
+
+    RECVDATA_HEAD = "+CIPRECVDATA,%d:"   # the AT 1.7 form (ESP-AT 2.x: "+CIPRECVDATA:%d,")
+    ONE_NOTICE = True                    # one +IPD notice until the next read (the firmware's rule)
+
+    def ipd_head(self, link, size, sock):
+        """an active-mode +IPD header: +IPD,[<id>,]<len>[,<ip>,<port>]:"""
+        peer = ""
+        if self.dinfo:
+            try:
+                addr = sock.getpeername()
+            except OSError:
+                addr = None
+            if not isinstance(addr, tuple):      # the library's local pair: the host asked for
+                addr = (self.host, self.port) if link is None else self.links.get(link, (0, "0.0.0.0", 0))[1:3]
+            peer = f",{addr[0]},{addr[1]}"
+        return (f"+IPD,{size}{peer}:" if link is None else f"+IPD,{link},{size}{peer}:").encode()
+
+    def notice(self, link, rb, send=True):
+        rb.notified = True
+        text = (f"+IPD,{len(rb.data)}\r\n" if link is None else f"+IPD,{link},{len(rb.data)}\r\n").encode()
+        if send:
+            self.out(text)
+        return text
+
+    def passive_room(self, sock):
+        """how many bytes the receiver may read now; 0 after waiting up to 0.5 s for a read to make room"""
+        with self.txlock:
+            rb = self.rbufs.setdefault(sock, RecvBuffer())
+            if not rb.limited:
+                rb.limited = True
+                try:   # a small kernel buffer: the TCP window closes soon after ours is full
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, PASSIVE_RCVBUF)
+                except OSError:
+                    pass
+            room = RECV_BUFFER - len(rb.data)
+            if room <= 0:
+                rb.room.clear()
+        if room <= 0:
+            rb.room.wait(0.5)
+            return 0
+        return min(room, 1024)
+
+    def passive_put(self, sock, link, data, udp=False):
+        """received data into the link's buffer (under txlock); a notice unless one is still unread"""
+        rb = self.rbufs.setdefault(sock, RecvBuffer())
+        if udp and len(rb.data) + len(data) > RECV_BUFFER:
+            self.log("passive: UDP datagram of", len(data), "bytes dropped (buffer full)")
+            return
+        rb.data.extend(data)
+        rb.peak = max(rb.peak, len(rb.data))
+        if not rb.notified or not self.ONE_NOTICE:
+            self.notice(link, rb)
+
+    def passive_eof(self, sock):
+        """the peer closed (under txlock): True when data is still buffered (the link stays readable)"""
+        rb = self.rbufs.get(sock)
+        if rb is None or not rb.data:
+            return False
+        rb.eof = True
+        self.log("passive: peer closed,", len(rb.data), "bytes still buffered")
+        return True
+
+    def drop_buffer(self, sock):
+        rb = self.rbufs.pop(sock, None)
+        if rb is not None:
+            rb.room.set()            # a waiting receiver looks again (and finds its link gone)
+
+    def link_socket(self, link):
+        return self.sock if link is None else self.links.get(link, (None,))[0]
+
+    def recv_mode(self, passive):
+        """AT+CIPRECVMODE=0/1; =0 hands what is buffered out as active +IPD frames"""
+        with self.txlock:
+            self.passive = passive
+            if not passive:
+                links = [(None, self.sock)] + [(k, v[0]) for k, v in sorted(self.links.items())]
+                for link, sock in links:
+                    rb = self.rbufs.pop(sock, None) if sock is not None else None
+                    if rb is None:
+                        continue
+                    rb.room.set()
+                    if rb.data:
+                        self.out(self.ipd_head(link, len(rb.data), sock) + bytes(rb.data))
+                    if rb.eof:
+                        self.close_tcp() if link is None else self.close_link(link)
+            self.log("receive mode:", "passive" if passive else "active")
+            return self.ok()
+
+    def recv_data(self, raw):
+        """AT+CIPRECVDATA=<len> / =<id>,<len> (CIPMUX=1)"""
+        try:
+            parts = raw.split("=", 1)[1].split(",")
+            if len(parts) != (2 if self.mux else 1):
+                return self.error()
+            link = self.link_id(parts[0]) if self.mux else None
+            size = int(parts[-1])
+        except ValueError:
+            return self.error()
+        if not self.passive or not 1 <= size <= 0x7FFFFFFF:
+            return self.error()
+        with self.txlock:
+            sock = self.link_socket(link)
+            rb = self.rbufs.get(sock) if sock is not None else None
+            if rb is None or not rb.data:
+                return self.error()
+            chunk = bytes(rb.data[:size])
+            del rb.data[:size]
+            rb.room.set()
+            parts = [(self.RECVDATA_HEAD % len(chunk)).encode() + chunk, b"\r\nOK\r\n"]
+            if rb.data:                    # data left: say so (a reader that waits for notices goes on)
+                parts.append(self.notice(link, rb, send=False))
+            if self.trace:
+                for part in parts:
+                    self.trace.line("M<", Trace.show(part))
+            self.out(b"".join(parts), traced=False)   # one write: no small segment held back by Nagle
+            if not rb.data:
+                rb.notified = False
+                if rb.eof:
+                    self.close_tcp() if link is None else self.close_link(link)
+
+    def recv_len(self):
+        """AT+CIPRECVLEN?: bytes buffered (CIPMUX=1: for links 0-4)"""
+        with self.txlock:
+            def size(link):
+                sock = self.link_socket(link)
+                rb = self.rbufs.get(sock) if sock is not None else None
+                return len(rb.data) if rb else 0
+            if self.mux:
+                return self.reply("+CIPRECVLEN:%s\r\n" % ",".join(str(size(i)) for i in range(MUX_LINKS)))
+            return self.reply("+CIPRECVLEN:%d\r\n" % size(None))
+
     # ---- multi-connection mode (AT+CIPMUX=1) ----
 
     def link_id(self, text):
@@ -645,8 +821,15 @@ class EspProxy:
     def mux_receive(self, link, sock, udp):
         try:
             while self.running:
+                size = 2048 if udp else 1024
+                if self.passive and not udp:
+                    if self.links.get(link, (None,))[0] is not sock:
+                        return
+                    size = self.passive_room(sock)
+                    if not size:
+                        continue      # the buffer is full: the socket is not read (TCP holds the server)
                 try:
-                    data = sock.recv(2048 if udp else 1024)
+                    data = sock.recv(size)
                 except socket.timeout:
                     continue
                 except OSError:
@@ -661,10 +844,14 @@ class EspProxy:
                     if self.links.get(link, (None,))[0] is not sock:
                         return    # closed or replaced: an old receiver never touches a new link
                     if not data:
-                        self.close_link(link)
-                        return
+                        if not self.passive_eof(sock):
+                            self.close_link(link)
+                        return    # with data buffered: CLOSED after the read that empties it
                     self.activity[link] = time.monotonic()
-                    self.out(f"+IPD,{link},{len(data)}:".encode() + data)
+                    if self.passive:
+                        self.passive_put(sock, link, data, udp)
+                        continue
+                    self.out(self.ipd_head(link, len(data), sock) + data)
         except OSError:
             with self.txlock:
                 if self.links.get(link, (None,))[0] is sock:
@@ -675,6 +862,7 @@ class EspProxy:
             entry = self.links.pop(link, None)
             if entry is None:
                 return
+            self.drop_buffer(entry[0])
             if link in self.served:
                 self.served.discard(link)
                 self.write_state()
@@ -903,8 +1091,15 @@ class EspProxy:
     def receive(self, sock, udp=False):
         try:
             while self.running:
+                size = 2048 if udp else 1024
+                if self.passive and not udp:
+                    if self.sock is not sock:
+                        return
+                    size = self.passive_room(sock)
+                    if not size:
+                        continue      # the buffer is full: the socket is not read (TCP holds the server)
                 try:
-                    data = sock.recv(2048 if udp else 1024)
+                    data = sock.recv(size)
                 except socket.timeout:
                     continue
                 except OSError:
@@ -926,10 +1121,14 @@ class EspProxy:
                         if self.sock is not sock:
                             return  # an old receiver cannot close a new connection
                         if not data:
-                            self.close_tcp()
-                            return
+                            if not self.passive_eof(sock):
+                                self.close_tcp()
+                            return  # with data buffered: CLOSED after the read that empties it
                         self.log("TCP received:", len(data), "bytes")
-                        self.out(f"+IPD,{len(data)}:".encode() + data)
+                        if self.passive:
+                            self.passive_put(sock, None, data, udp)
+                        else:
+                            self.out(self.ipd_head(None, len(data), sock) + data)
                         break
         except OSError:
             self.close_tcp(quiet=True, expected=sock)
@@ -940,6 +1139,7 @@ class EspProxy:
                 return
             sock, self.sock = self.sock, None
             if sock:
+                self.drop_buffer(sock)
                 try:
                     sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
