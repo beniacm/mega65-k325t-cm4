@@ -21,6 +21,7 @@ Gamepad: first pad -> joystick port 2 (most C64 games), second pad -> port 1; a 
     Start = SPACE, Select = RETURN, Mode/Home = RUN/STOP.
 System keys (never passed to the core), Ctrl + Alt + ...:
     Del = reset the core     F1 = MEGA65     F2 = the slot 1 core (C64 or Amiga)     F12 = toggle
+    F3 .. F8 = the JTAG cores marked @main in cores.conf, in file order (m65d; no such core: nothing)
     J = swap joystick ports 1 <-> 2 (pads and mouse)
     Insert = HDMI picture + keyboard: Linux (the Rockchip's own display, linux_fb) <-> MEGA65
     End = shut the Rockchip down safely; the MEGA65 screen says when it is safe to switch off
@@ -271,7 +272,10 @@ CTRL_KEYS, ALT_KEYS = {29, 97}, {56, 100}
 SYSTEM_KEYS = {111: "reset", 59: "core mega65", 60: "core slot1", 88: "core toggle",  # Del F1 F2 F12
                36: "joyswap", 107: "poweroff",                                     # J (local), End
                110: "view toggle",                                                  # Insert
-               37: "kbdmap"}                                                        # K: key map on HDMI
+               37: "kbdmap",                                                        # K: key map on HDMI
+               # F3 .. F8: the n-th JTAG core marked @main in cores.conf (m65d resolves it at the press)
+               61: "jtagmain 1", 62: "jtagmain 2", 63: "jtagmain 3", 64: "jtagmain 4", 65: "jtagmain 5",
+               66: "jtagmain 6"}
 # (The view hotkey is not an F key: with the keyboard released to Linux, Ctrl+Alt+Fn also
 #  switches the Linux console's virtual terminals.)
 # With the keyboard released to Linux only these stay MEGA65 hotkeys (Linux sees every key too:

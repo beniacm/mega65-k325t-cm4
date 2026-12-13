@@ -145,3 +145,7 @@ class Registry:
 
     def jtag_cores(self):
         return [c for c in self.refresh() if c.jtag]
+
+    def main_jtag(self):
+        """the JTAG cores marked @main, in file order (Ctrl+Alt+F3, F4, ... at the module's keyboard)"""
+        return [c for c in self.refresh() if c.jtag and c.main]

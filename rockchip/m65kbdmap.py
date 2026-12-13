@@ -168,7 +168,7 @@ def pc_key(code):
 ACTION_TEXT = {"reset": "reset the core", "core mega65": "MEGA65 core", "core slot1": "slot 1 core ({slot1})",
                "core toggle": "MEGA65 <-> slot 1 core", "joyswap": "swap joystick ports 1 <-> 2",
                "poweroff": "power off safely", "view toggle": "Linux <-> MEGA65 picture",
-               "kbdmap": "this keyboard map on / off"}
+               "kbdmap": "this keyboard map on / off", "jtagmain 1": "JTAG cores marked @main (cores.conf order)"}
 # the module with its own HDMI port (--hdmi own): Linux is on that screen, the hotkey moves the keyboard
 ACTION_TEXT_OWN = {"view toggle": "keyboard: Linux <-> core"}
 # Core behaviour the daemon does not decide (static, keep short)
@@ -801,8 +801,14 @@ def draw_hotkeys(cv, info, d, slot1, x0, y, width):
     cv.text(x0, y, "Hold Ctrl+Alt and press:", WHITE, "b7")
     y += fh("b7") + 3
     hk = []
+    jm = [h for h in d["hotkeys"] if h["action"].startswith("jtagmain ")]
     for h in d["hotkeys"]:
         label = pc_key(h["code"])[0]
+        if h["action"].startswith("jtagmain "):     # F3..F8: one line for the group
+            if h is not jm[0]:
+                continue
+            label = "%s-%s" % (label, pc_key(jm[-1]["code"])[0])
+            h = dict(h, fired=all(j["fired"] for j in jm))
         text = (d.get("own_hdmi") and ACTION_TEXT_OWN.get(h["action"])
                 or ACTION_TEXT_CORE.get(d["core"], {}).get(h["action"]) or ACTION_TEXT.get(h["action"], h["action"]))
         text = text.format(slot1={"c64": "C64", "amiga": "Amiga", "x16": "X16"}.get(slot1, slot1))
@@ -1236,7 +1242,8 @@ def render_x16(d, slot1="x16", rom=None, view="pc", order=None):
         notes.append("Keyboard joystick 0: " + ", ".join(parts))
     # the notes are in the order of importance: the last ones go when the hotkeys need the room
     lines = [wrap(t.split(" "), x1 - x0, "b6") for t in notes]
-    need = fh("b7") + 3 + ((len(d["hotkeys"]) + 1) // 2) * 16 + 4 + (fh("b6") + 1) * 1 + 4
+    nhot = len([h for h in d["hotkeys"] if h["action"] in ("jtagmain 1",) or not h["action"].startswith("jtagmain ")])
+    need = fh("b7") + 3 + ((nhot + 1) // 2) * 16 + 4 + (fh("b6") + 1) * 1 + 4
     while lines and y + sum(len(ls) for ls in lines) * (fh("b6") + 1) + need > ybot:
         info.setdefault("notes_dropped", []).append(" ".join(lines.pop()))
     for ls in lines:

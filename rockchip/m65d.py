@@ -1306,6 +1306,14 @@ class Daemon:
             print("m65d: core switch via the MEGA65: %s, retrying" % e, flush=True)
 
     def system_action(self, act):
+        if act.startswith("jtagmain "):         # Ctrl+Alt+F3..F8: the n-th @main JTAG core (cores.conf)
+            n = int(act.split()[1])
+            mains = self.registry().main_jtag()
+            if n > len(mains):
+                print("m65d: hotkey Ctrl+Alt+F%d: no JTAG core marked @main for it in cores.conf" % (n + 2),
+                      flush=True)
+                return
+            act = "core " + mains[n - 1].name   # then as `core NAME` (queued during a load / switch)
         if act in ("kbdmap", "kbdmap off"):     # Ctrl+Alt+K / the key that closes the map
             r = self.kbdmap("toggle" if act == "kbdmap" else "off")
             print("m65d: " + r, flush=True)

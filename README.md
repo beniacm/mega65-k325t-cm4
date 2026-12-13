@@ -353,13 +353,15 @@ Hotkeys (Ctrl+Alt+key; not passed to the core):
 | keys | `m65ctl` | |
 |---|---|---|
 | Ctrl+Alt+F1 / F2 / F12 | `core mega65` / `core slot1` / `core toggle` | switch cores |
+| Ctrl+Alt+F3 … F8 | `core NAME` | start a JTAG core (reloads it when it runs) |
 | Ctrl+Alt+Del | `reset` | reset the running core |
 | Ctrl+Alt+Insert | `view toggle` | keyboard and mouse: Linux ⇄ the core (FPGA-picture mode: the picture too) |
 | Ctrl+Alt+K | `kbdmap toggle` | keyboard map on the Linux screen: one picture, the other, off |
 | Ctrl+Alt+J | `joyswap` | swap joystick ports |
 | Ctrl+Alt+End | `poweroff` | safe power-off |
 
-After a hotkey, CTRL and ALT stay out of the matrix until both are released.  Cursor up/left reach
+Ctrl+Alt+F3, F4, … F8 are the JTAG cores marked `@main` in `cores.conf`, in file order; a key without
+such a core does nothing.  After a hotkey, CTRL and ALT stay out of the matrix until both are released.  Cursor up/left reach
 the MEGA65 both as its dedicated keys and as RIGHT SHIFT + DOWN/RIGHT in the matrix.  On the Amiga
 core the map follows the menu's keyboard mode; on the X16 core the keys go to the core as PC key
 numbers.

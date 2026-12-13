@@ -8,6 +8,9 @@
                                     # mon --force sends anyway)
    scripts/m65ctl.py cores          # the core registry, a JTAG load in progress, the last outcome
    scripts/m65ctl.py core NAME      # a JTAG core: follows the load until it has ended (--nowait: not)
+                                    # USB keyboard at the module: Ctrl+Alt+F1 / F2 / F12 = core mega65 /
+                                    # slot1 / toggle, Ctrl+Alt+F3 .. F8 = core NAME of the JTAG cores
+                                    # marked @main in cores.conf, in file order
 Host via $M65_HOST (required)."""
 import json, os, socket, sys, time
 HOST = os.environ.get("M65_HOST") or sys.exit("set M65_HOST=<module> (the Linux module's address)")
