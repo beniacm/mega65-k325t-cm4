@@ -8,16 +8,27 @@ program is the modem on the other end: the Next's network software (the espat dr
 m65d starts it while such a core runs and stops it on a core change (M65_ZXN_ESP=0: never).
 
   * WiFi is faked: a join always succeeds, nothing is stored, the password is never logged
-  * single-connection TCP only (AT+CIPMUX=0), CIPSEND payloads are binary-safe, data from the server
-    comes as +IPD,<n>:<data>; UDP, CIPMUX=1 and transparent mode answer ERROR
+  * single-connection TCP (AT+CIPMUX=0, the default after a reset): CIPSEND payloads are binary-safe,
+    data from the server comes as +IPD,<n>:<data>
+  * multi-connection TCP (AT+CIPMUX=1, as the ESP AT firmware 1.7): link ids 0-4,
+    AT+CIPSTART=<id>,"TCP","host",port[,keepalive] -> <id>,CONNECT / ALREADY CONNECTED / DNS Fail,
+    AT+CIPSEND=<id>,<n> (1..2048) -> OK > ... Recv <n> bytes SEND OK, AT+CIPCLOSE=<id> (5 = all),
+    data as +IPD,<id>,<n>:<data>, a closed link as <id>,CLOSED; CIPMUX cannot change while a link is
+    open (link is builded); plain TCP only: the --library hook answers single-connection mode
+  * UDP client links in both modes (AT+CIPSTART=[<id>,]"UDP","host",port[,local port,mode]: datagrams
+    to that host and port, each datagram back as one +IPD; the local port is not bound: no port is
+    opened for the LAN); AT+PING="host" -> +<ms> OK / +timeout ERROR, timed as a TCP connection to
+    the host's port 80 (a refusal is an answer too): no ICMP, so no extra privileges
+  * TLS (SSL), servers (CIPSERVER) and transparent mode answer ERROR
+  * blanks before "AT" are skipped (a client flushes a stuck CIPSEND with 2 KB of spaces, then "AT")
+  * --trace FILE / M65_ZXN_ESP_TRACE=<file under /dev/shm> or =1 / the flag file TRACE_FLAG: every
+    command line from the Next (AT+CWJAP redacted), every reply, payloads as their length and first 64
+    bytes in hex, connection events; RAM only (the module's flash never gets a log), at most TRACE_LIMIT
   * AT+UART_CUR= / AT+UART_DEF= / AT+UART= (8N1, 300..5,000,000 baud) answer OK and only set the rate
     the queries report (AT+UART_CUR?, AT+UART_DEF?, AT+UART?; AT+RST returns to the AT+UART_DEF rate):
     the bitstream's bridge follows the rate the Next programs into its UART (NET_ESP_BAUD), so .espbaud
     and programs that raise the rate work; with an older bitstream (fixed 115,200) a changed rate
     breaks the link until the Next sets 115,200 again (.http does that unless called with -x)
-  * --trace FILE / M65_ZXN_ESP_TRACE=<file under /dev/shm> or =1 / the flag file TRACE_FLAG: every
-    command line from the Next (AT+CWJAP redacted), every reply, payloads as their length and first 64
-    bytes in hex, connection events; RAM only (the module's flash never gets a log), at most TRACE_LIMIT
   * writes to m65io are paced: never more than PIPE_WINDOW bytes the bridge has not taken yet
     (m65io's stats file, mon_in), so m65io's 64 KB input queue never fills; m65io rewrites the stats
     every 0.5 s, so the modem delivers at most about PIPE_WINDOW / 0.5 s = 96 KB/s (about 960 kbaud)
@@ -63,6 +74,9 @@ PIPE_WINDOW = 49152              # bytes written to m65io that the bridge has no
 UART_MIN, UART_MAX = 300, 5000000   # AT+UART* rates accepted (the Next's UART reaches 28 MHz / 6 and more)
 KEEPALIVE_S = 0.5                # filler period while the library makes a reply
 STATE_DIR = "/dev/shm/m65zxncat" # the catalogue's ids and sizes (RAM)
+MUX_LINKS = 5                    # AT+CIPMUX=1: link ids 0-4
+PING_PORT = 80                   # AT+PING: the time of a TCP connection to this port
+PING_TIMEOUT = 3.0
 TRACE_FILE = "/dev/shm/m65esp.trace"
 TRACE_FLAG = "/dev/shm/m65esp.trace.on"   # exists when a modem starts: trace to TRACE_FILE
 TRACE_LIMIT = 16 << 20           # bytes of trace per modem start
@@ -112,8 +126,6 @@ def trace_path(env=None, flag=TRACE_FLAG):
     return path if os.path.realpath(path).startswith("/dev/shm/") else None
 
 
-
-
 class EspProxy:
     """The AT command set over an abstract transport: write(bytes), read_exact(), drain()."""
 
@@ -133,9 +145,11 @@ class EspProxy:
         self.transport_error = None
         self.hold_ipd_until = 0.0  # see cip_send_zero
         self.library = None        # m65zxncat.Merger: answers zxdb-dl's API host on the module
+        self.mux = False           # AT+CIPMUX=1
+        self.links = {}            # link id -> (socket, host, port, "TCP" | "UDP") with CIPMUX=1
+        self.trace = None          # Trace
         self.baud = 115200         # AT+UART_CUR (what the queries report; the bridge follows the Next)
         self.baud_def = 115200     # AT+UART_DEF / AT+UART: the rate after AT+RST
-        self.trace = None          # Trace
 
     def out(self, data, traced=True):
         if isinstance(data, str):
@@ -192,6 +206,8 @@ class EspProxy:
             return self.ok()
         if cmd in ("+RST", "+RESTORE"):
             self.close_tcp(quiet=True)
+            self.close_links(quiet=True)
+            self.mux = False
             if cmd == "+RESTORE":
                 self.baud_def = 115200
             self.baud = self.baud_def
@@ -224,29 +240,41 @@ class EspProxy:
             return self.reply("WIFI CONNECTED\r\nWIFI GOT IP\r\n")
         if cmd == "+CWQAP":
             self.close_tcp(quiet=True)
+            self.close_links()
             self.joined = False
             return self.ok()
         if cmd == "+CWLAP":
             return self.reply(f'+CWLAP:(0,"{FAKE_SSID}",-30,"02:00:00:00:00:01",1)\r\n')
         if cmd == "+CIPMUX?":
-            return self.reply("+CIPMUX:0\r\n")
-        if cmd == "+CIPMUX=0":
+            return self.reply(f"+CIPMUX:{int(self.mux)}\r\n")
+        if cmd in ("+CIPMUX=0", "+CIPMUX=1"):
+            want = cmd == "+CIPMUX=1"
+            with self.txlock:
+                if want != self.mux and (self.sock is not None or self.links):
+                    return self.out("link is builded\r\n\r\nERROR\r\n")
+                self.mux = want
             return self.ok()
         if cmd.startswith("+CIPSTART="):
-            return self.cip_start(raw)
+            return self.mux_start(raw) if self.mux else self.cip_start(raw)
         if cmd.startswith("+CIPSEND="):
-            return self.cip_send(raw)
+            return self.mux_send(raw) if self.mux else self.cip_send(raw)
+        if cmd.startswith("+CIPCLOSE="):
+            return self.mux_close(raw) if self.mux else self.error()
         if cmd == "+CIPCLOSE":
             if self.sock is None:
-                return self.error()
+                return self.error()   # also in multi-connection mode: there it needs a link id
             self.close_tcp()
             return self.ok()
         if cmd == "+CIPSTATUS":
             with self.txlock:
-                status = 3 if self.sock else (2 if self.joined else 5)
+                live = self.sock is not None or bool(self.links)
+                status = 3 if live else (2 if self.joined else 5)
                 info = f"STATUS:{status}\r\n"
                 if self.sock:
-                    info += f'+CIPSTATUS:0,"TCP","{self.host}",{self.port},0,0\r\n'
+                    kind = "UDP" if self.sock.type == socket.SOCK_DGRAM else "TCP"
+                    info += f'+CIPSTATUS:0,"{kind}","{self.host}",{self.port},0,0\r\n'
+                for link, (_, host, port, kind) in sorted(self.links.items()):
+                    info += f'+CIPSTATUS:{link},"{kind}","{host}",{port},0,0\r\n'
                 return self.reply(info)
         if cmd in ("+CIPSTA?", "+CIFSR"):
             if cmd == "+CIFSR":
@@ -256,6 +284,8 @@ class EspProxy:
                               '+CIPSTA:netmask:"255.255.255.0"\r\n')
         if cmd == "+CIPDNS?":
             return self.reply(f'+CIPDNS:1,"{FAKE_GW}"\r\n')
+        if cmd.startswith("+PING="):
+            return self.ping(raw)
         if cmd in ("+CIPMODE?", "+CIPRECVMODE?"):
             return self.reply(cmd[:-1] + ":0\r\n")
         if cmd in ("+CIPMODE=0", "+CIPRECVMODE=0", "+SLEEP=0", "+CWAUTOCONN=1"):
@@ -294,6 +324,8 @@ class EspProxy:
     def cip_start(self, raw):
         try:
             fields = self.fields(raw)
+            if fields and fields[0].upper() == "UDP":
+                return self.udp_start(fields)
             if len(fields) != 3 or fields[0].upper() != "TCP":
                 return self.error()
             host, port = fields[1], int(fields[2])
@@ -326,6 +358,222 @@ class EspProxy:
             self.recv_thread.start()
             if busy is not None:
                 threading.Thread(target=self.keepalive, args=(sock, busy), daemon=True).start()
+
+    @staticmethod
+    def udp_fields(fields):
+        """"UDP","host",port[,local port[,mode]] -> (host, port); ValueError when malformed"""
+        if not 3 <= len(fields) <= 5:
+            raise ValueError("UDP fields")
+        host, port = fields[1], int(fields[2])
+        if not host or not 1 <= port <= 65535 or any(int(f) < 0 for f in fields[3:] if f != ""):
+            raise ValueError("UDP port")
+        return host, port
+
+    def udp_open(self, host, port):
+        """a connected UDP socket (an ephemeral local port: nothing is bound for the LAN)"""
+        info = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)[0]
+        sock = socket.socket(info[0], socket.SOCK_DGRAM)
+        try:
+            sock.connect(info[4])
+        except OSError:
+            sock.close()
+            raise
+        sock.settimeout(0.5)
+        return sock
+
+    def udp_start(self, fields):
+        """single-connection AT+CIPSTART="UDP",...: CIPSEND sends datagrams, each answer is one +IPD"""
+        try:
+            host, port = self.udp_fields(fields)
+        except ValueError:
+            return self.error()
+        self.close_tcp(quiet=True)
+        try:
+            sock = self.udp_open(host, port)
+        except OSError as exc:
+            self.log("UDP failed:", host, port, exc)
+            return self.error()
+        with self.txlock:
+            self.sock = sock
+            self.host, self.port = host, port
+            self.log("UDP link:", host, port)
+            self.out("CONNECT\r\nOK\r\n")
+            self.recv_thread = threading.Thread(target=self.receive, args=(sock, True), daemon=True)
+            self.recv_thread.start()
+
+    def ping(self, raw):
+        """AT+PING="host": the time of a TCP connection to port 80 (accepted or refused = an answer)"""
+        try:
+            fields = self.fields(raw)
+            if len(fields) != 1 or not fields[0]:
+                return self.error()
+            host = fields[0]
+            addr = socket.getaddrinfo(host, PING_PORT, socket.AF_INET, socket.SOCK_STREAM)[0][4]
+        except (ValueError, csv.Error, OSError) as exc:
+            self.log("ping failed:", exc)
+            return self.error()
+        t0 = time.monotonic()
+        if not self.ping_connect(addr):
+            return self.out("+timeout\r\n\r\nERROR\r\n")
+        return self.out("+%d\r\n\r\nOK\r\n" % max(1, round((time.monotonic() - t0) * 1000)))
+
+    def ping_connect(self, addr):
+        """True when the host answers a TCP connection (accepted or refused) within PING_TIMEOUT"""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(PING_TIMEOUT)
+        try:
+            sock.connect(addr)
+            return True
+        except ConnectionRefusedError:
+            return True
+        except OSError as exc:
+            self.log("ping:", addr[0], exc)
+            return False
+        finally:
+            sock.close()
+
+    # ---- multi-connection mode (AT+CIPMUX=1) ----
+
+    def link_id(self, text):
+        link = int(text)
+        if not 0 <= link < MUX_LINKS:
+            raise ValueError("link id")
+        return link
+
+    def mux_start(self, raw):
+        """AT+CIPSTART=<id>,"TCP"|"UDP","host",port[,...]"""
+        try:
+            fields = self.fields(raw)
+            if len(fields) < 4:
+                return self.error()
+            link, kind = self.link_id(fields[0]), fields[1].upper()
+            if kind == "TCP":
+                if len(fields) > 5:
+                    return self.error()
+                host, port = fields[2], int(fields[3])
+                if not 1 <= port <= 65535 or (len(fields) == 5 and not 0 <= int(fields[4]) <= 7200):
+                    return self.error()
+            elif kind == "UDP":
+                host, port = self.udp_fields(fields[1:])
+            else:
+                return self.error()   # SSL: not supported
+        except (ValueError, csv.Error):
+            return self.error()
+        with self.txlock:
+            if link in self.links:
+                return self.out("ALREADY CONNECTED\r\n\r\nERROR\r\n")
+        try:
+            if kind == "UDP":
+                sock = self.udp_open(host, port)
+            else:
+                sock = socket.create_connection((host, port), timeout=10)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.settimeout(0.5)
+        except socket.gaierror as exc:
+            self.log("link", link, "DNS failed:", host, exc)
+            return self.out("DNS Fail\r\n\r\nERROR\r\n")
+        except OSError as exc:
+            self.log("link", link, "connect failed:", host, port, exc)
+            return self.out(f"{link},CLOSED\r\n\r\nERROR\r\n")
+        with self.txlock:
+            self.links[link] = (sock, host, port, kind)
+            self.log("link", link, kind, "connected:", host, port)
+            self.out(f"{link},CONNECT\r\n\r\nOK\r\n")
+            threading.Thread(target=self.mux_receive, args=(link, sock, kind == "UDP"), daemon=True).start()
+
+    def mux_send(self, raw):
+        """AT+CIPSEND=<id>,<n>"""
+        try:
+            parts = raw.split("=", 1)[1].split(",")
+            if len(parts) != 2:
+                return self.error()
+            link, size = self.link_id(parts[0]), int(parts[1])
+        except ValueError:
+            return self.error()
+        with self.txlock:
+            if link not in self.links:
+                return self.out("link is not valid\r\n\r\nERROR\r\n")
+        if not 1 <= size <= 2048:
+            return self.error()
+        self.out("OK\r\n> ")
+        data = self.read_exact(size)
+        if data is None:
+            return self.out("SEND FAIL\r\n")
+        if self.trace:
+            self.trace.payload(data)
+        with self.txlock:     # SEND OK before any +IPD of the answer
+            entry = self.links.get(link)
+            try:
+                if entry is None:
+                    raise OSError("link closed")
+                entry[0].sendall(data)
+            except OSError as exc:
+                self.log("link", link, "send failed:", exc)
+                self.out("SEND FAIL\r\n")
+                return self.close_link(link)
+            self.log("link", link, "sent:", len(data), "bytes")
+            self.out(f"\r\nRecv {size} bytes\r\n\r\nSEND OK\r\n")
+
+    def mux_close(self, raw):
+        """AT+CIPCLOSE=<id> (5: every link)"""
+        try:
+            link = int(raw.split("=", 1)[1])
+        except ValueError:
+            return self.error()
+        if link == MUX_LINKS:
+            self.close_links()
+            return self.out("\r\nOK\r\n")
+        with self.txlock:
+            if not 0 <= link < MUX_LINKS or link not in self.links:
+                return self.error()
+            self.close_link(link)
+            return self.out("\r\nOK\r\n")    # <id>,CLOSED, a blank line, OK
+
+    def mux_receive(self, link, sock, udp):
+        try:
+            while self.running:
+                try:
+                    data = sock.recv(2048 if udp else 1024)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    if udp and self.links.get(link, (None,))[0] is sock:
+                        continue  # an ICMP error does not end a UDP link
+                    data = b""
+                if udp and not data:
+                    if self.links.get(link, (None,))[0] is not sock:
+                        return
+                    continue
+                with self.txlock:
+                    if self.links.get(link, (None,))[0] is not sock:
+                        return    # closed or replaced: an old receiver never touches a new link
+                    if not data:
+                        self.close_link(link)
+                        return
+                    self.out(f"+IPD,{link},{len(data)}:".encode() + data)
+        except OSError:
+            with self.txlock:
+                if self.links.get(link, (None,))[0] is sock:
+                    self.close_link(link, quiet=True)
+
+    def close_link(self, link, quiet=False):
+        with self.txlock:
+            entry = self.links.pop(link, None)
+            if entry is None:
+                return
+            try:
+                entry[0].shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            entry[0].close()
+            self.log("link", link, "closed")
+            if not quiet:
+                self.out(f"{link},CLOSED\r\n")
+
+    def close_links(self, quiet=False):
+        with self.txlock:
+            for link in sorted(self.links):
+                self.close_link(link, quiet)
 
     def keepalive(self, sock, busy):
         """CR LF between frames while the library makes a reply (a slow online search): .http waits for
@@ -402,15 +650,21 @@ class EspProxy:
             if self.EMPTY_BODY.search(data):
                 self.hold_ipd_until = time.monotonic() + self.ZERO_SEND_GRACE
 
-    def receive(self, sock):
+    def receive(self, sock, udp=False):
         try:
             while self.running:
                 try:
-                    data = sock.recv(1024)
+                    data = sock.recv(2048 if udp else 1024)
                 except socket.timeout:
                     continue
                 except OSError:
+                    if udp and self.sock is sock:
+                        continue  # an ICMP error does not end a UDP link
                     data = b""
+                if udp and not data:
+                    if self.sock is not sock:
+                        return
+                    continue      # an empty datagram
                 while time.monotonic() < self.hold_ipd_until and self.running:
                     time.sleep(0.01)  # an empty-body CIPSEND=0 is expected
                 with self.txlock:
@@ -447,6 +701,8 @@ class EspProxy:
     def read_byte(self, timeout):
         raise NotImplementedError
 
+    LEADING_BLANKS = b" \t\x00"
+
     def service(self):
         """command lines until the transport fails or running is cleared"""
         buf = bytearray()
@@ -458,6 +714,8 @@ class EspProxy:
             # echo text only: binary bytes (a runaway memory dump) are never echoed
             if self.echo and (32 <= byte[0] < 127 or byte in b"\r\n"):
                 self.out(byte, traced=False)
+            if not buf and byte in self.LEADING_BLANKS:
+                continue      # blanks before "AT" (a stuck CIPSEND flushed with spaces)
             # the whole CR LF is consumed before a CIPSEND payload is read
             if byte == b"\n":
                 if overflow:
@@ -647,6 +905,7 @@ def main():
             if esp:
                 esp.running = False
                 esp.close_tcp(quiet=True)
+                esp.close_links(quiet=True)
                 try:
                     esp.conn.close()
                 except OSError:

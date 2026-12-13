@@ -3,9 +3,10 @@
 listener: what the test writes there is what the Next sends) and real local TCP servers; no FPGA, no
 external network.
 
-  python3 rockchip/test_m65esp.py [--control nopace|cronly|nogmr|oldclose|noclose]
+  python3 rockchip/test_m65esp.py [--control nouart|nopace|cronly|nogmr|oldclose|noclose|nomux|noudp|noping|
+                                             noblank|notrace|leaktrace]
 
-Checks: queries, reset, CIPMUX=1 refused; the rate commands (AT+UART_CUR / _DEF / AT+UART set and
+Checks: queries, reset, SSL / CIPSERVER / transparent mode refused; the rate commands (AT+UART_CUR / _DEF / AT+UART set and
 query, 8N1 only, AT+RST back to the permanent rate) and .espbaud's sequence; a 64 KB binary HTTP reply byte-exact with CR and
 LF of the CIPSEND line in separate writes; a binary upload and an idle connection kept across receive
 time-outs; the .http empty-body CIPSEND=0 runaway absorbed (no +IPD before SEND OK, no junk to the
@@ -16,9 +17,15 @@ Controls (each must FAIL; together every test fails under at least one): nouart 
 ERROR (the modem before the rate commands); nopace = the pacing never
 waits; cronly = a command line ends at its CR (the LF is left in the pipe and becomes the first CIPSEND
 payload byte); nogmr = AT+GMR answers ERROR; oldclose = a replaced connection's receiver closes the
-current one; noclose = a closed pipe is not noticed; notrace = nothing is written to the trace;
-leaktrace = the AT+CWJAP line is traced unredacted (test_trace_file, test_trace_paths_ram_only: the trace
-file's lines, hex, redacted password, RAM-only paths).  Exit 0 = all PASS.
+current one; noclose = a closed pipe is not noticed.
+Multi-connection, UDP, ping, blanks, trace (test_mux_*, test_udp_*, test_ping*, test_netsock_*, test_trace*):
+netsock.bin's sequence (ATE0, AT+CIPCLOSE, AT+CIPMUX=1, two links at once, binary-exact +IPD,<id>,<n>,
+Recv / SEND OK, ALREADY CONNECTED, link is not valid, <id>,CLOSED both ways, CIPMUX locked while a link is
+open, AT+RST back to single mode), connection failures, its 2 KB blank flush followed by AT, a UDP
+datagram exchange in both modes, AT+PING answer / time-out / DNS failure, the trace file (lines, hex,
+redacted password, RAM-only paths).  Controls: nomux = CIPMUX=1 answers ERROR; noudp = UDP refused;
+noping = AT+PING answers ERROR; noblank = blanks before AT are kept in the line; notrace = nothing is
+written to the trace; leaktrace = the AT+CWJAP line is traced unredacted.  Exit 0 = all PASS.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
 import os
@@ -134,9 +141,10 @@ class PipeTests(unittest.TestCase):
                                   (b"AT+GMR", b"m65esp")]:
             self.command(command)
             self.assertIn(expected, self.read_until(b"OK\r\n"))
-        for refused in (b"AT+CIPMUX=1", b"AT+UART_CUR=2000000,7,1,0,0", b"AT+UART_DEF=115200,8,2,0,0",
+        for refused in (b"AT+UART_CUR=2000000,7,1,0,0", b"AT+UART_DEF=115200,8,2,0,0",
                         b"AT+UART_CUR=200,8,1,0,0", b"AT+UART_CUR=9000000,8,1,0,0", b"AT+UART_CUR=x",
-                        b'AT+CIPSTART="UDP","127.0.0.1",1'):
+                        b'AT+CIPSTART="SSL","127.0.0.1",443', b"AT+CIPSERVER=1,80", b"AT+CIPMODE=1",
+                        b"AT+CIPCLOSE=0", b"AT+CIPSEND=0,5"):
             self.command(refused)
             self.assertEqual(self.read_until(b"ERROR\r\n"), b"ERROR\r\n")
         self.command(b'AT+CWJAP="any","secret"')
@@ -304,6 +312,8 @@ class PipeTests(unittest.TestCase):
         self.assertIn(b"STATUS:3", result)
         self.assertNotIn(b"CLOSED", result)
 
+    # ---- multi-connection mode, UDP, ping, trace ----
+
     def read_event(self, timeout=5):
         """('ipd', link, data) or ('line', text) from the modem's output"""
         deadline = time.monotonic() + timeout
@@ -321,6 +331,183 @@ class PipeTests(unittest.TestCase):
             if remaining <= 0 or not select.select([self.master], [], [], remaining)[0]:
                 self.fail(f"Timeout waiting for an event: {bytes(self.pending[:200])!r}")
             self.pending.extend(self.master.recv(65536))
+
+    def test_mux_netsock_two_links(self):
+        """Nexus netsock.bin: ATE0, AT+CIPCLOSE, AT+CIPMUX=1, links 0 and 1 at once, binary replies"""
+        bodies = {0: bytes(range(256)) * 20 + b"\r\n+IPD,9:", 1: bytes(reversed(range(256))) * 17}
+        requests = {0: b"GET /nexus/cat.php?w=new HTTP/1.0\r\n\r\n", 1: b"\x00\xff\r\nsecond"}
+        got_requests = {}
+
+        def handler_for(link):
+            def handler(connection):
+                received = bytearray()
+                while len(received) < len(requests[link]):
+                    received.extend(connection.recv(4096))
+                got_requests[link] = bytes(received)
+                time.sleep(0.2)          # both requests are out before the answers start
+                connection.sendall(bodies[link])
+            return handler
+        ports = {link: self.server(handler_for(link)) for link in (0, 1)}
+        self.command(b"AT+CIPCLOSE")
+        self.assertEqual(self.read_until(b"ERROR\r\n"), b"ERROR\r\n")
+        self.command(b"AT+CIPMUX=1")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"OK\r\n")
+        self.command(b"AT+CIPMUX?")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"+CIPMUX:1\r\nOK\r\n")
+        for link in (0, 1):
+            self.command(f'AT+CIPSTART={link},"TCP","127.0.0.1",{ports[link]}'.encode())
+            self.assertEqual(self.read_until(b"OK\r\n"), f"{link},CONNECT\r\n\r\nOK\r\n".encode())
+        self.command(f'AT+CIPSTART=0,"TCP","127.0.0.1",{ports[0]}'.encode())
+        self.assertEqual(self.read_until(b"ERROR\r\n"), b"ALREADY CONNECTED\r\n\r\nERROR\r\n")
+        self.command(b"AT+CIPSEND=3,4")
+        self.assertEqual(self.read_until(b"ERROR\r\n"), b"link is not valid\r\n\r\nERROR\r\n")
+        self.command(b"AT+CIPSTATUS")
+        status = self.read_until(b"OK\r\n")
+        self.assertIn(b'+CIPSTATUS:0,"TCP","127.0.0.1"', status)
+        self.assertIn(b'+CIPSTATUS:1,"TCP","127.0.0.1"', status)
+        self.command(b"AT+CIPMUX=0")             # not while links are open
+        self.assertIn(b"ERROR\r\n", self.read_until(b"ERROR\r\n"))
+        for link in (0, 1):
+            self.command(f"AT+CIPSEND={link},{len(requests[link])}".encode())
+            self.assertEqual(self.read_until(b"> "), b"OK\r\n> ")
+            self.send(requests[link])
+            self.assertEqual(self.read_until(b"SEND OK\r\n"),
+                             f"\r\nRecv {len(requests[link])} bytes\r\n\r\nSEND OK\r\n".encode())
+        data, closed = {0: bytearray(), 1: bytearray()}, set()
+        while closed != {0, 1}:
+            event = self.read_event()
+            if event[0] == "ipd":
+                self.assertIn(event[1], (0, 1))
+                data[event[1]].extend(event[2])
+            else:
+                link, _, what = event[1].partition(",")
+                self.assertEqual(what, "CLOSED", event)
+                closed.add(int(link))
+        self.assertEqual({k: bytes(v) for k, v in data.items()}, bodies)
+        self.assertEqual(got_requests, requests)
+        self.command(b"AT+CIPCLOSE=1")           # already closed by the server
+        self.assertEqual(self.read_until(b"ERROR\r\n"), b"ERROR\r\n")
+        self.command(b"AT+CIPMUX=0")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"OK\r\n")
+        self.assertFalse(self.errors)
+
+    def test_mux_close_by_client_and_reset(self):
+        def idle(connection):
+            while connection.recv(1024):
+                pass
+        port = self.server(idle)
+        self.command(b"AT+CIPMUX=1")
+        self.read_until(b"OK\r\n")
+        self.command(f'AT+CIPSTART=4,"TCP","127.0.0.1",{port},7200'.encode())
+        self.assertEqual(self.read_until(b"OK\r\n"), b"4,CONNECT\r\n\r\nOK\r\n")
+        self.command(b"AT+CIPCLOSE=4")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"4,CLOSED\r\n\r\nOK\r\n")
+        self.command(b'AT+CIPSTART=5,"TCP","127.0.0.1",1')       # link ids 0-4
+        self.assertEqual(self.read_until(b"ERROR\r\n"), b"ERROR\r\n")
+        self.command(b"AT+CIPCLOSE=5")                            # 5 = all
+        self.assertEqual(self.read_until(b"OK\r\n"), b"\r\nOK\r\n")
+        self.command(b"AT+RST")                                   # a reset returns to single mode
+        self.read_until(b"WIFI GOT IP\r\n")
+        self.command(b"ATE0")
+        self.read_until(b"OK\r\n")
+        self.command(b"AT+CIPMUX?")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"+CIPMUX:0\r\nOK\r\n")
+
+    def test_mux_connect_failures(self):
+        free = socket.socket()
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+        free.close()                                              # nothing listens there
+        self.command(b"AT+CIPMUX=1")
+        self.read_until(b"OK\r\n")
+        self.command(f'AT+CIPSTART=2,"TCP","127.0.0.1",{port}'.encode())
+        self.assertEqual(self.read_until(b"ERROR\r\n"), b"2,CLOSED\r\n\r\nERROR\r\n")
+        self.command(b'AT+CIPSTART=2,"TCP","no-such-host.invalid",80')
+        self.assertEqual(self.read_until(b"ERROR\r\n", timeout=15), b"DNS Fail\r\n\r\nERROR\r\n")
+        self.command(b'AT+CIPSTART=2,"SSL","127.0.0.1",443')
+        self.assertEqual(self.read_until(b"ERROR\r\n"), b"ERROR\r\n")
+
+    def test_netsock_blank_flush_then_at(self):
+        """netsock.bin's recovery: 2,064 spaces (ends a stuck CIPSEND), then AT, must answer OK"""
+        self.send(b" " * 0x810)
+        time.sleep(0.1)
+        self.send(b"AT\r\n")
+        self.assertEqual(self.read_until(b"\r\n"), b"OK\r\n")
+
+    def udp_server(self, reply):
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(5)
+        self.servers.append(server)
+        got = []
+
+        def run():
+            try:
+                data, peer = server.recvfrom(2048)
+                got.append(data)
+                server.sendto(reply, peer)
+            except Exception as exc:
+                self.errors.append(exc)
+        t = threading.Thread(target=run, daemon=True)
+        self.threads.append(t)
+        t.start()
+        return server.getsockname()[1], got
+
+    NTP_REQUEST = b"\x1b" + bytes(47)
+    NTP_REPLY = b"\x1c\x02\x03\xe8" + bytes(36) + b"\xec\xc5\x21\x00\x00\x00\x00\x00"
+
+    def test_udp_single_ntp(self):
+        """Nexus clock.nxp: AT+CIPMUX=0, AT+CIPSTART="UDP","pool.ntp.org",123, AT+CIPSEND=48"""
+        port, got = self.udp_server(self.NTP_REPLY)
+        self.command(b"AT+CIPMUX=0")
+        self.read_until(b"OK\r\n")
+        self.command(f'AT+CIPSTART="UDP","127.0.0.1",{port}'.encode())
+        self.assertEqual(self.read_until(b"OK\r\n"), b"CONNECT\r\nOK\r\n")
+        self.command(b"AT+CIPSEND=48")
+        self.read_until(b"> ")
+        self.send(self.NTP_REQUEST)
+        self.assertEqual(self.read_until(b"SEND OK\r\n"), b"SEND OK\r\n")
+        self.assertEqual(self.read_event(), ("ipd", None, self.NTP_REPLY))
+        self.command(b"AT+CIPSTATUS")
+        self.assertIn(b'+CIPSTATUS:0,"UDP"', self.read_until(b"OK\r\n"))
+        self.command(b"AT+CIPCLOSE")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"CLOSED\r\nOK\r\n")
+        self.assertEqual(got, [self.NTP_REQUEST])
+        self.assertFalse(self.errors)
+
+    def test_udp_mux(self):
+        port, got = self.udp_server(self.NTP_REPLY)
+        self.command(b"AT+CIPMUX=1")
+        self.read_until(b"OK\r\n")
+        self.command(f'AT+CIPSTART=3,"UDP","127.0.0.1",{port},0,0'.encode())
+        self.assertEqual(self.read_until(b"OK\r\n"), b"3,CONNECT\r\n\r\nOK\r\n")
+        self.command(b"AT+CIPSEND=3,48")
+        self.read_until(b"> ")
+        self.send(self.NTP_REQUEST)
+        self.assertEqual(self.read_until(b"SEND OK\r\n"), b"\r\nRecv 48 bytes\r\n\r\nSEND OK\r\n")
+        self.assertEqual(self.read_event(), ("ipd", 3, self.NTP_REPLY))
+        self.command(b"AT+CIPCLOSE=3")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"3,CLOSED\r\n\r\nOK\r\n")
+        self.assertEqual(got, [self.NTP_REQUEST])
+
+    def test_ping(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.servers.append(listener)
+        saved = m65esp.PING_PORT
+        m65esp.PING_PORT = listener.getsockname()[1]
+        try:
+            self.command(b'AT+PING="127.0.0.1"')
+            reply = self.read_until(b"\r\n\r\nOK\r\n")
+            self.assertRegex(reply, rb"^\+\d+\r\n\r\nOK\r\n$")
+            self.proxy.ping_connect = lambda addr: False                  # no answer in time
+            self.command(b'AT+PING="127.0.0.1"')
+            self.assertEqual(self.read_until(b"ERROR\r\n"), b"+timeout\r\n\r\nERROR\r\n")
+            self.command(b'AT+PING="no-such-host.invalid"')
+            self.assertEqual(self.read_until(b"ERROR\r\n", timeout=15), b"ERROR\r\n")
+        finally:
+            m65esp.PING_PORT = saved
 
     def test_trace_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -466,6 +653,16 @@ if __name__ == "__main__":
             _hc = PipeEsp.handle_command
             PipeEsp.handle_command = lambda self, line: (self.error() if line.strip().upper() == "AT+GMR"
                                                          else _hc(self, line))
+        elif c == "nomux":
+            _hc2 = PipeEsp.handle_command
+            PipeEsp.handle_command = lambda self, line: (self.error() if line.strip().upper() == "AT+CIPMUX=1"
+                                                         else _hc2(self, line))
+        elif c == "noudp":
+            PipeEsp.udp_open = lambda self, host, port: (_ for _ in ()).throw(OSError("no UDP"))
+        elif c == "noping":
+            PipeEsp.ping = lambda self, raw: self.error()
+        elif c == "noblank":
+            PipeEsp.LEADING_BLANKS = b""
         elif c == "notrace":
             m65esp.Trace.line = lambda self, tag, text: None
             m65esp.trace_path = lambda env=None, flag=None: None
