@@ -268,7 +268,8 @@ for what, cmd, ax, total in (("right", "mouse 1000 0", 2, 1000), ("left", "mouse
           % (what, total, got, window_peak(g), len(g), (g[-1][0] - g[0][0]) if g else 0))
 r = d.command("zxn mouse")
 pk = int(r.split("peak=")[1].split()[0]) if "peak=" in r else -1
-check(r.startswith("ok zxn mouse x=30 y=-20 z=1 b=0") and 0 < pk <= 100,
+check(r.startswith("ok zxn mouse x=30 y=-20 z=1 b=0") and 0 < pk <= 100 and
+      " frames=%d" % len([1 for _, f in frames if f[0] == 0x90 and f[3] == 0x03]) in r,
       "M5 zxn mouse: the sums sent (z: -2 + 3) and the daemon's own 20 ms peak <= 100 (%s)" % r)
 d.inp.devs[mrfd] = m65input.Dev(mrfd, "/dev/input/fakemouse", {"mouse"}, "fakemouse", None)
 d.inp.paths["/dev/input/fakemouse"] = mrfd

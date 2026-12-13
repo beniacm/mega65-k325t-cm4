@@ -15,7 +15,8 @@ Commands (m65d control port; `zxn_command` answers them while core 6 runs, None 
                              hard_reset = reload the running JTAG core (no key for it on this board)
     zxn status               the core's STATUS bytes 60..71, decoded
     zxn mouse [reset]        what m65d has sent to the core's mouse (m65input.zxn_mouse_stats: summed
-                             x, y (up > 0), z, buttons, groups, the largest change in 20 ms, backlog)
+                             x, y (up > 0), z, buttons, groups, the largest change in 20 ms, backlog;
+                             frames = MOUSE frames the core took since m65d's start, not reset)
     zxn esp on|off           the ESP modem (network builds) on / off
     pckeys <codes>           the held PC keys (Linux key codes, the browser viewer), as PS/2 bytes
     zxncard ...              the card image (m65zxncard.py; m65d dispatches it)
@@ -63,6 +64,7 @@ class Next:
         self.pads_sent = None
         self.pc_down = []            # pckeys: held evdev codes in press order
         self.lost = 0                # frames not taken by the core (mailbox full for 1 s)
+        self.mouse_frames = 0        # MOUSE frames the core took (since m65d's start; `zxn mouse`)
 
     def status(self):
         r = self.br.spi.xfer2([0x01, 0] + [0] * 88)[2:]
@@ -94,8 +96,9 @@ class Next:
             self._send(zxnkeys.keys_frames(data))
 
     def mouse(self, groups):
-        if groups:
-            self._send(zxnkeys.mouse_frames(groups), timeout=0.05)
+        for f in zxnkeys.mouse_frames(groups) if groups else []:
+            if self._send([f], timeout=0.05):
+                self.mouse_frames += 1
 
     def pads(self, present, words):
         p = zxnkeys.pads_from_snes(present, words)
@@ -232,7 +235,7 @@ def zxn_command(d, cmd, rest):
                 (" esp=%s" % esp.state() if esp else "")
         if a[0] == "mouse":
             st = d.inp.zxn_mouse_stats(reset=len(a) > 1 and a[1] == "reset")
-            return "ok zxn mouse " + " ".join("%s=%s" % kv for kv in st.items())
+            return "ok zxn mouse " + " ".join("%s=%s" % kv for kv in st.items()) + " frames=%d" % z.mouse_frames
         if a[0] == "audio_bypass" and len(a) > 1 and a[1] in ("0", "1"):
             # diagnosis: mailbox DIAG b0 = the official audio path instead of the DC blocker
             ok = z.put(bytes([0x06, int(a[1])]))
