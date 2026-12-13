@@ -2086,6 +2086,7 @@ body{display:flex;flex-direction:column}
 .grp{display:contents}
 body:not([data-core=x16]) .x16only,body[data-core=x16] .m65only{display:none}
 body:not([data-fam=zxn]) .zxnonly,body[data-fam=zxn] .m65only{display:none}
+#zsrv{color:#8fd3ff;margin:0 6px;white-space:nowrap}
 /* RESTORE / Reset: the MEGA65 and the C64 core; Freezer / Utilities: the MEGA65 only (data-cid = core id) */
 body:not([data-cid="1"]):not([data-cid="2"]) .m65c64,body:not([data-cid="1"]) .m65core{display:none}
 #st{margin-left:auto;white-space:nowrap}
@@ -2939,7 +2940,8 @@ setInterval(async () => {
     if (js) t = js + ' | ' + t;
     else if (s.switching) t = 'core switch in progress (the FPGA is loading) | ' + t;
     applyCore();
-    const zsrv = document.getElementById('zsrv'), zu = s.zxn_server ? 'http://' + s.zxn_server + '/' : '';
+    const zsrv = document.getElementById('zsrv'), zs = (s.zxn_server || '').replace(/:80$/, ''),
+          zu = zs ? 'http://' + zs + '/' : '';
     if (zsrv.getAttribute('href') != (zu || null)) {
       if (zu) { zsrv.href = zu; zsrv.textContent = 'Served by the Next: ' + zu; zsrv.hidden = false; }
       else { zsrv.removeAttribute('href'); zsrv.textContent = ''; zsrv.hidden = true; }

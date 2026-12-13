@@ -4,7 +4,7 @@ listener: what the test writes there is what the Next sends) and real local TCP 
 external network.
 
   python3 rockchip/test_m65esp.py [--control nouart|nopace|cronly|nogmr|oldclose|noclose|nomux|noudp|noping|
-                                             noblank|notrace|leaktrace|noserver|nofilter|nostop|nosto|fakeip|noroute|noswitch]
+                                             noblank|notrace|leaktrace|noserver|nofilter|nostop|nosto|fakeip|noroute|noswitch|nogarbage]
 
 Checks: queries, reset, SSL / CIPSERVER / transparent mode refused; the rate commands (AT+UART_CUR / _DEF / AT+UART set and
 query, 8N1 only, AT+RST back to the permanent rate) and .espbaud's sequence; a 64 KB binary HTTP reply byte-exact with CR and
@@ -29,13 +29,15 @@ byte-exact, two clients at once, close from either side, CIPSTO idle close, non-
 refused), a port in use -> ERROR, CIFSR shows the LAN address, the state file for m65d.  Controls:
 noserver = CIPSERVER answers ERROR; nofilter = every peer allowed; nostop = CIPSERVER=0 / RST leave the
 listener open; nosto = CIPSTO is ignored; fakeip = CIFSR keeps the documentation address; noroute = no
-gateway / netmask from the route table; noswitch = --no-server is ignored.
+gateway / netmask from the route table; noswitch = --no-server is ignored; nogarbage = bytes before
+"AT" make the line an ERROR (test_garbage_before_at).
 Controls: nomux = CIPMUX=1 answers ERROR; noudp = UDP refused;
 noping = AT+PING answers ERROR; noblank = blanks before AT are kept in the line; notrace = nothing is
 written to the trace; leaktrace = the AT+CWJAP line is traced unredacted.  Exit 0 = all PASS.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
 import os
+import re
 import select
 import socket
 import sys
@@ -445,6 +447,15 @@ class PipeTests(unittest.TestCase):
         self.send(b"AT\r\n")
         self.assertEqual(self.read_until(b"\r\n"), b"OK\r\n")
 
+    def test_garbage_before_at(self):
+        """File Share on a fixed-rate bitstream: the Next's bytes at another rate arrive before its command"""
+        self.send(b"\x06\x06f\xff\xfe\x1c\x1c\x00\xe1\x00\x06\x1c\xb0\xbaAT+CIPMUX?\r\n")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"+CIPMUX:0\r\nOK\r\n")
+        self.send(b"\xfeAT\r\n")
+        self.assertEqual(self.read_until(b"\r\n"), b"OK\r\n")
+        self.send(b"\x06\x06garbage only\r\n")
+        self.assertEqual(self.read_until(b"\r\n"), b"ERROR\r\n")
+
     def udp_server(self, reply):
         server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         server.bind(("127.0.0.1", 0))
@@ -837,6 +848,8 @@ if __name__ == "__main__":
             def setattr5(self, k, v):
                 _init5(self, k, True if k == "server_enabled" else v)
             PipeEsp.__setattr__ = setattr5
+        elif c == "nogarbage":
+            PipeEsp.PRINTABLE_TAIL = re.compile(r"\A\Z")
         elif c == "nomux":
             _hc2 = PipeEsp.handle_command
             PipeEsp.handle_command = lambda self, line: (self.error() if line.strip().upper() == "AT+CIPMUX=1"

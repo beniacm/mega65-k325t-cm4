@@ -31,7 +31,8 @@ m65d starts it while such a core runs and stops it on a core change (M65_ZXN_ESP
     CIPSERVER answers ERROR and the addresses are the documentation ones.  The listener's state is in
     SERVER_STATE (RAM) for m65d's `zxn status`.
   * TLS (SSL) and transparent mode answer ERROR
-  * blanks before "AT" are skipped (a client flushes a stuck CIPSEND with 2 KB of spaces, then "AT")
+  * blanks before "AT" are skipped (a client flushes a stuck CIPSEND with 2 KB of spaces, then "AT"), and
+    so are bytes in front of the printable tail that holds "AT" (sent at a rate the bridge did not have)
   * --trace FILE / M65_ZXN_ESP_TRACE=<file under /dev/shm> or =1 / the flag file TRACE_FLAG: every
     command line from the Next (AT+CWJAP redacted), every reply, payloads as their length and first 64
     bytes in hex, connection events; RAM only (the module's flash never gets a log), at most TRACE_LIMIT
@@ -254,13 +255,23 @@ class EspProxy:
     def reply(self, text):
         self.out(text + "OK\r\n")
 
+    PRINTABLE_TAIL = re.compile(r"[\x20-\x7e]*\Z")
+
     def handle_command(self, line):
         line = line.strip()
         if not line:
             return
         if not line.upper().startswith("AT"):
-            self.log("non-AT line:", repr(line[:80]))
-            return self.error()
+            # bytes before the command (the Next sent them at another rate than the bridge's, as Nexus
+            # File Share does when it tries a faster rate on a fixed-rate bitstream): the command is the
+            # printable tail from its "AT"
+            tail = self.PRINTABLE_TAIL.search(line).group(0)
+            at = tail.upper().find("AT")
+            if at < 0:
+                self.log("non-AT line:", repr(line[:80]))
+                return self.error()
+            self.log("skipped before AT:", repr(line[:len(line) - len(tail) + at][:80]))
+            line = tail[at:]
         raw = line[2:].strip()
         cmd = raw.upper()
         # the WiFi password never reaches a log

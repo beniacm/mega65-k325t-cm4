@@ -7,7 +7,7 @@ A fake m65d on 127.0.0.1 and the viewer (--no-capture) against it.  Checks: whil
 runs and m65d's `zxn status` carries esp_server=ADDR:PORT, /state has zxn_server "ADDR:PORT"; without it
 (server off) zxn_server is ""; on the MEGA65 it is "" even if an old status said otherwise; the page has
 the link element (new tab, rel noopener, hidden until there is a server) and the script that fills it
-with "Served by the Next: http://ADDR:PORT/", and the script parses (node --check).  The viewer only
+with "Served by the Next: http://ADDR:PORT/" (":80" left out), and the script parses (node --check).  The viewer only
 shows the address: nothing is proxied.
 Control: run it with the viewer of next-webmouse (d1d615a): it must FAIL.  Exit 0 = all PASS."""
 import json
@@ -133,8 +133,9 @@ try:
     attrs = m.group(1) if m else ""
     check(m is not None and 'target="_blank"' in attrs and 'rel="noopener"' in attrs and " hidden" in attrs,
           "the page has the link (new tab, noopener, hidden at first)")
-    check("'Served by the Next: ' + zu" in page and "'http://' + s.zxn_server + '/'" in page,
-          "the script writes 'Served by the Next: http://ADDR:PORT/'")
+    check("'Served by the Next: ' + zu" in page and "'http://' + zs + '/'" in page
+          and "s.zxn_server || '').replace(/:80$/, '')" in page,
+          "the script writes 'Served by the Next: http://ADDR[:PORT]/' (no :80)")
     node = shutil.which("node") or shutil.which("nodejs")
     if node:
         js = os.path.join(work, "page.js")
