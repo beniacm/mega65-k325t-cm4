@@ -814,6 +814,7 @@ class CoreInfo:
         self.listeners = []             # f(profile key) on a change: the core's name; the Next: zxn / zxn60
         self.fam = "m65"                # keyboard / button family: m65, x16 or zxn (the Next-compatible core)
         self.hz = 50                    # the Next: its 50 / 60 Hz bit (STATUS 60 b6, m65d `zxn status`)
+        self.zxn_server = ""            # the Next's modem listens (m65d `zxn status` esp_server=ADDR:PORT)
         self.key = ""                   # the capture profile key last given to the listeners
         self.at = self.tried = 0.0      # time of the last answer from m65d / of the last question
         self.qlock = threading.Lock()
@@ -887,10 +888,15 @@ class CoreInfo:
         if not self.core:
             return
         self.fam = "x16" if self.core == "x16" else "zxn" if self.core_id(self.core) == 6 else "m65"
+        self.zxn_server = ""
         if self.fam == "zxn":
-            m = re.search(r"\bhz=(\d+)", ask(self.host, self.port, "zxn status"))
+            zs = ask(self.host, self.port, "zxn status")
+            m = re.search(r"\bhz=(\d+)", zs)
             if m:
                 self.hz = int(m.group(1))
+            m = re.search(r"\besp_server=([0-9A-Za-z.:-]+):(\d+)\b", zs)
+            if m:
+                self.zxn_server = "%s:%s" % (m.group(1), m.group(2))
         key = ("zxn60" if self.hz == 60 else "zxn") if self.fam == "zxn" else self.core
         if key != self.key:
             self.key = key
@@ -2156,6 +2162,7 @@ body:not([data-cid="1"]):not([data-cid="2"]) .m65c64,body:not([data-cid="1"]) .m
  <button id="zhard" title="Hard reset: the core is loaded again (JTAG); the firmware starts">Hard reset</button>
  <button id="z5060" title="50 / 60 Hz (F3); the capture follows">50/60</button>
  <button id="zturbo" title="CPU speed 3.5 / 7 / 14 / 28 MHz (F8)">Turbo</button>
+ <a id="zsrv" target="_blank" rel="noopener" hidden title="A server the Next's program runs (its modem listens on the module's LAN address; reached directly, not through this viewer)"></a>
  <select id="zscale" title="Picture size: the core's 720x576 / 720x480 picture at 1x, 2x, 3x (exact pixels) or as large as the window allows (Fit)">
   <option value="1">1x</option><option value="2">2x</option><option value="3">3x</option><option value="fit">Fit</option></select>
  </span>
@@ -2932,6 +2939,11 @@ setInterval(async () => {
     if (js) t = js + ' | ' + t;
     else if (s.switching) t = 'core switch in progress (the FPGA is loading) | ' + t;
     applyCore();
+    const zsrv = document.getElementById('zsrv'), zu = s.zxn_server ? 'http://' + s.zxn_server + '/' : '';
+    if (zsrv.getAttribute('href') != (zu || null)) {
+      if (zu) { zsrv.href = zu; zsrv.textContent = 'Served by the Next: ' + zu; zsrv.hidden = false; }
+      else { zsrv.removeAttribute('href'); zsrv.textContent = ''; zsrv.hidden = true; }
+    }
     fitNative();
     if (Date.now() > noteUntil) st.textContent = t;
     if (s.core !== undefined && (s.core != mCore || (s.ports || '') != mPorts)) { mCore = s.core; mPorts = s.ports || ''; mPaint(); }
@@ -2994,7 +3006,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                       job=self.jobs.state(), busy=self.keys.busy or "", keys_last=self.keys.last_line,
                       keypath=("pckeys" if self.keys.pc_ok else "keys (fallback: some X16 keys missing)"
                                if self.keys.pc_ok is False else "") if ci.core == "x16" else
-                      "pckeys" if ci.fam == "zxn" else "keys", fam=ci.fam, hz=ci.hz)
+                      "pckeys" if ci.fam == "zxn" else "keys", fam=ci.fam, hz=ci.hz,
+                      zxn_server=ci.zxn_server if ci.fam == "zxn" else "")
             self.reply(200, json.dumps(st))
         elif path == "/x16chargen":
             cs = self.x16rom.get("charset")

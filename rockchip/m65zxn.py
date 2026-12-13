@@ -28,7 +28,9 @@ M65_ZXN_ESP=0: never started.  Library (m65zxnlib.py, m65zxncat.py): when the fo
 (default /root/m65/zxnext/library; 0 or empty = off) exists at the modem's start, the modem gets --library
 and answers the zxdb-dl app's API host from it plus the online sources M65_ZXN_LIBRARY_SOURCES (in order;
 default local,zxdb; also pouet, remy) up to M65_ZXN_LIBRARY_MAX_SIZE bytes per online file
-(default 163840); M65_ZXN_LIBRARY_ONLINE=0: the folder alone.
+(default 163840); M65_ZXN_LIBRARY_ONLINE=0: the folder alone.  Server mode (AT+CIPSERVER: a Next program
+serves the LAN, e.g. Nexus File Share): on by default, M65_ZXN_ESP_SERVER=0 passes --no-server; while
+the modem listens, `zxn status` adds esp_server=ADDR:PORT esp_accepted=N esp_open=N (m65esp's state file).
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
 import ctypes
@@ -147,6 +149,7 @@ class Next:
         self.q, self.pc_down, self.pads_sent = [], [], None
 
 
+SERVER_STATE = "/dev/shm/m65esp.server"   # m65esp.SERVER_STATE: "pid addr port accepted open" while listening
 CAP_VALID, CAP_ESP = 0x80, 0x02      # STATUS 51: b7 the byte is valid, b1 the ESP UART on the monitor UART
 LIBRARY_DIR = "/root/m65/zxnext/library"
 
@@ -174,6 +177,8 @@ class EspModem:
         self.library_online = os.environ.get("M65_ZXN_LIBRARY_ONLINE", "1") != "0"
         self.library_sources = os.environ.get("M65_ZXN_LIBRARY_SOURCES", "")
         self.library_max = os.environ.get("M65_ZXN_LIBRARY_MAX_SIZE", "")
+        self.server = os.environ.get("M65_ZXN_ESP_SERVER", "1") != "0"
+        self.state_file = SERVER_STATE
 
     def update(self, core, cap):
         """a core has appeared (its id and STATUS 51)"""
@@ -194,6 +199,8 @@ class EspModem:
             args += ["--library", lib] + ([] if self.library_online else ["--library-only"])
             args += ["--sources", self.library_sources] if self.library_sources else []
             args += ["--max-size", self.library_max] if self.library_max.isdigit() else []
+        if not self.server:
+            args.append("--no-server")
         self.proc = self.popen(args, preexec_fn=_die_with_parent)
         self.started_at = time.monotonic()
         self.log("m65d: ESP modem started (pid %d) on the monitor pipe%s" % (self.proc.pid, ", library " + lib if lib else ""))
@@ -220,6 +227,19 @@ class EspModem:
     def state(self):
         return ("on(pid %d)" % self.proc.pid) if self.running() else "off"
 
+    def server_state(self):
+        """" esp_server=ADDR:PORT esp_accepted=N esp_open=N" while this modem listens, else "" """
+        if not self.running():
+            return ""
+        try:
+            with open(self.state_file) as fh:
+                pid, addr, port, accepted, live = fh.read().split()[:5]
+            if int(pid) != self.proc.pid:
+                return ""
+            return " esp_server=%s:%d esp_accepted=%d esp_open=%d" % (addr, int(port), int(accepted), int(live))
+        except (OSError, ValueError):
+            return ""
+
 
 def zxn_command(d, cmd, rest):
     """m65d's commands while core 6 runs (d = the Daemon, d.zxn = its Next); None = not handled"""
@@ -232,7 +252,7 @@ def zxn_command(d, cmd, rest):
                 return "err zxn: core 6 does not answer"
             esp = getattr(d, "esp", None)
             return "ok zxn " + " ".join("%s=%s" % kv for kv in st.items()) + " lost=%d" % z.lost + \
-                (" esp=%s" % esp.state() if esp else "")
+                (" esp=%s%s" % (esp.state(), esp.server_state()) if esp else "")
         if a[0] == "mouse":
             st = d.inp.zxn_mouse_stats(reset=len(a) > 1 and a[1] == "reset")
             return "ok zxn mouse " + " ".join("%s=%s" % kv for kv in st.items()) + " frames=%d" % z.mouse_frames

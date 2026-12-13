@@ -4,7 +4,7 @@ listener: what the test writes there is what the Next sends) and real local TCP 
 external network.
 
   python3 rockchip/test_m65esp.py [--control nouart|nopace|cronly|nogmr|oldclose|noclose|nomux|noudp|noping|
-                                             noblank|notrace|leaktrace]
+                                             noblank|notrace|leaktrace|noserver|nofilter|nostop|nosto|fakeip|noroute|noswitch]
 
 Checks: queries, reset, SSL / CIPSERVER / transparent mode refused; the rate commands (AT+UART_CUR / _DEF / AT+UART set and
 query, 8N1 only, AT+RST back to the permanent rate) and .espbaud's sequence; a 64 KB binary HTTP reply byte-exact with CR and
@@ -23,7 +23,14 @@ netsock.bin's sequence (ATE0, AT+CIPCLOSE, AT+CIPMUX=1, two links at once, binar
 Recv / SEND OK, ALREADY CONNECTED, link is not valid, <id>,CLOSED both ways, CIPMUX locked while a link is
 open, AT+RST back to single mode), connection failures, its 2 KB blank flush followed by AT, a UDP
 datagram exchange in both modes, AT+PING answer / time-out / DNS failure, the trace file (lines, hex,
-redacted password, RAM-only paths).  Controls: nomux = CIPMUX=1 answers ERROR; noudp = UDP refused;
+redacted password, RAM-only paths).  Server mode (test_server_*): accept -> lowest free link id (after an outgoing link), data both ways
+byte-exact, two clients at once, close from either side, CIPSTO idle close, non-private peers refused
+(allowed_peer), --no-server, CIPSERVER=0 / AT+RST / the modem's end close the listener (connection
+refused), a port in use -> ERROR, CIFSR shows the LAN address, the state file for m65d.  Controls:
+noserver = CIPSERVER answers ERROR; nofilter = every peer allowed; nostop = CIPSERVER=0 / RST leave the
+listener open; nosto = CIPSTO is ignored; fakeip = CIFSR keeps the documentation address; noroute = no
+gateway / netmask from the route table; noswitch = --no-server is ignored.
+Controls: nomux = CIPMUX=1 answers ERROR; noudp = UDP refused;
 noping = AT+PING answers ERROR; noblank = blanks before AT are kept in the line; notrace = nothing is
 written to the trace; leaktrace = the AT+CWJAP line is traced unredacted.  Exit 0 = all PASS.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
@@ -54,6 +61,8 @@ class PipeTests(unittest.TestCase):
         lst.close()
         self.proxy = PipeEsp(cli, None, window=self.window)
         self.proxy.taken = lambda: 0
+        self.statedir = tempfile.TemporaryDirectory()
+        self.proxy.state_file = os.path.join(self.statedir.name, "server")
         self.errors, self.pending, self.servers, self.threads = [], bytearray(), [], []
         self.thread = threading.Thread(target=self.run_proxy, daemon=True)
         self.thread.start()
@@ -77,6 +86,8 @@ class PipeTests(unittest.TestCase):
             s.close()
         for t in self.threads:
             t.join(1)
+        self.proxy.stop_server()
+        self.statedir.cleanup()
 
     def send(self, data):
         self.master.sendall(data)
@@ -136,7 +147,7 @@ class PipeTests(unittest.TestCase):
                                   (b"AT+CIPMUX?", b"+CIPMUX:0"),
                                   (b"AT+CWLAP", b'+CWLAP:(0,"k325t-module",-30'),
                                   (b"AT+CIPSTATUS", b"STATUS:2"),
-                                  (b"AT+CIPSTA?", b"192.0.2.2"),
+                                  (b"AT+CIPSTA?", b'+CIPSTA:ip:"'),
                                   (b"AT+CIPDNS?", b"+CIPDNS:"),
                                   (b"AT+GMR", b"m65esp")]:
             self.command(command)
@@ -548,6 +559,161 @@ class PipeTests(unittest.TestCase):
             self.assertIsNone(m65esp.trace_path({"M65_ZXN_ESP_TRACE": "/root/a.trace"}, flag + "x"))
             self.assertIsNone(m65esp.trace_path({"M65_ZXN_ESP_TRACE": "/dev/shm/../root/a"}, flag + "x"))
 
+    # ---- server mode ----
+
+    def server_on(self, port=None):
+        self.proxy.lan_address = lambda: "127.0.0.1"
+        if port is None:
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            s.close()
+        self.command(b"AT+CIPMUX=1")
+        self.read_until(b"OK\r\n")
+        self.command(f"AT+CIPSERVER=1,{port}".encode())
+        self.assertEqual(self.read_until(b"\r\n"), b"OK\r\n")
+        return port
+
+    def refused(self, port):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=2).close()
+            return False
+        except ConnectionRefusedError:
+            return True
+
+    def test_server_accept_data_close(self):
+        def idle(connection):
+            while connection.recv(1024):
+                pass
+        out_port = self.server(idle)
+        port = self.server_on()
+        self.command(f'AT+CIPSTART=0,"TCP","127.0.0.1",{out_port}'.encode())   # link 0 is taken first
+        self.assertEqual(self.read_until(b"OK\r\n"), b"0,CONNECT\r\n\r\nOK\r\n")
+        self.command(b"AT+CIPSTO=3600")
+        self.read_until(b"OK\r\n")
+        c1 = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.assertEqual(self.read_event(), ("line", "1,CONNECT"))
+        c2 = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.assertEqual(self.read_event(), ("line", "2,CONNECT"))
+        up1, up2 = bytes(range(256)) * 9 + b"\r\n", b"\x00second\xff" * 300
+        c1.sendall(up1)
+        c2.sendall(up2)
+        got = {1: bytearray(), 2: bytearray()}
+        while len(got[1]) < len(up1) or len(got[2]) < len(up2):
+            e = self.read_event()
+            self.assertEqual(e[0], "ipd", e)
+            got[e[1]].extend(e[2])
+        self.assertEqual((bytes(got[1]), bytes(got[2])), (up1, up2))
+        for c, link, body in ((c1, 1, b"HTTP/1.1 200 OK\r\n\r\n" + bytes(range(200)) * 10),
+                              (c2, 2, b"\xff\x00" * 1000)):
+            self.command(f"AT+CIPSEND={link},{len(body)}".encode())
+            self.read_until(b"> ")
+            self.send(body)
+            self.read_until(b"SEND OK\r\n")
+            rx = bytearray()
+            while len(rx) < len(body):
+                rx.extend(c.recv(65536))
+            self.assertEqual(bytes(rx), body)
+        with open(self.proxy.state_file) as fh:            # pid addr port accepted open
+            self.assertEqual(fh.read().split()[1:], ["127.0.0.1", str(port), "2", "2"])
+        self.command(b"AT+CIPCLOSE=1")                     # closed by the Next
+        self.assertEqual(self.read_until(b"OK\r\n"), b"1,CLOSED\r\n\r\nOK\r\n")
+        self.assertEqual(c1.recv(10), b"")
+        c2.close()                                         # closed by the client
+        self.assertEqual(self.read_event(), ("line", "2,CLOSED"))
+        self.command(b"AT+CIPSERVER?")
+        self.assertEqual(self.read_until(b"OK\r\n"), f"+CIPSERVER:1,{port}\r\nOK\r\n".encode())
+        self.command(b"AT+CIPMUX=0")                       # not while the server is on
+        self.assertIn(b"ERROR", self.read_until(b"ERROR\r\n"))
+        self.command(b"AT+CIPSERVER=0")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"OK\r\n")
+        self.assertTrue(self.refused(port))
+        self.assertFalse(os.path.exists(self.proxy.state_file))
+        c1.close()
+        self.assertFalse(self.errors)
+
+    def test_server_reset_and_end_close_listener(self):
+        port = self.server_on()
+        self.assertFalse(self.refused(port))
+        self.assertEqual(self.read_event(), ("line", "0,CONNECT"))
+        self.command(b"AT+RST")
+        self.read_until(b"WIFI GOT IP\r\n")
+        self.assertTrue(self.refused(port))
+        self.command(b"ATE0")
+        self.read_until(b"OK\r\n")
+        port = self.server_on()
+        self.proxy.stop_server()                           # what the modem's end does (main)
+        self.assertTrue(self.refused(port))
+
+    def test_server_needs_mux_and_free_port(self):
+        self.proxy.lan_address = lambda: "127.0.0.1"
+        self.command(b"AT+CIPSERVER=1,8080")               # CIPMUX=0
+        self.assertEqual(self.read_until(b"ERROR\r\n"), b"ERROR\r\n")
+        taken = socket.socket()
+        taken.bind(("127.0.0.1", 0))
+        taken.listen(1)
+        self.servers.append(taken)
+        self.command(b"AT+CIPMUX=1")
+        self.read_until(b"OK\r\n")
+        self.command(f"AT+CIPSERVER=1,{taken.getsockname()[1]}".encode())
+        self.assertEqual(self.read_until(b"ERROR\r\n"), b"ERROR\r\n")
+        self.command(b"AT+CIPSERVER=0")                    # nothing to stop
+        self.assertEqual(self.read_until(b"ERROR\r\n"), b"ERROR\r\n")
+
+    def test_server_switched_off(self):
+        self.proxy.server_enabled = False
+        self.proxy.lan_address = lambda: "127.0.0.1"
+        self.command(b"AT+CIPMUX=1")
+        self.read_until(b"OK\r\n")
+        self.command(b"AT+CIPSERVER=1,8080")
+        self.assertEqual(self.read_until(b"ERROR\r\n"), b"ERROR\r\n")
+        self.command(b"AT+CIFSR")
+        self.assertIn(b'STAIP,"192.0.2.2"', self.read_until(b"OK\r\n"))
+
+    def test_server_cifsr_shows_lan_address(self):
+        self.proxy.lan_address = lambda: "192.168.77.5"
+        self.command(b"AT+CIFSR")
+        self.assertIn(b'+CIFSR:STAIP,"192.168.77.5"', self.read_until(b"OK\r\n"))
+
+    def test_server_idle_timeout(self):
+        port = self.server_on()
+        self.command(b"AT+CIPSTO=1")
+        self.read_until(b"OK\r\n")
+        c = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.assertEqual(self.read_event(), ("line", "0,CONNECT"))
+        self.assertEqual(self.read_event(timeout=4), ("line", "0,CLOSED"))
+        self.assertEqual(c.recv(10), b"")
+        c.close()
+
+    def test_server_refuses_public_peers(self):
+        for addr, ok in (("192.168.1.20", True), ("10.1.2.3", True), ("172.16.0.1", True), ("172.31.255.1", True),
+                         ("169.254.3.4", True), ("127.0.0.1", True), ("fe80::1%eth0", True), ("::ffff:192.168.1.2", True),
+                         ("8.8.8.8", False), ("172.32.0.1", False), ("100.64.0.1", False), ("192.0.2.9", False),
+                         ("2001:db8::1", False), ("::ffff:8.8.8.8", False), ("junk", False)):
+            self.assertEqual(m65esp.allowed_peer(addr), ok, addr)
+        port = self.server_on()                            # the accept path asks allowed_peer
+        saved = m65esp.allowed_peer
+        m65esp.allowed_peer = lambda addr: False
+        try:
+            c = socket.create_connection(("127.0.0.1", port), timeout=5)
+            c.settimeout(2)
+            self.assertEqual(c.recv(10), b"")              # closed at once
+            c.close()
+        finally:
+            m65esp.allowed_peer = saved
+        self.command(b"AT")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"OK\r\n")   # and no CONNECT before it
+
+    def test_lan_route(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as f:
+            f.write("Iface\\tDestination\\tGateway\\tFlags\\tRefCnt\\tUse\\tMetric\\tMask\\tMTU\\tWindow\\tIRTT\n"
+                    "eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+                    "eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n")
+        try:
+            self.assertEqual(m65esp.lan_route("192.168.1.215", f.name), ("192.168.1.1", "255.255.255.0"))
+        finally:
+            os.unlink(f.name)
+
     def test_pipe_close_ends_service(self):
         self.master.close()
         self.master = None
@@ -653,6 +819,24 @@ if __name__ == "__main__":
             _hc = PipeEsp.handle_command
             PipeEsp.handle_command = lambda self, line: (self.error() if line.strip().upper() == "AT+GMR"
                                                          else _hc(self, line))
+        elif c == "noserver":
+            PipeEsp.cip_server = lambda self, cmd: self.error()
+        elif c == "nofilter":
+            m65esp.allowed_peer = lambda addr: True
+        elif c == "nostop":
+            PipeEsp.stop_server = lambda self: None
+        elif c == "nosto":
+            PipeEsp.idle_loop = lambda self, lst: None
+        elif c == "fakeip":
+            PipeEsp.station = lambda self: (m65esp.FAKE_IP, m65esp.FAKE_GW, "255.255.255.0")
+        elif c == "noroute":
+            m65esp.lan_route = lambda addr, path=None: (None, None)
+        elif c == "noswitch":
+            _init5 = PipeEsp.__setattr__
+
+            def setattr5(self, k, v):
+                _init5(self, k, True if k == "server_enabled" else v)
+            PipeEsp.__setattr__ = setattr5
         elif c == "nomux":
             _hc2 = PipeEsp.handle_command
             PipeEsp.handle_command = lambda self, line: (self.error() if line.strip().upper() == "AT+CIPMUX=1"

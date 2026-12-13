@@ -773,8 +773,17 @@ is gone after a power cycle.
   bridge's monitor UART (8N1 at the rate the core's software sets for 115,200 baud) and m65d keeps `rockchip/m65esp.py`, an ESP8266 AT-command modem,
   running on m65io's monitor pipe (TCP 4510) while the core runs.  The system's network software
   (espat driver, `.http`, `.tcpping`, the WiFi set-up program) then reaches the LAN and the internet
-  through the module: joining a network always succeeds and stores nothing, single-connection TCP, no
-  TLS, no change of the baud rate by AT command (AT+UART_CUR answers ERROR).  `zxn status` shows `esp=on(pid ..)`; `zxn esp off|on` stops / starts it.
+  through the module: joining a network always succeeds and stores nothing; single- and multi-connection
+  TCP (AT+CIPMUX=1, link ids 0-4: Nexus's socket layer, its Catalog), UDP client links (Nexus's clock:
+  NTP), AT+PING (timed as a TCP connection to port 80), the rate commands (AT+UART_CUR acknowledged:
+  the bitstream's bridge follows the rate the Next sets), no TLS.  Server mode (AT+CIPSERVER, e.g.
+  Nexus File Share): the module listens on its LAN address on the port the program asks for, only while
+  the program has its server on, and accepts private addresses only; no password is added: **anyone on
+  the LAN can reach what the Next program serves while it runs** (`M65_ZXN_ESP_SERVER=0`: server mode
+  off).  `zxn status` shows `esp=on(pid ..)` and, while the modem listens, `esp_server=ADDR:PORT`; the
+  viewer then shows the link "Served by the Next" (opened directly, not through the viewer).
+  `zxn esp off|on` stops / starts it.  An AT trace (RAM only): `touch /dev/shm/m65esp.trace.on` before
+  the core starts, then `/dev/shm/m65esp.trace`.
   `M65_ZXN_ESP=0` in m65d's environment: no modem.  While it runs, nothing else may write to TCP 4510:
   `m65ctl.py mon` refuses on core 6 (`--force`), m65d's `temps` and the viewer's character-set read
   skip the monitor.
@@ -872,7 +881,7 @@ installed by the set-up script).
   m65d before JTAG cores), `scripts/test_m65web_cores.py` (viewer).
 - Next-compatible core: `rockchip/test_m65io_cards.sh` (m65io's card per core id), `rockchip/test_m65zxn.py`
   (m65d + m65input with a fake bridge and keyboard), `rockchip/test_zxnkeys.py`,
-  `rockchip/test_m65zxncard.py`, `scripts/test_m65web_zxn.py` (viewer), `rockchip/test_m65esp.py` (the
+  `rockchip/test_m65zxncard.py`, `scripts/test_m65web_zxn.py`, `scripts/test_m65web_zxnserver.py` (viewer), `rockchip/test_m65esp.py` (the
   ESP modem against a fake monitor pipe and local TCP servers), `rockchip/test_m65zxn_esp.py` (m65d's
   modem life cycle), `rockchip/test_m65zxnlib.py` (the library, alone and through the modem), `rockchip/test_m65zxncat.py`
   (the online catalogues, offline with recorded replies in `rockchip/zxncat_samples/`); each with

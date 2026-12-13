@@ -19,7 +19,18 @@ m65d starts it while such a core runs and stops it on a core change (M65_ZXN_ESP
     to that host and port, each datagram back as one +IPD; the local port is not bound: no port is
     opened for the LAN); AT+PING="host" -> +<ms> OK / +timeout ERROR, timed as a TCP connection to
     the host's port 80 (a refusal is an answer too): no ICMP, so no extra privileges
-  * TLS (SSL), servers (CIPSERVER) and transparent mode answer ERROR
+  * server mode (AT+CIPSERVER=1[,port], default 333; needs CIPMUX=1): the module listens on its LAN
+    address (the source address of its default route), on that port only, while the program has the
+    server on; each accepted connection becomes the lowest free link id (shared with the outgoing links,
+    at most AT+CIPSERVERMAXCONN at once) with <id>,CONNECT, and is closed after AT+CIPSTO seconds without
+    traffic (default 180); only peers from private ranges (RFC 1918, link-local, loopback) are
+    accepted.  AT+CIPSERVER=0 (",1": its connections too), AT+RST and the modem's end close the listener.
+    A port in use (or below 1024 without the right) answers ERROR.  No authentication is added:
+    anyone on the LAN reaches what the Next program serves while it runs.  AT+CIFSR / AT+CIPSTA? report
+    the module's LAN address (the program shows it as its URL); --no-server (M65_ZXN_ESP_SERVER=0):
+    CIPSERVER answers ERROR and the addresses are the documentation ones.  The listener's state is in
+    SERVER_STATE (RAM) for m65d's `zxn status`.
+  * TLS (SSL) and transparent mode answer ERROR
   * blanks before "AT" are skipped (a client flushes a stuck CIPSEND with 2 KB of spaces, then "AT")
   * --trace FILE / M65_ZXN_ESP_TRACE=<file under /dev/shm> or =1 / the flag file TRACE_FLAG: every
     command line from the Next (AT+CWJAP redacted), every reply, payloads as their length and first 64
@@ -54,6 +65,7 @@ Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
 import argparse
 import csv
+import ipaddress
 import os
 import re
 import signal
@@ -77,6 +89,12 @@ STATE_DIR = "/dev/shm/m65zxncat" # the catalogue's ids and sizes (RAM)
 MUX_LINKS = 5                    # AT+CIPMUX=1: link ids 0-4
 PING_PORT = 80                   # AT+PING: the time of a TCP connection to this port
 PING_TIMEOUT = 3.0
+SERVER_PORT = 333                # AT+CIPSERVER=1 without a port (the firmware's default)
+SERVER_STO = 180                 # AT+CIPSTO: s without traffic before a served connection is closed
+SERVER_STATE = "/dev/shm/m65esp.server"   # "pid addr port accepted open" while the listener exists
+PRIVATE_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                                   "169.254.0.0/16", "127.0.0.0/8", "fe80::/10", "fc00::/7",
+                                                   "::1/128")]
 TRACE_FILE = "/dev/shm/m65esp.trace"
 TRACE_FLAG = "/dev/shm/m65esp.trace.on"   # exists when a modem starts: trace to TRACE_FILE
 TRACE_LIMIT = 16 << 20           # bytes of trace per modem start
@@ -117,6 +135,53 @@ class Trace:
         self.line("N>", "payload %d bytes: %s" % (len(data), data[:TRACE_HEX].hex()))
 
 
+def allowed_peer(addr):
+    """a connection from addr may reach the Next's server: private, link-local or loopback only"""
+    try:
+        ip = ipaddress.ip_address(addr.split("%")[0])
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return any(ip in n for n in PRIVATE_NETS if n.version == ip.version)
+
+
+def lan_address():
+    """the module's LAN address: the source address of its default route (a UDP socket is connected to a
+    documentation address: nothing is sent); None without a usable route"""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            addr = s.getsockname()[0]
+    except OSError:
+        return None
+    return None if addr.startswith(("127.", "0.")) else addr
+
+
+def lan_route(addr, path="/proc/net/route"):
+    """(gateway, netmask) of the interface that carries addr, from the kernel's route table"""
+    def ip(h):
+        return socket.inet_ntoa(int(h, 16).to_bytes(4, "little"))
+    gw, mask = None, None
+    try:
+        with open(path) as fh:
+            rows = [r.split() for r in fh.readlines()[1:]]
+    except OSError:
+        return None, None
+    a = int.from_bytes(socket.inet_aton(addr), "big")
+    for r in rows:
+        if len(r) < 8:
+            continue
+        dest, gate, m = ip(r[1]), ip(r[2]), ip(r[7])
+        if dest == "0.0.0.0" and gw is None:
+            gw = gate
+        elif gate == "0.0.0.0" and m != "0.0.0.0":
+            mi = int.from_bytes(socket.inet_aton(m), "big")
+            if a & mi == int.from_bytes(socket.inet_aton(dest), "big"):
+                mask = m
+    return gw, mask
+
+
 def trace_path(env=None, flag=TRACE_FLAG):
     """the trace file m65d's environment or the flag file asks for (RAM only), else None"""
     value = (os.environ if env is None else env).get("M65_ZXN_ESP_TRACE", "")
@@ -148,6 +213,16 @@ class EspProxy:
         self.mux = False           # AT+CIPMUX=1
         self.links = {}            # link id -> (socket, host, port, "TCP" | "UDP") with CIPMUX=1
         self.trace = None          # Trace
+        self.server_enabled = True # --no-server: AT+CIPSERVER answers ERROR
+        self.listener = None       # the server's listening socket
+        self.server_port = None
+        self.server_addr = None
+        self.server_sto = SERVER_STO
+        self.server_max = MUX_LINKS
+        self.served = set()        # link ids of accepted connections
+        self.accepted = 0          # connections accepted since the modem's start
+        self.activity = {}         # link id -> time of its last data (CIPSTO)
+        self.state_file = SERVER_STATE
         self.baud = 115200         # AT+UART_CUR (what the queries report; the bridge follows the Next)
         self.baud_def = 115200     # AT+UART_DEF / AT+UART: the rate after AT+RST
 
@@ -206,6 +281,7 @@ class EspProxy:
             return self.ok()
         if cmd in ("+RST", "+RESTORE"):
             self.close_tcp(quiet=True)
+            self.stop_server()
             self.close_links(quiet=True)
             self.mux = False
             if cmd == "+RESTORE":
@@ -250,7 +326,7 @@ class EspProxy:
         if cmd in ("+CIPMUX=0", "+CIPMUX=1"):
             want = cmd == "+CIPMUX=1"
             with self.txlock:
-                if want != self.mux and (self.sock is not None or self.links):
+                if want != self.mux and (self.sock is not None or self.links or self.listener):
                     return self.out("link is builded\r\n\r\nERROR\r\n")
                 self.mux = want
             return self.ok()
@@ -277,11 +353,36 @@ class EspProxy:
                     info += f'+CIPSTATUS:{link},"{kind}","{host}",{port},0,0\r\n'
                 return self.reply(info)
         if cmd in ("+CIPSTA?", "+CIFSR"):
+            ip, gw, mask = self.station()
             if cmd == "+CIFSR":
-                return self.reply(f'+CIFSR:STAIP,"{FAKE_IP}"\r\n+CIFSR:STAMAC,"02:00:00:00:00:02"\r\n')
-            return self.reply(f'+CIPSTA:ip:"{FAKE_IP}"\r\n'
-                              f'+CIPSTA:gateway:"{FAKE_GW}"\r\n'
-                              '+CIPSTA:netmask:"255.255.255.0"\r\n')
+                return self.reply(f'+CIFSR:STAIP,"{ip}"\r\n+CIFSR:STAMAC,"02:00:00:00:00:02"\r\n')
+            return self.reply(f'+CIPSTA:ip:"{ip}"\r\n'
+                              f'+CIPSTA:gateway:"{gw}"\r\n'
+                              f'+CIPSTA:netmask:"{mask}"\r\n')
+        if cmd.startswith("+CIPSERVER=") or cmd == "+CIPSERVER?":
+            return self.cip_server(cmd)
+        if cmd == "+CIPSTO?":
+            return self.reply(f"+CIPSTO:{self.server_sto}\r\n")
+        if cmd.startswith("+CIPSTO="):
+            try:
+                sto = int(cmd.split("=", 1)[1])
+            except ValueError:
+                return self.error()
+            if not 0 <= sto <= 7200:
+                return self.error()
+            self.server_sto = sto
+            return self.ok()
+        if cmd == "+CIPSERVERMAXCONN?":
+            return self.reply(f"+CIPSERVERMAXCONN:{self.server_max}\r\n")
+        if cmd.startswith("+CIPSERVERMAXCONN="):
+            try:
+                n = int(cmd.split("=", 1)[1])
+            except ValueError:
+                return self.error()
+            if not 1 <= n <= MUX_LINKS or self.listener:
+                return self.error()
+            self.server_max = n
+            return self.ok()
         if cmd == "+CIPDNS?":
             return self.reply(f'+CIPDNS:1,"{FAKE_GW}"\r\n')
         if cmd.startswith("+PING="):
@@ -507,6 +608,7 @@ class EspProxy:
                 if entry is None:
                     raise OSError("link closed")
                 entry[0].sendall(data)
+                self.activity[link] = time.monotonic()
             except OSError as exc:
                 self.log("link", link, "send failed:", exc)
                 self.out("SEND FAIL\r\n")
@@ -550,6 +652,7 @@ class EspProxy:
                     if not data:
                         self.close_link(link)
                         return
+                    self.activity[link] = time.monotonic()
                     self.out(f"+IPD,{link},{len(data)}:".encode() + data)
         except OSError:
             with self.txlock:
@@ -561,6 +664,9 @@ class EspProxy:
             entry = self.links.pop(link, None)
             if entry is None:
                 return
+            if link in self.served:
+                self.served.discard(link)
+                self.write_state()
             try:
                 entry[0].shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -574,6 +680,139 @@ class EspProxy:
         with self.txlock:
             for link in sorted(self.links):
                 self.close_link(link, quiet)
+
+    # ---- server mode (AT+CIPSERVER) ----
+
+    def lan_address(self):
+        return lan_address()
+
+    def station(self):
+        """(ip, gateway, netmask) the queries report: the module's own with server mode, else RFC 5737"""
+        if self.server_enabled:
+            ip = self.lan_address()
+            if ip:
+                gw, mask = lan_route(ip)
+                return ip, gw or FAKE_GW, mask or "255.255.255.0"
+        return FAKE_IP, FAKE_GW, "255.255.255.0"
+
+    def cip_server(self, cmd):
+        """AT+CIPSERVER=1[,port] / =0[,1] / ?"""
+        if cmd == "+CIPSERVER?":
+            on = self.listener is not None
+            return self.reply("+CIPSERVER:%d%s\r\n" % (on, ",%d" % self.server_port if on else ""))
+        parts = cmd.split("=", 1)[1].split(",")
+        try:
+            mode = int(parts[0])
+            arg = int(parts[1]) if len(parts) > 1 else None
+        except ValueError:
+            return self.error()
+        if len(parts) > 2 or mode not in (0, 1):
+            return self.error()
+        if mode == 0:
+            if self.listener is None:
+                return self.error()
+            self.stop_server()
+            if arg == 1:
+                with self.txlock:
+                    for link in sorted(self.served):
+                        self.close_link(link)
+            return self.ok()
+        port = SERVER_PORT if arg is None else arg
+        if not self.server_enabled or not self.mux or not 1 <= port <= 65535:
+            return self.error()
+        if self.listener is not None:
+            return self.out("no change\r\n\r\nOK\r\n") if port == self.server_port else self.error()
+        addr = self.lan_address()
+        if not addr:
+            self.log("server: no LAN address")
+            return self.error()
+        lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            lst.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            lst.bind((addr, port))
+            lst.listen(MUX_LINKS)
+        except OSError as exc:
+            lst.close()
+            self.log("server: cannot listen on %s:%d: %s" % (addr, port, exc))
+            return self.error()
+        lst.settimeout(0.5)
+        self.listener, self.server_port, self.server_addr = lst, port, addr
+        self.log("server: listening on %s:%d" % (addr, port))
+        self.write_state()
+        threading.Thread(target=self.accept_loop, args=(lst,), daemon=True).start()
+        threading.Thread(target=self.idle_loop, args=(lst,), daemon=True).start()
+        return self.ok()
+
+    def stop_server(self):
+        lst, self.listener = self.listener, None
+        if lst is not None:
+            try:
+                lst.shutdown(socket.SHUT_RDWR)   # wakes the accept in progress: the port closes now
+            except OSError:
+                pass
+            lst.close()
+            self.log("server: stopped (port %s)" % self.server_port)
+            self.server_port = None
+        self.write_state()
+
+    def write_state(self):
+        """SERVER_STATE: "pid addr port accepted open" while listening, removed otherwise"""
+        if not self.state_file:
+            return
+        try:
+            if self.listener is not None:
+                tmp = self.state_file + ".tmp"
+                with open(tmp, "w") as fh:
+                    fh.write("%d %s %d %d %d\n" % (os.getpid(), self.server_addr, self.server_port,
+                                                    self.accepted, len(self.served)))
+                os.replace(tmp, self.state_file)
+            elif os.path.exists(self.state_file):
+                os.unlink(self.state_file)
+        except OSError:
+            pass
+
+    def accept_loop(self, lst):
+        while self.running and self.listener is lst:
+            try:
+                conn, peer = lst.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            if not allowed_peer(peer[0]):
+                self.log("server: refused %s (not a private address)" % peer[0])
+                conn.close()
+                continue
+            with self.txlock:
+                free = [i for i in range(MUX_LINKS) if i not in self.links]
+                if self.listener is not lst or not free or len(self.served) >= self.server_max:
+                    self.log("server: refused %s (no free link)" % peer[0])
+                    conn.close()
+                    continue
+                link = free[0]
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                conn.settimeout(0.5)
+                self.links[link] = (conn, peer[0], peer[1], "TCP")
+                self.served.add(link)
+                self.activity[link] = time.monotonic()
+                self.accepted += 1
+                self.log("server: link %d from %s:%d" % (link, peer[0], peer[1]))
+                self.out(f"{link},CONNECT\r\n")
+                threading.Thread(target=self.mux_receive, args=(link, conn, False), daemon=True).start()
+                self.write_state()
+
+    def idle_loop(self, lst):
+        """AT+CIPSTO: a served connection without traffic for that long is closed (0 = never)"""
+        while self.running and self.listener is lst:
+            time.sleep(0.5)
+            if not self.server_sto:
+                continue
+            now = time.monotonic()
+            with self.txlock:
+                for link in sorted(self.served):
+                    if now - self.activity.get(link, now) > self.server_sto:
+                        self.log("server: link %d idle for %d s" % (link, self.server_sto))
+                        self.close_link(link)
 
     def keepalive(self, sock, busy):
         """CR LF between frames while the library makes a reply (a slow online search): .http waits for
@@ -865,6 +1104,7 @@ def main():
     ap.add_argument("--max-size", type=int, default=m65zxncat.MAX_SIZE, help="largest online file listed")
     ap.add_argument("--state-dir", default=STATE_DIR, help="the catalogue's ids and sizes ('' = RAM only)")
     ap.add_argument("--trace", metavar="FILE", help="the AT exchange to FILE (default: M65_ZXN_ESP_TRACE / %s)" % TRACE_FLAG)
+    ap.add_argument("--no-server", action="store_true", help="AT+CIPSERVER answers ERROR (M65_ZXN_ESP_SERVER=0)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
     trace = None
@@ -901,6 +1141,7 @@ def main():
             esp = PipeEsp(conn, args.stats if os.path.exists(args.stats) else None, args.verbose)
             esp.library = library
             esp.trace = trace
+            esp.server_enabled = not args.no_server
             t = threading.Thread(target=esp.service, daemon=True)
             t.start()
             while t.is_alive() and not stop.is_set():
@@ -910,6 +1151,7 @@ def main():
         finally:
             if esp:
                 esp.running = False
+                esp.stop_server()
                 esp.close_tcp(quiet=True)
                 esp.close_links(quiet=True)
                 try:
