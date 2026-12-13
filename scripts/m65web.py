@@ -171,7 +171,8 @@ LAYOUT = [
 
 
 def log(*a):
-    print(" ".join([time.strftime("%H:%M:%S")] + [str(x) for x in a]), flush=True)    # one write: threads do not mix
+    sys.stdout.write(" ".join([time.strftime("%H:%M:%S")] + [str(x) for x in a]) + "\n")   # one write: threads do not mix
+    sys.stdout.flush()
 
 
 # A tenkeyless PC keyboard (ANSI), as (KeyboardEvent.code or None for a gap, width in key units):
