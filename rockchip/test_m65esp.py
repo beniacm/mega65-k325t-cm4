@@ -16,7 +16,9 @@ Controls (each must FAIL; together every test fails under at least one): nouart 
 ERROR (the modem before the rate commands); nopace = the pacing never
 waits; cronly = a command line ends at its CR (the LF is left in the pipe and becomes the first CIPSEND
 payload byte); nogmr = AT+GMR answers ERROR; oldclose = a replaced connection's receiver closes the
-current one; noclose = a closed pipe is not noticed.  Exit 0 = all PASS.
+current one; noclose = a closed pipe is not noticed; notrace = nothing is written to the trace;
+leaktrace = the AT+CWJAP line is traced unredacted (test_trace_file, test_trace_paths_ram_only: the trace
+file's lines, hex, redacted password, RAM-only paths).  Exit 0 = all PASS.
 Copyright (C) 2026 contributors; SPDX-License-Identifier: GPL-3.0-or-later
 """
 import os
@@ -302,6 +304,63 @@ class PipeTests(unittest.TestCase):
         self.assertIn(b"STATUS:3", result)
         self.assertNotIn(b"CLOSED", result)
 
+    def read_event(self, timeout=5):
+        """('ipd', link, data) or ('line', text) from the modem's output"""
+        deadline = time.monotonic() + timeout
+        while True:
+            while self.pending[:2] == b"\r\n":
+                del self.pending[:2]
+            if self.pending.startswith(b"+IPD,") and b":" in self.pending:
+                head = self.read_until(b":")
+                fields = head[5:-1].split(b",")
+                data = self.read_exact(int(fields[-1]))
+                return ("ipd", int(fields[0]) if len(fields) == 2 else None, data)
+            if b"\r\n" in self.pending and not b"+IPD,".startswith(bytes(self.pending[:5])):
+                return ("line", self.read_until(b"\r\n")[:-2].decode())
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.master], [], [], remaining)[0]:
+                self.fail(f"Timeout waiting for an event: {bytes(self.pending[:200])!r}")
+            self.pending.extend(self.master.recv(65536))
+
+    def test_trace_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "trace")
+            self.proxy.trace = m65esp.Trace(path)
+
+            def handler(connection):
+                connection.recv(4096)
+                connection.sendall(bytes(range(100)))
+            self.command(b'AT+CWJAP="net","secret-word"')
+            self.read_until(b"OK\r\n")
+            self.connect(self.server(handler))
+            self.command(b"AT+CIPSEND=4")
+            self.read_until(b"> ")
+            self.send(b"\x01\x02\x03\x04")
+            self.read_until(b"SEND OK\r\n")
+            self.read_event()
+            self.read_until(b"CLOSED\r\n")
+            time.sleep(0.1)
+            self.proxy.trace.fh.close()
+            with open(path) as fh:
+                text = fh.read()
+        self.assertNotIn("secret-word", text)
+        self.assertIn("N> AT+CWJAP=<redacted>", text)
+        self.assertIn("N> AT+CIPSEND=4", text)
+        self.assertIn("N> payload 4 bytes: 01020304", text)
+        self.assertIn("M< +IPD,100: 100 bytes: " + bytes(range(64)).hex() + "\n", text)
+        self.assertIn("M< SEND OK\\r\\n", text)
+
+    def test_trace_paths_ram_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            flag = os.path.join(tmp, "flag")
+            self.assertIsNone(m65esp.trace_path({}, flag))
+            open(flag, "w").close()
+            self.assertEqual(m65esp.trace_path({}, flag), m65esp.TRACE_FILE)
+            self.assertEqual(m65esp.trace_path({"M65_ZXN_ESP_TRACE": "1"}, flag + "x"), m65esp.TRACE_FILE)
+            self.assertEqual(m65esp.trace_path({"M65_ZXN_ESP_TRACE": "/dev/shm/a.trace"}, flag), "/dev/shm/a.trace")
+            self.assertIsNone(m65esp.trace_path({"M65_ZXN_ESP_TRACE": "/root/a.trace"}, flag + "x"))
+            self.assertIsNone(m65esp.trace_path({"M65_ZXN_ESP_TRACE": "/dev/shm/../root/a"}, flag + "x"))
+
     def test_pipe_close_ends_service(self):
         self.master.close()
         self.master = None
@@ -407,6 +466,17 @@ if __name__ == "__main__":
             _hc = PipeEsp.handle_command
             PipeEsp.handle_command = lambda self, line: (self.error() if line.strip().upper() == "AT+GMR"
                                                          else _hc(self, line))
+        elif c == "notrace":
+            m65esp.Trace.line = lambda self, tag, text: None
+            m65esp.trace_path = lambda env=None, flag=None: None
+        elif c == "leaktrace":
+            _hc3 = PipeEsp.handle_command
+
+            def leak(self, line):
+                if self.trace:
+                    self.trace.line("N>", line.strip())
+                return _hc3(self, line)
+            PipeEsp.handle_command = leak
         elif c == "oldclose":
             control_oldclose()
         elif c == "noclose":

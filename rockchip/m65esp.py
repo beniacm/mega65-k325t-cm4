@@ -15,6 +15,9 @@ m65d starts it while such a core runs and stops it on a core change (M65_ZXN_ESP
     the bitstream's bridge follows the rate the Next programs into its UART (NET_ESP_BAUD), so .espbaud
     and programs that raise the rate work; with an older bitstream (fixed 115,200) a changed rate
     breaks the link until the Next sets 115,200 again (.http does that unless called with -x)
+  * --trace FILE / M65_ZXN_ESP_TRACE=<file under /dev/shm> or =1 / the flag file TRACE_FLAG: every
+    command line from the Next (AT+CWJAP redacted), every reply, payloads as their length and first 64
+    bytes in hex, connection events; RAM only (the module's flash never gets a log), at most TRACE_LIMIT
   * writes to m65io are paced: never more than PIPE_WINDOW bytes the bridge has not taken yet
     (m65io's stats file, mon_in), so m65io's 64 KB input queue never fills; m65io rewrites the stats
     every 0.5 s, so the modem delivers at most about PIPE_WINDOW / 0.5 s = 96 KB/s (about 960 kbaud)
@@ -25,7 +28,7 @@ m65d starts it while such a core runs and stops it on a core change (M65_ZXN_ESP
     being made the modem sends CR LF every KEEPALIVE_S (the app's .http skips bytes between frames and
     restarts its no-data time-out on each); every other host is a normal TCP connection
 
-Run:   python3 m65esp.py [--host 127.0.0.1] [--port 4510] [--stats /run/m65io.stats]
+Run:   python3 m65esp.py [--host 127.0.0.1] [--port 4510] [--stats /run/m65io.stats] [--trace FILE]
                          [--library DIR [--library-only] [--sources local,zxdb]
                           [--max-size BYTES] [--state-dir /dev/shm/m65zxncat]] [-v]
 Test:  python3 test_m65esp.py; python3 test_m65zxnlib.py, test_m65zxncat.py (the library)
@@ -60,6 +63,55 @@ PIPE_WINDOW = 49152              # bytes written to m65io that the bridge has no
 UART_MIN, UART_MAX = 300, 5000000   # AT+UART* rates accepted (the Next's UART reaches 28 MHz / 6 and more)
 KEEPALIVE_S = 0.5                # filler period while the library makes a reply
 STATE_DIR = "/dev/shm/m65zxncat" # the catalogue's ids and sizes (RAM)
+TRACE_FILE = "/dev/shm/m65esp.trace"
+TRACE_FLAG = "/dev/shm/m65esp.trace.on"   # exists when a modem starts: trace to TRACE_FILE
+TRACE_LIMIT = 16 << 20           # bytes of trace per modem start
+TRACE_HEX = 64                   # payload bytes shown in hex
+
+
+class Trace:
+    """the AT exchange as text lines: N> from the Next, M< from the modem, -- events"""
+
+    def __init__(self, path, limit=TRACE_LIMIT):
+        self.fh = open(path, "a", buffering=1)
+        self.limit, self.size, self.t0 = limit, 0, time.monotonic()
+        self.lock = threading.Lock()
+        self.fh.write("=== m65esp %s start %s pid %d\n" % (VERSION, time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid()))
+
+    def line(self, tag, text):
+        with self.lock:
+            if self.size > self.limit:
+                return
+            s = "%10.3f %s %s\n" % (time.monotonic() - self.t0, tag, text)
+            self.size += len(s)
+            try:
+                self.fh.write(s)
+                if self.size > self.limit:
+                    self.fh.write("=== trace limit reached\n")
+            except OSError:
+                self.size = self.limit + 1
+
+    @staticmethod
+    def show(data):
+        """modem output: text with CR / LF visible; +IPD frames as header, length and hex"""
+        if data.startswith(b"+IPD,") and b":" in data[:24]:
+            head, _, body = data.partition(b":")
+            return "%s: %d bytes: %s" % (head.decode("ascii", "replace"), len(body), body[:TRACE_HEX].hex())
+        return data.decode("ascii", "backslashreplace").replace("\r", "\\r").replace("\n", "\\n")
+
+    def payload(self, data):
+        self.line("N>", "payload %d bytes: %s" % (len(data), data[:TRACE_HEX].hex()))
+
+
+def trace_path(env=None, flag=TRACE_FLAG):
+    """the trace file m65d's environment or the flag file asks for (RAM only), else None"""
+    value = (os.environ if env is None else env).get("M65_ZXN_ESP_TRACE", "")
+    if value in ("", "0"):
+        return TRACE_FILE if os.path.exists(flag) else None
+    path = TRACE_FILE if value == "1" else value
+    return path if os.path.realpath(path).startswith("/dev/shm/") else None
+
+
 
 
 class EspProxy:
@@ -83,11 +135,14 @@ class EspProxy:
         self.library = None        # m65zxncat.Merger: answers zxdb-dl's API host on the module
         self.baud = 115200         # AT+UART_CUR (what the queries report; the bridge follows the Next)
         self.baud_def = 115200     # AT+UART_DEF / AT+UART: the rate after AT+RST
+        self.trace = None          # Trace
 
-    def out(self, data):
+    def out(self, data, traced=True):
         if isinstance(data, str):
             data = data.encode("ascii", "replace")
         with self.txlock:
+            if self.trace and traced:
+                self.trace.line("M<", Trace.show(data))
             try:
                 self.write(data)
             except OSError as exc:
@@ -98,6 +153,8 @@ class EspProxy:
     def log(self, *args):
         if self.verbose:
             print("m65esp:", *args, file=sys.stderr, flush=True)
+        if self.trace:
+            self.trace.line("--", " ".join(str(a) for a in args))
 
     def ok(self):
         self.out("OK\r\n")
@@ -118,7 +175,11 @@ class EspProxy:
         raw = line[2:].strip()
         cmd = raw.upper()
         # the WiFi password never reaches a log
-        self.log("cmd:", "AT+CWJAP=<redacted>" if cmd.startswith("+CWJAP") and "=" in cmd else line)
+        shown = "AT+CWJAP=<redacted>" if cmd.startswith("+CWJAP") and "=" in cmd else line
+        if self.verbose:
+            print("m65esp: cmd:", shown, file=sys.stderr, flush=True)
+        if self.trace:
+            self.trace.line("N>", shown)
         if cmd.startswith("+UART"):
             return self.uart(cmd)
         name, separator, value = raw.partition("=")
@@ -319,6 +380,8 @@ class EspProxy:
         if data is None:
             self.close_tcp(quiet=True)
             return self.out("SEND FAIL\r\n")
+        if self.trace:
+            self.trace.payload(data)
         # a fast server can answer before sendall returns: SEND OK before any +IPD, each frame whole
         with self.txlock:
             sock = self.sock
@@ -394,7 +457,7 @@ class EspProxy:
                 continue
             # echo text only: binary bytes (a runaway memory dump) are never echoed
             if self.echo and (32 <= byte[0] < 127 or byte in b"\r\n"):
-                self.out(byte)
+                self.out(byte, traced=False)
             # the whole CR LF is consumed before a CIPSEND payload is read
             if byte == b"\n":
                 if overflow:
@@ -537,8 +600,17 @@ def main():
                     help="with --library: sources in order (%s)" % ",".join(m65zxncat.ALL_SOURCES))
     ap.add_argument("--max-size", type=int, default=m65zxncat.MAX_SIZE, help="largest online file listed")
     ap.add_argument("--state-dir", default=STATE_DIR, help="the catalogue's ids and sizes ('' = RAM only)")
+    ap.add_argument("--trace", metavar="FILE", help="the AT exchange to FILE (default: M65_ZXN_ESP_TRACE / %s)" % TRACE_FLAG)
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+    trace = None
+    tpath = args.trace or trace_path()
+    if tpath:
+        try:
+            trace = Trace(tpath)
+            print("m65esp: AT trace to %s" % tpath, flush=True)
+        except OSError as exc:
+            print("m65esp: no trace (%s)" % exc, flush=True)
     library = None
     if args.library:
         say = lambda m: print("m65esp: " + m, flush=True)       # noqa: E731
@@ -564,6 +636,7 @@ def main():
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             esp = PipeEsp(conn, args.stats if os.path.exists(args.stats) else None, args.verbose)
             esp.library = library
+            esp.trace = trace
             t = threading.Thread(target=esp.service, daemon=True)
             t.start()
             while t.is_alive() and not stop.is_set():
