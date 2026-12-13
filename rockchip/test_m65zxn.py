@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """test_m65zxn.py -- m65d with the Next-compatible core (core id 6), on the PC.
 
-  python3 rockchip/test_m65zxn.py [--work DIR] [--control nokeys|mousesign|no6|nohold|nosame]
+  python3 rockchip/test_m65zxn.py [--work DIR] [--control nokeys|mousesign|no6|nohold|nosame|norate|
+                                   nowheel|wheelsign|nodrop]
 
 A fake spidev records every SPI frame and answers STATUS as a bridge with a settable core id (52), the
 Next's magic 'N' (64) and two free mailbox slots (61); the real m65input.InputHub (device scan off)
@@ -10,8 +11,15 @@ Checks on core 6: a USB key -> CORE_PUT KEYS with its PS/2 set-2 make / break (A
 E0 key, Page Up as a key and never as the MEGA65's RESTORE bit), `type` (capitals with CAPS SHIFT),
 `key ENTER`, `zxn nmi` (F9 tap), `mouse 5 3` (one MOUSE group, up > 0), `zxn status`, caps;
 unchanged on core 1 (no CORE_PUT; the key in the INPUT matrix) and core 5 (the X16's IBM key numbers).
+Mouse on core 6 (the viewer's `mouse dx dy b wheel` and a USB mouse): signs, buttons, the wheel (PS/2
+sense: dz = -wheel), a fast move arrives in full but never more than 100 counts per axis within 20 ms
+(the core's 8-bit Kempston counters), USB movement beyond the backlog is dropped, no input = no frame,
+`zxn mouse` sums; core 5: `mouse` with a wheel argument still gives the same PS/2 packets; core 1: the
+1351 path unchanged.
 Controls (each must FAIL): nokeys = the key translation returns nothing; mousesign = the mouse's
-y sign flipped; no6 = m65input does not know core 6; nohold = typed keys released at once; nosame = no extra gap before a repeated key.  Exit 0 = all PASS."""
+y sign flipped; no6 = m65input does not know core 6; nohold = typed keys released at once; nosame = no
+extra gap before a repeated key; norate = no rate limit on core 6; nowheel = m65d drops the wheel argument;
+wheelsign = the wheel's sign flipped; nodrop = no USB backlog limit.  Exit 0 = all PASS."""
 import os
 import struct
 import subprocess
@@ -64,6 +72,7 @@ import m65input  # noqa: E402
 m65input.inotify_dev_input = lambda: None
 m65input.InputHub.scan = lambda self: None
 import zxnkeys  # noqa: E402
+import m65x16  # noqa: E402
 import m65d as m  # noqa: E402
 
 if CONTROL == "nokeys":
@@ -79,6 +88,16 @@ elif CONTROL == "nosame":
     m65zxn.Next.queue_strokes.__defaults__ = (0.06, 0.06, 0.06)
 elif CONTROL == "no6":
     m65input.zxnkeys.ZXN_CORE_ID = 99
+elif CONTROL == "norate":
+    m65input.ZXN_MOUSE_RATE = m65input.ZXN_MOUSE_BURST = 1e9
+elif CONTROL == "nowheel":
+    _mm = m65input.InputHub.move_mouse
+    m65input.InputHub.move_mouse = lambda self, dx, dy, wheel=0: _mm(self, dx, dy)
+elif CONTROL == "wheelsign":
+    _mg = zxnkeys.mouse_groups
+    m65input.zxnkeys.mouse_groups = lambda x, y, w, b: _mg(x, y, -w, b)
+elif CONTROL == "nodrop":
+    m65input.ZXN_MOUSE_BACKLOG = 1e9
 
 fails = []
 
@@ -109,6 +128,8 @@ rfd, wfd = os.pipe()
 os.set_blocking(rfd, False)
 d.inp.devs[rfd] = m65input.Dev(rfd, "/dev/input/fake", {"kbd"}, "fake", None)
 d.inp.paths["/dev/input/fake"] = rfd
+mrfd, mwfd = os.pipe()                              # a fake USB mouse
+os.set_blocking(mrfd, False)
 
 
 def run(sec, until=None):
@@ -126,6 +147,39 @@ def ev(code, val):
     rec += struct.pack(m65input.EVENT_FMT, int(t), int((t % 1) * 1e6), m65input.EV_SYN, 0, 0)
     os.write(wfd, rec)
     run(0.1)
+
+
+def rel(code, val):
+    """one USB mouse report (EV_REL + SYN) from the fake mouse"""
+    t = time.monotonic()
+    rec = struct.pack(m65input.EVENT_FMT, int(t), int((t % 1) * 1e6), m65input.EV_REL, code, val)
+    rec += struct.pack(m65input.EVENT_FMT, int(t), int((t % 1) * 1e6), m65input.EV_SYN, 0, 0)
+    os.write(mwfd, rec)
+
+
+def s8(v):
+    return v - 256 if v > 127 else v
+
+
+def groups(since):
+    """MOUSE groups since a time: [(time, buttons, dx, dy (up > 0), dz (4-bit signed))]"""
+    out = []
+    for t, f in frames:
+        if t >= since and f[0] == 0x90 and f[3] == 0x03:
+            p = bytes(f[4:3 + (f[1] << 8 | f[2])])
+            for i in range(0, len(p) - 3, 4):
+                out.append((t, p[i], s8(p[i + 1]), s8(p[i + 2]), p[i + 3] - 16 if p[i + 3] > 7 else p[i + 3]))
+    return out
+
+
+def window_peak(gs, win=0.02):
+    """largest |sum| of one axis over the groups sent within `win` seconds"""
+    peak = 0
+    for i, g in enumerate(gs):
+        sx = sum(h[2] for h in gs[i:] if h[0] - g[0] < win)
+        sy = sum(h[3] for h in gs[i:] if h[0] - g[0] < win)
+        peak = max(peak, abs(sx), abs(sy))
+    return peak
 
 
 def puts(since, sub=None):
@@ -189,6 +243,48 @@ t = time.time(); r = d.command("mouse 5 3"); run(0.3)
 mp = puts(t, 0x03)
 check(r.startswith("ok") and mp and mp[0][1:5] == bytes([0, 5, 3, 0]),
       "mouse 5 3 -> MOUSE group buttons 0, dx 5, dy 3 (up > 0) (got %s)" % [p.hex() for p in mp])
+# ---- mouse on core 6 (the viewer: m65d `mouse dx dy b wheel`, dy > 0 = up, wheel > 0 = away)
+d.command("zxn mouse reset")
+t = time.time(); run(0.3)
+check(not groups(t), "M0 control: no input -> no MOUSE frame")
+t = time.time(); r = d.command("mouse 30 -20 1 2"); run(0.3)
+g = groups(t)
+check(r.startswith("ok") and sum(x[2] for x in g) == 30 and sum(x[3] for x in g) == -20 and g and g[0][1] == 1
+      and sum(x[4] for x in g) == -2,
+      "M1 mouse 30 -20 1 2 -> dx +30, dy -20 (down), left button, wheel 2 away = dz -2 (got %s)" % g)
+t = time.time(); d.command("mouse 0 0 2"); run(0.2); d.command("mouse 0 0 0"); run(0.2)
+g = groups(t)
+check([x[1] for x in g] == [2, 0], "M2 right button down / up as two groups (got %s)" % g)
+t = time.time(); d.command("mouse 0 0 0 -3"); run(0.2)
+g = groups(t)
+check(sum(x[4] for x in g) == 3 and not any(x[2] or x[3] for x in g), "M3 wheel 3 toward the user -> dz +3 (got %s)" % g)
+for what, cmd, ax, total in (("right", "mouse 1000 0", 2, 1000), ("left", "mouse -1000 0", 2, -1000),
+                             ("up", "mouse 0 1000", 3, 1000), ("down", "mouse 0 -1000", 3, -1000)):
+    t = time.time(); d.command(cmd); run(0.8)
+    g = groups(t)
+    got = sum(x[ax] for x in g)
+    check(got == total and window_peak(g) <= 110,
+          "M4 fast %s %d: all of it arrives (%d), <= 100 (+ timing) per 20 ms (peak %d, %d groups over %.2f s)"
+          % (what, total, got, window_peak(g), len(g), (g[-1][0] - g[0][0]) if g else 0))
+r = d.command("zxn mouse")
+pk = int(r.split("peak=")[1].split()[0]) if "peak=" in r else -1
+check(r.startswith("ok zxn mouse x=30 y=-20 z=1 b=0") and 0 < pk <= 100,
+      "M5 zxn mouse: the sums sent (z: -2 + 3) and the daemon's own 20 ms peak <= 100 (%s)" % r)
+d.inp.devs[mrfd] = m65input.Dev(mrfd, "/dev/input/fakemouse", {"mouse"}, "fakemouse", None)
+d.inp.paths["/dev/input/fakemouse"] = mrfd
+t = time.time(); rel(m65input.REL_X, 40); rel(m65input.REL_Y, 25); run(0.2)
+g = groups(t)
+check(sum(x[2] for x in g) == 40 and sum(x[3] for x in g) == -25, "M6 USB mouse right 40, down 25 -> dx 40, dy -25 (got %s)" % g)
+t = time.time(); rel(m65input.REL_WHEEL, 1); run(0.2)
+g = groups(t)
+check(sum(x[4] for x in g) == -1, "M7 USB wheel 1 notch away -> dz -1 (got %s)" % g)
+t = time.time(); rel(m65input.REL_X, 5000); run(0.8)
+g = groups(t)
+got = sum(x[2] for x in g)
+check(200 <= got <= 300 and window_peak(g) <= 110,
+      "M8 USB burst 5000 counts: the backlog (200 + burst) arrives, the rest is dropped (%d, peak %d)" % (got, window_peak(g)))
+del d.inp.devs[mrfd]
+del d.inp.paths["/dev/input/fakemouse"]
 t = time.time(); r = d.command("zxn audio_bypass 1"); run(0.1)
 check(r == "ok zxn audio_bypass 1" and puts(t, 0x06) == [bytes([6, 1])], "zxn audio_bypass 1 -> DIAG frame 06 01")
 r = d.command("zxn status")
@@ -204,12 +300,20 @@ t = time.time(); ev(KEY_A, 1); run(0.1)
 held = any(f[0] == 0x30 and any(f[4:13]) for tt, f in frames if tt >= t)
 ev(KEY_A, 0); run(0.1)
 check(d.core == 1 and not puts(t) and held, "core 1: no CORE_PUT, the key in the INPUT matrix")
+r1 = d.command("mouse 10 0 0 5"); run(0.2)
+check(r1.startswith("ok pots") and d.inp.ax.target == 10 and not puts(time.time() - 0.2),
+      "core 1: mouse 10 0 0 5 -> the 1351 path (x target 10, no CORE_PUT; %s)" % r1)
+d.command("mouse off")
 check(d.command("zxn nmi").startswith("err"), "core 1: zxn refused")
 # ---- core 5 unchanged (IBM key numbers, not PS/2)
 new_core(5)
 t = time.time(); ev(KEY_A, 1); ev(KEY_A, 0); run(0.1)
 k = keybytes(t)
 check(d.core == 5 and k == bytes([31, 31 | 0x80]), "core 5: A -> the X16's IBM key 31 / 31+128 (got %s)" % k.hex())
+t = time.time(); d.command("mouse 300 -2 1 4"); run(0.2)
+xp = b"".join(p[1:] for p in puts(t, 0x03))
+check(xp == m65x16.mouse_packet(255, -2, 1) + m65x16.mouse_packet(45, 0, 1),
+      "core 5: mouse 300 -2 1 4 -> the X16's PS/2 packets as before, wheel ignored (got %s)" % xp.hex())
 
 print("%s (%d failed)%s" % ("ALL PASS" if not fails else "FAILED", len(fails),
                             " control %s" % CONTROL if CONTROL else ""))

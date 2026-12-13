@@ -21,10 +21,12 @@ MJPEG stream plus the browser's keyboard, forwarded to m65d's control port on th
   starts the capture when needed and skips the first 25 frames after a start (stale frames).
 - Mouse: the Mouse button captures the browser's mouse (pointer lock; afterwards a click on the
   picture captures it again); Esc or Ctrl+Alt+M releases it.  The page sums the movement and posts
-  it ~50 times a second (only when something changed) as /mouse {sid, seq, dx, dy, b} (dy grows
-  downward, b: 1 left, 2 right, 4 middle); the server sends m65d `mouse dx -dy b` on a connection
+  it ~50 times a second (only when something changed) as /mouse {sid, seq, dx, dy, b, w} (dy grows
+  downward, b: 1 left, 2 right, 4 middle, w: wheel notches, toward the user = +); the server sends
+  m65d `mouse dx -dy b` (`mouse dx -dy b -w` when the wheel turned: the Next's wheel) on a connection
   of its own (the key path never waits for it), at most 50 a second and 255 counts per axis each
   (the rest follows; an X16 reads one PS/2 packet per frame), summing what arrives meanwhile.
+  The Next-compatible core: its Kempston mouse, 1 count per browser pixel (m65d limits the rate).
   Buttons are let go when the capture ends, the page loses focus or stops reporting for 1.5 s.
   Touch: with the Mouse button on, a drag on the picture moves, a tap clicks left, a two-finger tap
   right.  /state tells the page the running core (m65d `core`) to name the mouse it drives.
@@ -673,6 +675,7 @@ class Mouse:
     X16 reads one PS/2 packet per frame from a 5-packet queue), the rest follows.  Button changes
     are queued, so a click shorter than a command's round trip is still seen."""
     STEP = 255
+    WSTEP = 32              # wheel notches per command
     INTERVAL = 0.02
     TIMEOUT = 1.5           # buttons held without a report for this long are let go
 
@@ -680,6 +683,7 @@ class Mouse:
         self.host, self.port = host, port
         self.cv = threading.Condition()
         self.dx = self.dy = 0           # not yet sent (page convention: dy down)
+        self.dw = 0                     # wheel notches not yet sent (page convention: toward the user +)
         self.bq = []                    # button states not yet sent, oldest first
         self.b = 0                      # latest button state from the page
         self.sent_b = 0                 # what m65d has
@@ -698,17 +702,18 @@ class Mouse:
             self.bq = (self.bq + [b])[-16:]
         self.b = b
 
-    def update(self, sid, seq, dx, dy, b):
+    def update(self, sid, seq, dx, dy, b, w=0):
         with self.cv:
             if sid == self.owner and seq <= self.seq:
                 return                  # late or repeated report
-            if sid != self.owner and not (dx or dy or b):
+            if sid != self.owner and not (dx or dy or b or w):
                 return                  # another page's idle report must not release buttons
             self.owner, self.seq, self.stamp = sid, seq, time.time()
             if self.busy:
                 return
             self.dx += dx
             self.dy += dy
+            self.dw += w
             self.set_buttons(b)
             self.cv.notify()
 
@@ -764,7 +769,7 @@ class Mouse:
         last = 0.0
         while True:
             with self.cv:
-                if not self.cv.wait_for(lambda: self.dx or self.dy or self.bq, timeout=10.0):
+                if not self.cv.wait_for(lambda: self.dx or self.dy or self.dw or self.bq, timeout=10.0):
                     self.close()        # idle: do not keep a connection open at m65d
                     continue
             pause = last + self.INTERVAL - time.time()
@@ -773,10 +778,13 @@ class Mouse:
             with self.cv:
                 sx = max(-self.STEP, min(self.STEP, self.dx))
                 sy = max(-self.STEP, min(self.STEP, self.dy))
+                sw = max(-self.WSTEP, min(self.WSTEP, self.dw))
                 self.dx -= sx
                 self.dy -= sy
+                self.dw -= sw
                 b = self.bq[0] if self.bq else self.sent_b
-            ok = self.command("mouse %d %d %d" % (sx, -sy, b))
+            # m65d: dy > 0 = up, wheel > 0 = away from the user (evdev); the wheel only when it turned
+            ok = self.command("mouse %d %d %d" % (sx, -sy, b) + (" %d" % -sw if sw else ""))
             last = time.time()
             with self.cv:
                 self.cmds += 1
@@ -2197,7 +2205,7 @@ Ctrl = CTRL &nbsp; Alt = ALT &nbsp; Right Alt or Win = MEGA &nbsp; Tab = TAB &nb
 The browser keeps a few combinations for itself (Ctrl+W, Ctrl+T, Ctrl+N, Alt+Tab).<br>
 Click the picture first so the page has the keyboard.<br>
 Mouse button: your mouse moves the machine's mouse (after that a click on the picture captures it again).<br>
-Esc or Ctrl+Alt+M lets it go; while the mouse is captured, Esc is not sent to the machine.  Touch screens (Mouse on):<br>
+Esc or Ctrl+Alt+M lets it go; while the mouse is captured, Esc is not sent to the machine.  The Next-compatible core: the wheel, too.  Touch screens (Mouse on):<br>
 drag on the picture = move, tap = left button, two-finger tap = right button.</div>
 <script>
 const sid = Math.random().toString(36).slice(2);
@@ -2479,15 +2487,22 @@ sndLabel();
 // changes are queued so a click shorter than a round trip still arrives.  Buttons go up when the
 // capture ends, the page loses focus or is hidden (the server lets them go after 1.5 s without a
 // report: held buttons are repeated every 0.4 s).  Touch (armed): drag = move, tap = left button,
-// two-finger tap = right button.
+// two-finger tap = right button.  The wheel (captured only) is posted as w, notches toward the user = +
+// (the Next's Kempston wheel; the other cores have none).
 const bmouse = document.getElementById('bmouse'), bmsp = document.getElementById('bmsp'),
   mst = document.getElementById('mst'), mhint = document.getElementById('mhint'), MSPEEDS = [0.5, 1, 2];
-let mArmed = false, mLocked = false, mAx = 0, mAy = 0, mB = 0, mTapB = 0, mBq = [], mSentB = 0, mSeq = 0,
+let mArmed = false, mLocked = false, mAx = 0, mAy = 0, mAw = 0, mB = 0, mTapB = 0, mBq = [], mSentB = 0, mSeq = 0,
   mBusy = false, mLast = 0, mSpeed = 1, mCore = '', mPorts = '', mEscUntil = 0, mPosts = 0;
 // counts per browser pixel: a 1351 as the module's USB path (2 PC counts per 1351 count; the daemon
-// also limits a 1351 to ~1100 counts/s), PS/2 (X16) and the Amiga counters 1:1; times the speed
+// also limits a 1351 to ~1100 counts/s), PS/2 (X16, the Next) and the Amiga counters 1:1; times the speed
 function mBase(){ return (mCore == 'mega65' || mCore == 'c64') ? 0.5 : 1; }
 function mAdd(dx, dy){ const f = mSpeed * mBase(); mAx += dx * f; mAy += dy * f; }
+// a wheel event -> notches (toward the user = +): wheelDeltaY is 120 per notch where it exists,
+// otherwise deltaY by its unit (pixels: ~100 per notch, lines: 3 per notch, pages: 1)
+function mWheel(e){
+  const n = e.wheelDeltaY ? -e.wheelDeltaY / 120 : e.deltaMode == 1 ? e.deltaY / 3 : e.deltaMode == 2 ? e.deltaY : e.deltaY / 100;
+  mAw += n; mTick();
+}
 function mSetB(){
   const b = mB | mTapB, last = mBq.length ? mBq[mBq.length - 1] : mSentB;
   if (b != last) mBq.push(b);
@@ -2497,11 +2512,13 @@ function mBtn(bit, on){ mB = on ? (mB | bit) : (mB & ~bit); mSetB(); }
 function mTap(bit){ mTapB = bit; mSetB(); setTimeout(() => { mTapB = 0; mSetB(); }, 100); }
 function mTick(){
   if (mBusy) return;
-  const ix = Math.trunc(mAx), iy = Math.trunc(mAy), now = performance.now();
+  const ix = Math.trunc(mAx), iy = Math.trunc(mAy), iw = Math.trunc(mAw), now = performance.now();
   const b = mBq.length ? mBq[0] : mSentB;
-  if (!ix && !iy && b == mSentB && !(b && now - mLast > 400)) return;
-  mAx -= ix; mAy -= iy; if (mBq.length) mBq.shift(); mSentB = b; mLast = now; mBusy = true; mPosts++;
-  fetch('/mouse', {method:'POST', body: JSON.stringify({sid: sid, seq: ++mSeq, dx: ix, dy: iy, b: b})})
+  if (!ix && !iy && !iw && b == mSentB && !(b && now - mLast > 400)) return;
+  mAx -= ix; mAy -= iy; mAw -= iw; if (mBq.length) mBq.shift(); mSentB = b; mLast = now; mBusy = true; mPosts++;
+  const body = {sid: sid, seq: ++mSeq, dx: ix, dy: iy, b: b};
+  if (iw) body.w = iw;
+  fetch('/mouse', {method:'POST', body: JSON.stringify(body)})
     .catch(()=>{}).finally(() => { mBusy = false; if (mBq.length) mTick(); });
 }
 setInterval(mTick, 20);
@@ -2511,6 +2528,7 @@ function mInfo(){
   if (mCore == 'mega65' || mCore == 'c64') return 'Mouse: 1351 in joystick port ' + (sw ? 1 : 2);
   if (mCore == 'x16') return 'Mouse: the X16 mouse (BASIC: MOUSE 1 shows it)';
   if (mCore == 'amiga' || mCore == 'vixen32') return 'Mouse: Amiga mouse in port ' + (sw ? 2 : 1);
+  if (pageFam == 'zxn') return 'Mouse: the Kempston mouse with its wheel';   // (applyCore sets pageFam first)
   return '';
 }
 function mPaint(){
@@ -2535,6 +2553,7 @@ document.addEventListener('mousedown', e => { if (!mLocked) return; e.preventDef
 document.addEventListener('mouseup', e => { if (!mLocked) return; e.preventDefault(); if (MBIT[e.button]) mBtn(MBIT[e.button], false); });
 document.addEventListener('contextmenu', e => { if (mLocked || (mArmed && e.target == scr)) e.preventDefault(); });
 document.addEventListener('auxclick', e => { if (mLocked) e.preventDefault(); });
+document.addEventListener('wheel', e => { if (!mLocked) return; e.preventDefault(); mWheel(e); }, {passive: false});
 scr.addEventListener('click', () => { if (mArmed && !mLocked) mCapture(); });
 bmouse.onclick = () => {
   if (mArmed) { mArmed = false; if (mLocked) document.exitPointerLock(); mUp(); }
@@ -2581,9 +2600,9 @@ function tEnd(e){
 }
 scr.addEventListener('touchend', tEnd, {passive: false});
 scr.addEventListener('touchcancel', tEnd, {passive: false});
-window.m65mouse = {add: mAdd, btn: mBtn, tap: mTap, tick: mTick, lock: mLockChanged,       // test hook
+window.m65mouse = {add: mAdd, btn: mBtn, tap: mTap, tick: mTick, lock: mLockChanged, wheel: mWheel,   // test hook
   core: (c, p) => { mCore = c; mPorts = p || ''; mPaint(); },
-  state: () => ({armed: mArmed, locked: mLocked, ax: mAx, ay: mAy, b: mB | mTapB, bq: mBq.slice(), sentB: mSentB,
+  state: () => ({armed: mArmed, locked: mLocked, ax: mAx, ay: mAy, aw: mAw, b: mB | mTapB, bq: mBq.slice(), sentB: mSentB,
                  seq: mSeq, posts: mPosts, speed: mSpeed, base: mBase(), info: mst.textContent, down: [...down]})};
 mPaint();
 // ---- the page follows the running core (/state): title, buttons, help, on-screen keyboard, mouse line
@@ -3182,7 +3201,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 lim = lambda v: max(-4096, min(4096, int(v)))
                 self.mouse.update(str(body.get("sid")), int(body.get("seq", 0)), lim(body.get("dx", 0)),
-                                  lim(body.get("dy", 0)), int(body.get("b", 0)) & 7)
+                                  lim(body.get("dy", 0)), int(body.get("b", 0)) & 7, lim(body.get("w", 0)))
             except (TypeError, ValueError):
                 self.reply(400, "{}")
                 return

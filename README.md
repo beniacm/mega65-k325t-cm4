@@ -315,7 +315,7 @@ Stream a log to the PC to keep it: `ssh root@<module> tail -F /run/m65/m65d.log 
 | `key <NAME> [ms]`, `keys c0 .. c8 [dd]` | tap a key; hold a raw matrix state (9 hex columns, optional 10th: `10` up, `20` left) |
 | `pckeys <code,...>` | X16 and the Next-compatible core: the PC keys held, Linux key codes in press order |
 | `joy <a> <b>`, `joyswap` | joystick bits (b0 up b1 down b2 left b3 right b4 fire); swap ports |
-| `mouse <dx> <dy> [btn]`, `mouse off`, `pots ...` | mouse (1351, Amiga mouse or X16 PS/2); raw POT values |
+| `mouse <dx> <dy> [btn] [wheel]`, `mouse off`, `pots ...` | mouse (1351, Amiga mouse, X16 or Next PS/2; wheel: the Next); raw POT values |
 | `restore 0\|1`, `capslock 0\|1` | RESTORE, CAPS LOCK |
 | `sd [auto\|image]` | MEGA65 SD buses: J12 card used when present, or bus 0 only; reply: mode, J12 card detect, bus in use |
 | `ethremote [on\|off]` | the MEGA65's DIP switch 2 (Ethernet remote control) |
@@ -370,7 +370,8 @@ Select = RETURN, Mode = RUN/STOP.  On the X16 up to four pads are SNES pads.  Th
 no `xpad`, `hid-sony` or `hid-nintendo`: X-input pads, DS3 and Switch Pro pads are not seen.
 
 Mouse: a 1351 on port 2 (MEGA65, C64; movement rate-limited like a real 1351), an Amiga mouse on
-port 1 (Amiga, VIXEN-32), a PS/2 mouse on the X16.
+port 1 (Amiga, VIXEN-32), a PS/2 mouse on the X16, the Kempston mouse with its wheel on the Next
+(at most 100 counts per axis in 20 ms: its 8-bit counters never wrap for a program reading once per frame).
 
 Latency from a USB event to the INPUT register: p50 0.46 ms, p99 0.7 ms (`m65ctl latency`,
 `rockchip/input_bench.py`); the device's USB polling interval (up to 8 ms for office keyboards)
@@ -444,7 +445,8 @@ transfers, for the MEGA65 core, the X16 core and the Next-compatible core (its v
   - Movement is summed and sent at most 50 times a second as m65d `mouse dx dy b`: at most 255
     counts per axis each, and no movement is lost.
   - On the MEGA65 the mouse is a 1351 in port 2 (port 1 after joyswap). On the X16 it is the
-    machine's PS/2 mouse (`MOUSE 1` in BASIC shows it).
+    machine's PS/2 mouse (`MOUSE 1` in BASIC shows it). On the Next it is the Kempston mouse, one
+    count per browser pixel, and the wheel turns its wheel.
   - Speed setting: 0.5x / 1x / 2x.
   - Touch: with Mouse on, a drag moves, a tap is the left button and a two-finger tap the right.
   - Buttons are released when the capture ends, the page loses focus, or reports stop for 1.5 s.
@@ -753,9 +755,9 @@ is gone after a power cycle.
 - **Input:** USB keys go to the core's own PS/2 keyboard decoder as set-2 bytes, with its default
   keymap: Shift = CAPS SHIFT, Ctrl = SYMBOL SHIFT, Esc = BREAK, F4 reset, F9 / Left Win NMI, F10 /
   Right Win drive; Page Up and Caps Lock are keys there, never the MEGA65's RESTORE.  The mouse goes
-  as PS/2 movement, pads as MD pads (two ports).
+  as PS/2 movement with the wheel (the Kempston mouse; rate-limited), pads as MD pads (two ports).
 - **Commands:** `zxn status` (the core's STATUS decoded: 50 / 60 Hz, CPU speed, card commands,
-  mailbox, reset counters), `zxn nmi|drive|soft_reset|5060|turbo|expbus_on|expbus_off|kbd_reset`,
+  mailbox, reset counters), `zxn mouse [reset]` (the mouse movement sent to the core), `zxn nmi|drive|soft_reset|5060|turbo|expbus_on|expbus_off|kbd_reset`,
   `zxn hard_reset` (reloads the JTAG core: no key does it on this board); `type` / `key` with the
   machine's own keys (capitals with CAPS SHIFT, symbols with SYMBOL SHIFT); `pckeys`; `zxncard
   ls|df|get|put|rm|mkdir` for files in the card image (a write holds the core in reset and restarts

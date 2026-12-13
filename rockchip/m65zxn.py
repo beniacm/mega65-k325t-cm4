@@ -14,6 +14,8 @@ Commands (m65d control port; `zxn_command` answers them while core 6 runs, None 
     zxn <special>            nmi drive soft_reset 5060 turbo expbus_on expbus_off kbd_reset (zxnkeys.SPECIAL);
                              hard_reset = reload the running JTAG core (no key for it on this board)
     zxn status               the core's STATUS bytes 60..71, decoded
+    zxn mouse [reset]        what m65d has sent to the core's mouse (m65input.zxn_mouse_stats: summed
+                             x, y (up > 0), z, buttons, groups, the largest change in 20 ms, backlog)
     zxn esp on|off           the ESP modem (network builds) on / off
     pckeys <codes>           the held PC keys (Linux key codes, the browser viewer), as PS/2 bytes
     zxncard ...              the card image (m65zxncard.py; m65d dispatches it)
@@ -228,6 +230,9 @@ def zxn_command(d, cmd, rest):
             esp = getattr(d, "esp", None)
             return "ok zxn " + " ".join("%s=%s" % kv for kv in st.items()) + " lost=%d" % z.lost + \
                 (" esp=%s" % esp.state() if esp else "")
+        if a[0] == "mouse":
+            st = d.inp.zxn_mouse_stats(reset=len(a) > 1 and a[1] == "reset")
+            return "ok zxn mouse " + " ".join("%s=%s" % kv for kv in st.items())
         if a[0] == "audio_bypass" and len(a) > 1 and a[1] in ("0", "1"):
             # diagnosis: mailbox DIAG b0 = the official audio path instead of the DC blocker
             ok = z.put(bytes([0x06, int(a[1])]))
@@ -250,7 +255,8 @@ def zxn_command(d, cmd, rest):
         if a[0] in zxnkeys.SPECIAL:
             z.queue(zxnkeys.SPECIAL[a[0]], gap=zxnkeys.STEP_S)
             return "ok zxn %s" % a[0]
-        return "err zxn status | hard_reset | audio_bypass 0|1 | esp on|off | " + " | ".join(sorted(zxnkeys.SPECIAL))
+        return "err zxn status | mouse [reset] | hard_reset | audio_bypass 0|1 | esp on|off | " + \
+            " | ".join(sorted(zxnkeys.SPECIAL))
     if cmd in ("type", "typecase"):
         strokes, skipped = zxnkeys.text_strokes(rest.replace("\\n", "\n"))
         z.queue_strokes(strokes)

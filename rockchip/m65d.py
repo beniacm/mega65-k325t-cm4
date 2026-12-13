@@ -41,8 +41,9 @@ Control: TCP port 4511, one text command per line, reply "ok ..."/"err ...":
                                unconfigured FPGA: JPROGRAM over the cable, the FPGA loads flash slot 0
     cores                      the registry, the running core, a JTAG load in progress and the last
                                result, as JSON (read by the viewer)
-    mouse <dx> <dy> [btn]      move the mouse (1351 on port 2 / Amiga mouse on port 1; counts,
-                               dy>0 = up; btn b0 L b1 R b2 M)
+    mouse <dx> <dy> [btn] [wheel]  move the mouse (1351 on port 2 / Amiga mouse on port 1 / the
+                               X16's and the Next's PS/2 mouse; counts, dy>0 = up; btn b0 L b1 R b2 M;
+                               wheel notches > 0 = away from the user: the Next only)
     mouse off                  no mouse (POTs read $FF)
     pots <p1x> <p1y> <p2x> <p2y>   raw SID POT values in hex (paddles); "pots off" = back to mouse
     amiga [status|import|screen]   the Amiga core's Linux shell (bitstreams with a host master: the
@@ -1839,9 +1840,12 @@ class Daemon:
             if a and a[0] == "off":
                 for ax in (self.inp.ax, self.inp.ay):   # in place: keeps the core's rate
                     ax.target = ax.out = 0.0
+                for ax in (getattr(self.inp, "zx", None), getattr(self.inp, "zy", None)):
+                    if ax is not None:
+                        ax.target = ax.out          # the Next: drop what is not out yet
                 self.inp.script_buttons = 0
             else:
-                self.inp.move_mouse(int(a[0]), int(a[1]))
+                self.inp.move_mouse(int(a[0]), int(a[1]), int(a[3]) if len(a) > 3 else 0)
                 if len(a) > 2:
                     self.inp.script_buttons = int(a[2], 0)
             self.input_dirty = True

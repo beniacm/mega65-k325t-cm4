@@ -36,6 +36,11 @@ Amiga core (AExp, core id 3; InputHub.set_core): the keyboard is mapped for AExp
     Help, Backspace / Delete as on the Amiga, F1..F10 = Amiga F1..F10; no keypad codes: the keypad
     types digits); the mouse is an Amiga quadrature mouse on port 1 (bridge bytes 13..16 = X / Y
     position counters, buttons active low, port: see pots()), pads: first pad -> port 2.
+Next-compatible core (core id 6): the mouse goes out as PS/2 movement groups (zxnkeys) that the core
+    adds to the Kempston mouse's 8-bit X / Y counters (and the 4-bit wheel); counts 1:1, the change is
+    limited to ZXN_MOUSE_RATE counts/s per axis (burst ZXN_MOUSE_BURST) so a program reading the
+    counters once per frame never sees a wrap; scripted movement (the viewer) is only delayed, USB
+    movement beyond ZXN_MOUSE_BACKLOG is dropped.  The wheel (REL_WHEEL) goes with it.
 Devices are classified by capability, one node can be several (keyboard + touchpad combos);
 events are dispatched by type.  Hot-plug: inotify on /dev/input (+ a 2 s rescan as fallback).
 After an evdev buffer overrun (SYN_DROPPED) and at plug-in the state is re-read from the kernel.
@@ -46,12 +51,13 @@ import ctypes
 import errno
 import fcntl
 import glob
+import math
 import os
 import struct
 import time
 
 EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
-REL_X, REL_Y = 0x00, 0x01
+REL_X, REL_Y, REL_WHEEL = 0x00, 0x01, 0x08
 BTN_LEFT, BTN_RIGHT, BTN_MIDDLE = 0x110, 0x111, 0x112
 MOUSE_SCALE = 2.0                         # PC counts per 1351 count
 MOUSE_RATE = 1100.0                       # 1351 counts/s per axis the POTs may move, and ...
@@ -62,6 +68,12 @@ MOUSE_BACKLOG = 40.0                      # movement queued beyond the rate; mor
 AMIGA_MOUSE_RATE = 5000.0                 # counts/s per axis (100 per PAL frame)
 AMIGA_MOUSE_BURST = 40.0
 AMIGA_MOUSE_BACKLOG = 100.0
+# the Next (core 6): Kempston 8-bit counters, read once per frame by its programs: <= 50 + 2500 * 20 ms
+# = 100 counts change in any 20 ms (a reader at 50 or 60 Hz never sees more than 127)
+ZXN_MOUSE_RATE = 2500.0
+ZXN_MOUSE_BURST = 50.0
+ZXN_MOUSE_BACKLOG = 200.0                 # USB movement queued beyond the rate; more is dropped
+ZXN_MOUSE_WINDOW = 0.02                   # s: zxn_mouse_stats() reports the largest change in one window
 SYN_REPORT, SYN_DROPPED = 0, 3
 EVENT_FMT = "llHHi"                      # struct input_event (timeval + type/code/value)
 EVENT_SIZE = struct.calcsize(EVENT_FMT)
@@ -599,6 +611,12 @@ class InputHub:
         self.mouse_backlog = bx or by
         if (int(self.ax.out), int(self.ay.out)) != before:
             changed = True
+        if getattr(self, "zxn", False):                 # the Next's own rate limit (take_zxn_mouse)
+            zb = (math.floor(self.zx.out), math.floor(self.zy.out))
+            if self.zx.tick(dt) | self.zy.tick(dt):
+                self.mouse_backlog = True
+            if (math.floor(self.zx.out), math.floor(self.zy.out)) != zb:
+                changed = True
         wait = 2.0
         if self.mouse_backlog:
             wait = 0.002
@@ -650,6 +668,13 @@ class InputHub:
                                 "kbd" if code < 0x100 else "mouse")
             if is_mouse and self.linux_focus and (typ == EV_REL or 0x110 <= code < 0x118):
                 pass                                         # the mouse belongs to Linux now
+            elif typ == EV_REL and is_mouse and getattr(self, "zxn", False):
+                if code == REL_X:                            # Next: rate-limited counts (up > 0)
+                    self.zx.add(val)
+                elif code == REL_Y:
+                    self.zy.add(-val)
+                elif code == REL_WHEEL:
+                    self.zxn_dz += val                       # > 0 = away from the user
             elif typ == EV_REL and is_mouse and getattr(self, "ps2mouse", False):
                 if code == REL_X:                            # X16 / Next: PS/2 counts, as sent
                     self.x16_dx += val
@@ -873,19 +898,48 @@ class InputHub:
         q, self.zxn_q = getattr(self, "zxn_q", []), []
         return b"".join(zxnkeys.key_bytes(c, down) for c, down in q)
 
-    def take_zxn_mouse(self):
-        """Next core: MOUSE groups (zxnkeys) for the motion and button changes since the last call"""
+    def take_zxn_mouse(self, now=None):
+        """Next core: MOUSE groups (zxnkeys) for the motion (as far as the rate limit has let it out:
+        maintain()), the wheel and the button changes since the last call"""
         if not getattr(self, "zxn", False):
             return b""
         btn = set().union(*(m.buttons for m in self.mice)) if self.mice else set()
         b = (1 if BTN_LEFT in btn else 0) | (2 if BTN_RIGHT in btn else 0) | (4 if BTN_MIDDLE in btn else 0)
         b |= self.script_buttons & 7
-        if not (self.x16_dx or self.x16_dy or b != self.x16_btn):
+        px, py = math.floor(self.zx.out), math.floor(self.zy.out)
+        dx, dy, dz = px - self.zxn_pos[0], py - self.zxn_pos[1], self.zxn_dz
+        if not (dx or dy or dz or b != self.x16_btn):
             return b""
-        out = zxnkeys.mouse_groups(self.x16_dx, -self.x16_dy, 0, b)    # (x16_dy: up = positive)
-        self.x16_dx = self.x16_dy = 0
+        out = zxnkeys.mouse_groups(dx, -dy, dz, b)     # rel_y: down > 0 (evdev); dy here: up > 0
+        self.zxn_pos = (px, py)
+        self.zxn_dz = 0
         self.x16_btn = b
+        st = self.zxn_stats
+        st["x"] += dx
+        st["y"] += dy
+        st["z"] -= dz                                    # the core adds -wheel (PS/2 sense)
+        st["b"] = b
+        st["groups"] += len(out) // 4
+        now = time.monotonic() if now is None else now
+        win = st["win"]
+        win.append((now, dx, dy))
+        while win and now - win[0][0] >= ZXN_MOUSE_WINDOW:
+            win.pop(0)
+        st["peak"] = max(st["peak"], abs(sum(w[1] for w in win)), abs(sum(w[2] for w in win)))
         return out
+
+    def zxn_mouse_stats(self, reset=False):
+        """Next core: what take_zxn_mouse has sent since the core start / the last reset: x, y (up > 0),
+        z (the wheel as the core counts it), b (buttons), groups, peak = the largest change of one axis
+        within ZXN_MOUSE_WINDOW, backlog = counts not yet let out"""
+        st = getattr(self, "zxn_stats", None)
+        if st is None:
+            return {}
+        r = {k: st[k] for k in ("x", "y", "z", "b", "groups", "peak")}
+        r["backlog"] = "%d,%d" % (round(self.zx.target - self.zx.out), round(self.zy.target - self.zy.out))
+        if reset:
+            st.update(x=0, y=0, z=0, groups=0, peak=0, win=[])
+        return r
 
     def take_x16_mouse(self):
         """X16 core: PS/2 mouse packets for the motion and button changes since the last call"""
@@ -916,6 +970,12 @@ class InputHub:
         self.x16_q = []
         self.zxn_q = []
         self.x16_dx = self.x16_dy = self.x16_btn = 0
+        self.zx, self.zy = Axis(), Axis()               # the Next: its own rate limit (counts 1:1)
+        for a in (self.zx, self.zy):
+            a.rate, a.burst, a.backlog = ZXN_MOUSE_RATE, ZXN_MOUSE_BURST, ZXN_MOUSE_BACKLOG
+            a.tokens = a.burst
+        self.zxn_pos, self.zxn_dz = (0, 0), 0
+        self.zxn_stats = {"x": 0, "y": 0, "z": 0, "b": 0, "groups": 0, "peak": 0, "win": []}
         amiga = core_id == 3
         qmouse = core_id in (3, 4)
         if amiga != self.amiga:
@@ -947,9 +1007,16 @@ class InputHub:
         j[self._mouse_port()] |= mb
         return j[1], j[2]
 
-    def move_mouse(self, dx, dy):
+    def move_mouse(self, dx, dy, wheel=0):
         """scripted movement in 1351 counts (dy > 0 = up); rate-limited, never dropped.
-        X16 core: PS/2 counts into the next packets (PS/2 counts up as positive, too)"""
+        X16 core: PS/2 counts into the next packets (PS/2 counts up as positive, too).
+        Next core: counts 1:1 through its rate limit; wheel notches (> 0 = away from the user,
+        as evdev REL_WHEEL; the other cores have no wheel: ignored)"""
+        if getattr(self, "zxn", False):
+            self.zx.add(dx, cap=False)
+            self.zy.add(dy, cap=False)
+            self.zxn_dz += int(wheel)
+            return
         if getattr(self, "ps2mouse", False):
             self.x16_dx += int(dx)
             self.x16_dy += int(dy)
