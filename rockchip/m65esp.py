@@ -10,9 +10,14 @@ m65d starts it while such a core runs and stops it on a core change (M65_ZXN_ESP
   * WiFi is faked: a join always succeeds, nothing is stored, the password is never logged
   * single-connection TCP only (AT+CIPMUX=0), CIPSEND payloads are binary-safe, data from the server
     comes as +IPD,<n>:<data>; UDP, CIPMUX=1 and transparent mode answer ERROR
-  * AT+UART_CUR / AT+UART_DEF answer ERROR: the bridge's bit time is fixed at 115200 baud
+  * AT+UART_CUR= / AT+UART_DEF= / AT+UART= (8N1, 300..5,000,000 baud) answer OK and only set the rate
+    the queries report (AT+UART_CUR?, AT+UART_DEF?, AT+UART?; AT+RST returns to the AT+UART_DEF rate):
+    the bitstream's bridge follows the rate the Next programs into its UART (NET_ESP_BAUD), so .espbaud
+    and programs that raise the rate work; with an older bitstream (fixed 115,200) a changed rate
+    breaks the link until the Next sets 115,200 again (.http does that unless called with -x)
   * writes to m65io are paced: never more than PIPE_WINDOW bytes the bridge has not taken yet
-    (m65io's stats file, mon_in), so m65io's 64 KB input queue never fills
+    (m65io's stats file, mon_in), so m65io's 64 KB input queue never fills; m65io rewrites the stats
+    every 0.5 s, so the modem delivers at most about PIPE_WINDOW / 0.5 s = 96 KB/s (about 960 kbaud)
 
   * --library DIR: a connection to the API host of the Next's zxdb-dl app (m65zxncat.API_HOST, port 80)
     is answered on the module (m65zxnlib.serve_connection with m65zxncat's catalogue): the files in DIR
@@ -51,7 +56,8 @@ FAKE_GW = "192.0.2.1"
 FAKE_SSID = "k325t-module"
 VERSION = "1.0"
 LINE_BPS = 11520                 # 115200 baud, 8N1
-PIPE_WINDOW = 8192               # bytes written to m65io that the bridge has not taken yet
+PIPE_WINDOW = 49152              # bytes written to m65io that the bridge has not taken yet (< its 64 KB queue)
+UART_MIN, UART_MAX = 300, 5000000   # AT+UART* rates accepted (the Next's UART reaches 28 MHz / 6 and more)
 KEEPALIVE_S = 0.5                # filler period while the library makes a reply
 STATE_DIR = "/dev/shm/m65zxncat" # the catalogue's ids and sizes (RAM)
 
@@ -75,6 +81,8 @@ class EspProxy:
         self.transport_error = None
         self.hold_ipd_until = 0.0  # see cip_send_zero
         self.library = None        # m65zxncat.Merger: answers zxdb-dl's API host on the module
+        self.baud = 115200         # AT+UART_CUR (what the queries report; the bridge follows the Next)
+        self.baud_def = 115200     # AT+UART_DEF / AT+UART: the rate after AT+RST
 
     def out(self, data):
         if isinstance(data, str):
@@ -112,7 +120,7 @@ class EspProxy:
         # the WiFi password never reaches a log
         self.log("cmd:", "AT+CWJAP=<redacted>" if cmd.startswith("+CWJAP") and "=" in cmd else line)
         if cmd.startswith("+UART"):
-            return self.error()  # the bridge's bit time is fixed (115200)
+            return self.uart(cmd)
         name, separator, value = raw.partition("=")
         raw = name.upper().replace("_CUR", "").replace("_DEF", "") + separator + value
         cmd = raw.upper()
@@ -123,6 +131,9 @@ class EspProxy:
             return self.ok()
         if cmd in ("+RST", "+RESTORE"):
             self.close_tcp(quiet=True)
+            if cmd == "+RESTORE":
+                self.baud_def = 115200
+            self.baud = self.baud_def
             self.echo = True
             self.joined = True
             return self.out("OK\r\nready\r\nWIFI CONNECTED\r\nWIFI GOT IP\r\n")
@@ -192,6 +203,28 @@ class EspProxy:
         if cmd.startswith(("+CWDHCP=", "+CIPSTA=", "+CIPDNS=", "+CWLAPOPT=")):
             return self.ok()
         return self.error()
+
+    UART_RE = re.compile(r"\+UART(_CUR|_DEF)?(?:(\?)|=(\d+),(\d+),(\d+),(\d+),(\d+))$")
+
+    def uart(self, cmd):
+        """AT+UART_CUR / AT+UART_DEF / AT+UART: set or query the rate.  Nothing changes on the line here: the
+        bridge in the FPGA follows the prescaler the Next writes after the OK (as a real ESP switches
+        after its OK); the rate is kept for the queries (.espbaud reads it back with AT+UART_CUR?)."""
+        m = self.UART_RE.match(cmd)
+        if not m:
+            return self.error()
+        kind = m.group(1) or ""
+        if m.group(2):
+            rate = self.baud_def if kind == "_DEF" else self.baud
+            return self.reply(f"+UART{kind}:{rate},8,1,0,0\r\n")
+        rate, bits, stop, parity, flow = (int(m.group(i)) for i in range(3, 8))
+        if not UART_MIN <= rate <= UART_MAX or bits != 8 or stop != 1 or parity != 0 or flow > 3:
+            return self.error()    # the bridge carries 8N1 only
+        self.baud = rate
+        if kind != "_CUR":
+            self.baud_def = rate   # AT+UART (old firmware) and AT+UART_DEF are permanent
+        self.log("rate:", rate, "(permanent)" if kind != "_CUR" else "")
+        return self.ok()
 
     @staticmethod
     def fields(raw):
@@ -430,7 +463,7 @@ class PipeEsp(EspProxy):
             m = stats_mon_in(self.stats)
             if m is not None:
                 return m - self.base
-        return int((time.monotonic() - self.t0) * LINE_BPS)
+        return int((time.monotonic() - self.t0) * max(LINE_BPS, self.baud // 10))
 
     def write_pipe(self, data):
         off = 0

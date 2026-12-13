@@ -5,13 +5,15 @@ external network.
 
   python3 rockchip/test_m65esp.py [--control nopace|cronly|nogmr|oldclose|noclose]
 
-Checks: queries, reset, CIPMUX=1 / UART_CUR refused; a 64 KB binary HTTP reply byte-exact with CR and
+Checks: queries, reset, CIPMUX=1 refused; the rate commands (AT+UART_CUR / _DEF / AT+UART set and
+query, 8N1 only, AT+RST back to the permanent rate) and .espbaud's sequence; a 64 KB binary HTTP reply byte-exact with CR and
 LF of the CIPSEND line in separate writes; a binary upload and an idle connection kept across receive
 time-outs; the .http empty-body CIPSEND=0 runaway absorbed (no +IPD before SEND OK, no junk to the
 server); an empty Content-Length sent as 0; a second CIPSTART does not get closed by the first
 connection's receiver; the pipe closing ends service(); pacing: with a stats file that never shows
 the bytes taken, the modem stops writing at PIPE_WINDOW bytes.
-Controls (each must FAIL; together every test fails under at least one): nopace = the pacing never
+Controls (each must FAIL; together every test fails under at least one): nouart = AT+UART* answer
+ERROR (the modem before the rate commands); nopace = the pacing never
 waits; cronly = a command line ends at its CR (the LF is left in the pipe and becomes the first CIPSEND
 payload byte); nogmr = AT+GMR answers ERROR; oldclose = a replaced connection's receiver closes the
 current one; noclose = a closed pipe is not noticed.  Exit 0 = all PASS.
@@ -130,7 +132,8 @@ class PipeTests(unittest.TestCase):
                                   (b"AT+GMR", b"m65esp")]:
             self.command(command)
             self.assertIn(expected, self.read_until(b"OK\r\n"))
-        for refused in (b"AT+CIPMUX=1", b"AT+UART_CUR=2000000,8,1,0,0", b"AT+UART_DEF=115200,8,1,0,3",
+        for refused in (b"AT+CIPMUX=1", b"AT+UART_CUR=2000000,7,1,0,0", b"AT+UART_DEF=115200,8,2,0,0",
+                        b"AT+UART_CUR=200,8,1,0,0", b"AT+UART_CUR=9000000,8,1,0,0", b"AT+UART_CUR=x",
                         b'AT+CIPSTART="UDP","127.0.0.1",1'):
             self.command(refused)
             self.assertEqual(self.read_until(b"ERROR\r\n"), b"ERROR\r\n")
@@ -138,6 +141,40 @@ class PipeTests(unittest.TestCase):
         self.assertIn(b"WIFI GOT IP", self.read_until(b"OK\r\n"))
         self.command(b"AT+RST")
         self.assertIn(b"ready\r\nWIFI CONNECTED", self.read_until(b"WIFI GOT IP\r\n"))
+
+    def test_uart_rate_commands(self):
+        for command, expected in [(b"AT+UART_CUR?", b"+UART_CUR:115200,8,1,0,0\r\nOK\r\n"),
+                                  (b"AT+UART_CUR=2000000,8,1,0,0", b"OK\r\n"),
+                                  (b"AT+UART_CUR?", b"+UART_CUR:2000000,8,1,0,0\r\nOK\r\n"),
+                                  (b"AT+UART_DEF?", b"+UART_DEF:115200,8,1,0,0\r\nOK\r\n"),
+                                  (b"AT+UART_DEF=460800,8,1,0,3", b"OK\r\n"),
+                                  (b"AT+UART?", b"+UART:460800,8,1,0,0\r\nOK\r\n"),
+                                  (b"AT+UART=230400,8,1,0,0", b"OK\r\n"),
+                                  (b"AT+UART_CUR=1152000,8,1,0,0", b"OK\r\n"),
+                                  (b"AT+UART_DEF?", b"+UART_DEF:230400,8,1,0,0\r\nOK\r\n")]:
+            self.command(command)
+            self.assertEqual(self.read_until(b"OK\r\n"), expected, command)
+        self.command(b"AT+RST")                       # back to the permanent rate
+        self.read_until(b"WIFI GOT IP\r\n")
+        self.command(b"ATE0")                         # a reset turns the echo on again
+        self.read_until(b"OK\r\n")
+        self.command(b"AT+UART_CUR?")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"+UART_CUR:230400,8,1,0,0\r\nOK\r\n")
+        self.assertLess(m65esp.PIPE_WINDOW, 65536 - 4096)   # m65io's input queue keeps room
+
+    def test_espbaud_sequence(self):
+        """.espbaud 1152000 (src/c/DotCommands/espbaud main.c, esp.c): AT, AT+UART_CUR=..., then at the new
+        rate AT and the query, whose number it parses with sscanf("+UART_CUR:%lu")"""
+        self.send(b"\r\nAT\r\n")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"OK\r\n")
+        self.send(b"\r\nAT+UART_CUR=1152000,8,1,0,0\r\n")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"OK\r\n")
+        self.send(b"\r\nAT\r\n")
+        self.assertEqual(self.read_until(b"OK\r\n"), b"OK\r\n")
+        self.send(b"AT+UART_CUR?\r\n")
+        reply = self.read_until(b"OK\r\n").decode()
+        line = [x for x in reply.split("\r\n") if x.startswith("+UART_CUR:")][0]
+        self.assertEqual(int(line[len("+UART_CUR:"):].split(",")[0]), 1152000)
 
     def test_http_binary_download_and_crlf(self):
         body = bytes(range(256)) * 256
@@ -360,7 +397,9 @@ if __name__ == "__main__":
         i = sys.argv.index("--control")
         c = sys.argv[i + 1]
         del sys.argv[i:i + 2]
-        if c == "nopace":
+        if c == "nouart":
+            PipeEsp.uart = lambda self, cmd: self.error()
+        elif c == "nopace":
             PipeEsp.taken = lambda self: 1 << 40
         elif c == "cronly":
             control_cronly()
