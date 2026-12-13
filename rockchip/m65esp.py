@@ -665,16 +665,22 @@ class EspProxy:
                     if self.sock is not sock:
                         return
                     continue      # an empty datagram
-                while time.monotonic() < self.hold_ipd_until and self.running:
-                    time.sleep(0.01)  # an empty-body CIPSEND=0 is expected
-                with self.txlock:
-                    if self.sock is not sock:
-                        return  # an old receiver cannot close a new connection
-                    if not data:
-                        self.close_tcp()
-                        return
-                    self.log("TCP received:", len(data), "bytes")
-                    self.out(f"+IPD,{len(data)}:".encode() + data)
+                while True:
+                    while time.monotonic() < self.hold_ipd_until and self.running:
+                        time.sleep(0.01)  # an empty-body CIPSEND=0 is expected
+                    with self.txlock:
+                        # the hold is set under the lock with SEND OK: data that arrived while the send
+                        # held the lock waits here too (it used to slip out before the CIPSEND=0)
+                        if time.monotonic() < self.hold_ipd_until and self.running:
+                            continue
+                        if self.sock is not sock:
+                            return  # an old receiver cannot close a new connection
+                        if not data:
+                            self.close_tcp()
+                            return
+                        self.log("TCP received:", len(data), "bytes")
+                        self.out(f"+IPD,{len(data)}:".encode() + data)
+                        break
         except OSError:
             self.close_tcp(quiet=True, expected=sock)
 
