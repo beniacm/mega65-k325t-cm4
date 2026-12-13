@@ -896,6 +896,20 @@ the PC to cut the smart plug.  Without plugd the screens say when it is safe to 
   modules allowed to ask), as a user service: `scripts/plugd.service`.
 - On the module: `M65_PLUG_HOST=<PC>:4530` in m65d.env (setup: `M65_PLUG_HOST=... install`).
 
+From the browser viewer: start it with `--power-on-cmd CMD --power-off-cmd CMD [--power-status-cmd CMD]`
+(each a command line, split like a shell line and run without a shell; the status command prints ON
+or OFF).  The page then has "Power off" / "Power on" and the state (on, off, shutting down,
+starting, unknown); one power action at a time, the same state on every page, the steps in the
+power log (click the state).  Power off (confirmed on the page) asks m65d `poweroff`, waits until
+the module no longer answers ping (`--power-ping-cmd`, default `ping -c 1 -W 1`): at least 5 failed
+pings in a row, 1 s apart, and at least 20 s after the request; only then it runs the off command.
+If m65d does not take the request, or the module still answers 120 s later, the plug stays on and
+the page says why.  "Cut power anyway" appears only while m65d does not answer (module hung or
+already down), asks twice, and switches the plug off without a shutdown.  While the rig is off the
+viewer sends nothing to the module and keeps the dongle closed.  Independent of plugd (both may
+run; a second off command is harmless).  Tests: `scripts/test_m65web_power.py` (fake plug, ping and
+m65d; each check with a failing control).
+
 ## Cross-development on the module
 
 On the Linux console (the module's HDMI port, or the Linux picture): vim with the ca65 IDE (`rockchip/ide/`: syntax, `m65new <name>` projects, F5 =

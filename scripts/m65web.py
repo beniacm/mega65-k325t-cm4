@@ -45,6 +45,12 @@ MJPEG stream plus the browser's keyboard, forwarded to m65d's control port on th
   into the module's upload directory; paste text = m65d `type`.  One job at a time; while a MEGA65
   tool runs the page's keys and mouse are held back.
 - --no-capture: page and API without the dongle (tests while another viewer owns it).
+- Power (--power-on-cmd / --power-off-cmd, optional --power-status-cmd printing ON or OFF; command
+  lines split here and run without a shell): the page's Power off / Power on (POST /power, GET
+  /power for the whole log).  Off = m65d `poweroff`, then the plug only once the module has stopped
+  answering ping (5 failed in a row, 1 s apart, >= 20 s after the request); still answering after
+  120 s, or m65d unreachable: the plug stays on.  "Cut power anyway" only while m65d is silent,
+  confirmed.  While the rig is off nothing is sent to the module and the dongle stays closed.
 - No authentication: bind it to a LAN address only.  Only the fixed commands below reach m65d.
 Python standard library only.
 """
@@ -53,6 +59,7 @@ import http.server
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -608,6 +615,7 @@ class M65:
         self.q = []
         self.cv = threading.Condition()
         self.last_err = ""
+        self.paused = lambda: False     # the rig is powered off / going down (Power): nothing is sent
         threading.Thread(target=self.run, daemon=True).start()
 
     def send(self, line):
@@ -616,6 +624,8 @@ class M65:
             self.cv.notify()
 
     def request(self, line, quiet=False):
+        if self.paused():
+            return ""
         try:
             with socket.create_connection((self.host, self.port), timeout=3) as s:
                 s.sendall((line + "\n").encode())
@@ -694,6 +704,7 @@ class Mouse:
         self.cmds = 0                   # commands sent (tests, /state)
         self.busy = None                # a host tool owns the MEGA65: reports are dropped meanwhile
         self.last_err = ""
+        self.paused = lambda: False     # the rig is powered off / going down (Power): nothing is sent
         threading.Thread(target=self.run, daemon=True).start()
         threading.Thread(target=self.watchdog, daemon=True).start()
 
@@ -733,6 +744,9 @@ class Mouse:
 
     def command(self, line):
         """send one line on the kept connection (reconnects once); True when m65d said ok"""
+        if self.paused():
+            self.close()
+            return False
         for attempt in (0, 1):
             try:
                 if self.sock is None:
@@ -819,6 +833,7 @@ class CoreInfo:
         self.at = self.tried = 0.0      # time of the last answer from m65d / of the last question
         self.qlock = threading.Lock()
         self.ev = threading.Event()
+        self.paused = lambda: False     # the rig is powered off (Power): m65d is not asked
         threading.Thread(target=self.run, daemon=True).start()
 
     def poke(self):
@@ -852,7 +867,7 @@ class CoreInfo:
 
     def fresh(self, max_age=2.0):
         """the core as m65d says it now (a query when the last answer is older than max_age)"""
-        if time.time() - max(self.at, self.tried) > max_age:   # m65d away: one try per max_age only
+        if time.time() - max(self.at, self.tried) > max_age and not self.paused():   # m65d away: one try per max_age
             self.query()
         return self.core
 
@@ -919,7 +934,261 @@ class CoreInfo:
             self.ev.clear()
             if time.time() - self.asked > 5.0 and not self.active() and time.time() - self.at < 10.0:
                 continue
-            self.query()
+            if not self.paused():
+                self.query()
+
+
+class Power:
+    """The rig's power through its smart plug: --power-on-cmd / --power-off-cmd (both needed) and
+    --power-status-cmd (prints ON or OFF), argv lists split here, run without a shell; the page only
+    picks on / off / cut.  Off is a clean shutdown first: m65d `poweroff` (it tells the core's
+    screen), then the plug only once the module has stopped answering ping: MIN_FAILS failed pings in
+    a row, PING_S apart, and at least MIN_WAIT s after the request.  A module that still answers
+    LIMIT s after the request keeps its power (the page says so).  m65d unreachable: no shutdown, no
+    cut; only "cut power anyway" (op cut with confirm = CUT_CONFIRM, and only while m65d does not
+    answer) switches the plug off without one.  One action at a time; the state lives here, so every
+    page sees the same.  State: on, off, shutting down, starting, unknown."""
+    MIN_FAILS = 5
+    MIN_WAIT = 20.0
+    LIMIT = 120.0
+    PING_S = 1.0
+    UP_LIMIT = 180.0        # power on: the module's boot is followed this long
+    STATUS_S = 15.0         # the plug's status is asked at most this often while m65d is silent
+    ANSWER_S = 15.0         # an m65d answer younger than this: the module runs
+    CUT_CONFIRM = "cut power anyway"
+
+    def __init__(self, host, port, on_cmd, off_cmd, status_cmd, ping_cmd, coreinfo):
+        self.host, self.port = host, port
+        self.on_cmd, self.off_cmd, self.status_cmd = on_cmd, off_cmd, status_cmd
+        self.ping_cmd = [host if w == "{host}" else w for w in ping_cmd]
+        self.enabled = bool(on_cmd and off_cmd)
+        self.ci = coreinfo
+        self.lock = threading.Lock()
+        self.job = None                 # {op, t0, done, ok, result}
+        self.state = "unknown"
+        self.plug, self.plug_at = "", 0.0   # ON / OFF as the status command said last ("" = not known)
+        self.quiet_since = 0.0          # the plug went off here: older m65d answers do not count
+        self.up_since = 0.0
+        self.msg = ""                   # a warning shown with the state
+        self.lines = []                 # the power log: "HH:MM:SS text"
+        self.timings = {}               # the last action's step times (s after its request)
+        self.seen = 0.0                 # a page polled /state here: the state is followed faster
+        if self.enabled:
+            threading.Thread(target=self.watch, daemon=True).start()
+
+    def note(self, text):
+        self.lines = (self.lines + [time.strftime("%H:%M:%S ") + text])[-60:]
+        log("power:", text)
+
+    @staticmethod
+    def run(argv, timeout=30.0):
+        """-> (ok, first line of the output)"""
+        try:
+            r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as e:
+            return False, str(e)[:200]
+        out = (r.stdout.strip() or r.stderr.strip()).splitlines()
+        return r.returncode == 0, ((out[0] if out else "") + ("" if r.returncode == 0 else " (exit %d)" % r.returncode))[:200]
+
+    def ping(self):
+        """True while the module answers one ping"""
+        try:
+            return subprocess.run(self.ping_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def plug_status(self):
+        if not self.status_cmd:
+            return ""
+        ok, out = self.run(self.status_cmd)
+        m = re.search(r"\b(ON|OFF)\b", out, re.I) if ok else None
+        self.plug, self.plug_at = (m.group(1).upper() if m else ""), time.time()
+        if not m:
+            self.note("plug status unreadable: %s" % out)
+        return self.plug
+
+    def answers(self):
+        """m65d answered CoreInfo lately (and after the last cut)"""
+        return self.ci.at > max(time.time() - self.ANSWER_S, self.quiet_since)
+
+    def busy(self):
+        j = self.job
+        return bool(j and not j["done"])
+
+    def off(self):
+        """the rig is off: nothing is sent to the module, the dongle stays closed"""
+        return self.enabled and self.state == "off"
+
+    def blocked(self):
+        """keys, mouse, commands and file jobs are held back (powered off, going down, not up yet)"""
+        return self.enabled and (self.state in ("off", "shutting down") or
+                                 self.state == "starting" and not self.answers())
+
+    def watch(self):
+        while True:
+            if not self.busy():
+                try:
+                    self.refresh()
+                except Exception as e:      # the state must keep following
+                    log("power:", repr(e))
+            time.sleep(2.0 if time.time() - self.seen < 5.0 else 10.0)
+
+    def refresh(self):
+        now = time.time()
+        if self.answers():
+            self.msg = ""
+            if self.plug == "OFF" and self.status_cmd and now - self.plug_at > self.STATUS_S:
+                self.plug_status()
+            if self.plug == "OFF":
+                self.msg = "the plug status says OFF while m65d answers: check --power-status-cmd"
+            self.state = "on"
+            return
+        if self.status_cmd and now - self.plug_at > self.STATUS_S:
+            self.plug_status()
+        if self.plug == "OFF":
+            self.state = "off"
+        elif self.plug == "ON":
+            if self.state == "off":
+                self.state, self.up_since = "starting", now     # switched on elsewhere
+            elif self.state != "starting" or now - self.up_since > self.UP_LIMIT:
+                self.state = "on"           # m65d silent with the plug on: "Cut power anyway" is offered
+        elif self.state not in ("off", "starting"):
+            self.state = "unknown"
+
+    def snapshot(self, lines=12):
+        j = self.job or {}
+        busy = self.busy()
+        m65d = self.answers()
+        silent = not m65d and self.ci.tried > self.ci.at        # asked lately, no answer
+        return {"enabled": self.enabled, "state": self.state, "plug": self.plug, "m65d": m65d,
+                "busy": busy, "op": j.get("op", ""), "ok": j.get("ok"), "result": j.get("result", ""),
+                "msg": self.msg, "log": self.lines[-lines:], "timings": self.timings,
+                "can_cut": not busy and self.state != "off" and silent}
+
+    def start(self, op, confirm, who):
+        """-> (ok, message); the action runs in a thread of its own"""
+        with self.lock:
+            if self.busy():
+                return False, "busy: power %s is running" % self.job["op"]
+            if op == "off":
+                if confirm is not True:
+                    return False, "power off needs the confirmation"
+                if self.state == "off":
+                    return False, "already off"
+            elif op == "cut":
+                if confirm != self.CUT_CONFIRM:
+                    return False, "cut power anyway needs its confirmation"
+            elif op == "on":
+                if self.state == "on" and self.answers():
+                    return False, "already on"
+            else:
+                return False, "unknown power action"
+            self.job = {"op": op, "t0": time.time(), "done": False, "ok": None, "result": ""}
+            self.timings = {}
+            self.state, self.msg = ("starting" if op == "on" else "shutting down"), ""
+        threading.Thread(target=getattr(self, "do_" + op), args=(who,), daemon=True).start()
+        return True, {"on": "powering on", "off": "shutting the module down; the plug follows once it is silent",
+                      "cut": "cutting the power"}[op]
+
+    def finish(self, ok, result, state=None):
+        self.note(result)
+        if state is None:
+            self.plug_at = 0.0
+            self.refresh()
+        else:
+            self.state = state
+        self.job.update(done=True, ok=ok, result=result)
+
+    def cut(self, t_req):
+        """switch the plug off -> state"""
+        ok, out = self.run(self.off_cmd)
+        self.quiet_since = time.time()
+        self.timings["cut"] = round(time.time() - t_req, 1)
+        self.note("plug off command: %s" % (out or ("ok" if ok else "failed")))
+        st = self.plug_status()
+        if st:
+            self.note("plug status: %s" % st)
+        return ok, "off" if st == "OFF" or (ok and not st) else "unknown"
+
+    def do_off(self, who):
+        self.note("power off requested (%s): m65d poweroff" % who)
+        r = ask(self.host, self.port, "poweroff", timeout=5.0)
+        if not r.startswith("ok"):
+            why = "m65d refused the shutdown: %s" % r[:80] if r else "m65d unreachable, the module was not asked to shut down"
+            return self.finish(False, "NOT powered off: %s; power left ON%s" % (
+                why, "" if r else " (a hung module: 'Cut power anyway')"))
+        t_req = time.time()
+        self.note("m65d: %s; waiting until the module stops answering ping" % r)
+        fails, first, last = 0, None, 0.0
+        while True:
+            pause = last + self.PING_S - time.time()
+            if pause > 0:
+                time.sleep(pause)
+            last = time.time()
+            alive = self.ping()
+            el = time.time() - t_req
+            if alive:
+                if fails:
+                    self.note("the module answers again (%.1f s) after %d failed pings" % (el, fails))
+                fails, first = 0, None
+            else:
+                fails += 1
+                if fails == 1:
+                    first = el
+                    self.note("first failed ping %.1f s after the request" % el)
+            if fails >= self.MIN_FAILS and el >= self.MIN_WAIT:
+                break
+            if el >= self.LIMIT and not fails:
+                self.timings = {"limit": round(el, 1)}
+                return self.finish(False, "NOT powered off: the module still answers %.0f s after the shutdown "
+                                          "request; power left ON" % el)
+        self.timings = {"first_fail": round(first, 1), "fails": fails}
+        self.note("module silent since %.1f s (%d failed pings in a row): switching the plug off at %.1f s"
+                  % (first, fails, el))
+        ok, state = self.cut(t_req)
+        if not ok:
+            return self.finish(False, "the plug off command failed (the module is down)", state)
+        self.finish(True, "powered off: module silent %.1f s after the request, plug off at %.1f s"
+                    % (first, self.timings["cut"]), state)
+
+    def do_cut(self, who):
+        t_req = time.time()
+        if ask(self.host, self.port, "core", timeout=3.0):
+            return self.finish(False, "NOT cut: m65d answers (use Power off, the clean shutdown)")
+        alive = self.ping()
+        self.note("cut power anyway, confirmed (%s): m65d unreachable, the module %s ping"
+                  % (who, "still answers" if alive else "does not answer"))
+        ok, state = self.cut(t_req)
+        self.finish(ok, "power cut without a shutdown" if ok else "the plug off command failed", state)
+
+    def do_on(self, who):
+        self.note("power on requested (%s)" % who)
+        t0 = time.time()
+        ok, out = self.run(self.on_cmd)
+        self.note("plug on command: %s" % (out or ("ok" if ok else "failed")))
+        if not ok:
+            return self.finish(False, "the plug on command failed")
+        st = self.plug_status()
+        if st:
+            self.note("plug status: %s" % st)
+        self.up_since, pinged = time.time(), False
+        while time.time() - t0 < self.UP_LIMIT:
+            time.sleep(1.0)
+            if not pinged and self.ping():
+                pinged = True
+                self.timings["ping"] = round(time.time() - t0, 1)
+                self.note("the module answers ping %.0f s after the request" % (time.time() - t0))
+            m = re.search(r"core=(\S+)", ask(self.host, self.port, "core", timeout=2.0))
+            if m and m.group(1) != "None":
+                el = round(time.time() - t0, 1)
+                self.timings["m65d"] = el
+                self.ci.poke()
+                cid = self.ci.core_id(m.group(1))
+                self.note("m65d reachable %.0f s after the request, core %s (id %s)" % (el, m.group(1), cid))
+                return self.finish(True, "powered on: module up after %.0f s, core %s (id %s)"
+                                   % (el, m.group(1), cid), "on")
+        self.finish(False, "plug on, but m65d did not answer within %.0f s" % self.UP_LIMIT, "on")
 
 
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
@@ -1856,12 +2125,13 @@ class Capture:
         self.last_frame_t = 0.0         # time of the last frame (or of the start): the stall watchdog
         self.stalls = 0                 # captures restarted because no frame arrived
         self.disabled = False           # --no-capture: never open the dongle
+        self.off = lambda: False        # the rig is powered off (Power): the dongle stays closed
         threading.Thread(target=self.manage, daemon=True).start()
 
     STALL_S = 6.0           # a running capture without a frame for this long is restarted
 
     def wanted(self):
-        return (not self.disabled and time.time() >= self.pause_until
+        return (not self.disabled and time.time() >= self.pause_until and not self.off()
                 and (self.viewers > 0 or time.time() - self.last_leave < 5.0))
 
     def fresh(self, timeout=8.0):
@@ -1869,7 +2139,7 @@ class Capture:
         capture if it is not running and keeps it open for 5 s more, so a series of requests
         does not reopen the device each time."""
         with self.cv:
-            if time.time() < self.pause_until or self.disabled:
+            if time.time() < self.pause_until or self.disabled or self.off():
                 return None
             self.last_leave = time.time()
             asked = self.seq
@@ -2143,6 +2413,17 @@ body:not([data-cid="1"]):not([data-cid="2"]) .m65c64,body:not([data-cid="1"]) .m
 #mhint{position:fixed;top:36px;left:50%;transform:translateX(-50%);background:#151515e8;border:1px solid #6c6;
  padding:4px 10px;display:none;pointer-events:none;white-space:nowrap}
 .on{outline:2px solid #6c6}
+/* power (the rig's smart plug; only with --power-on-cmd / --power-off-cmd) */
+#pwst{cursor:pointer;white-space:nowrap;padding:1px 6px;border-radius:3px;background:#222}
+#pwst.pw-on{color:#8e8}
+#pwst.pw-off{color:#f88}
+#pwst.pw-shuttingdown,#pwst.pw-starting{color:#fc6}
+#pwst.pw-unknown{color:#aaa}
+#pwcut{color:#f88}
+#plog{position:fixed;top:36px;right:8px;width:min(620px,96vw);max-height:60%;overflow:auto;display:none;margin:0;
+ background:#151515f0;border:1px solid #555;padding:8px 10px;font:12px monospace;white-space:pre-wrap;z-index:6}
+#pwmsg{position:absolute;color:#ddd;font:bold 28px sans-serif;text-shadow:0 0 6px #000;pointer-events:none;display:none}
+body[data-power=off] #scr,body[data-power="shutting down"] #scr{opacity:.25}
 </style></head><body>
 <div id="bar">
  <button id="bfs">Full screen</button>
@@ -2180,10 +2461,15 @@ body:not([data-cid="1"]):not([data-cid="2"]) .m65c64,body:not([data-cid="1"]) .m
  <span id="bcores"></span>
  <button id="bview" title="HDMI picture and keyboard: Linux &lt;-&gt; the core (m65d view toggle)">Linux picture</button>
  <button id="bkmap" title="The keyboard map on the machine's HDMI output (m65d kbdmap toggle)">Key map on HDMI</button>
+ <span id="pwr" hidden><span id="pwst" title="the power log (click)">Power: ?</span>
+  <button id="pwoff" title="Shut the module down cleanly; the plug is switched off once the module has stopped answering">Power off</button>
+  <button id="pwon" title="Switch the rig's plug on">Power on</button>
+  <button id="pwcut" hidden title="m65d does not answer (module hung or already down): switch the plug off WITHOUT a clean shutdown">Cut power anyway</button></span>
  <span id="mst"></span>
  <span id="st">connecting</span>
 </div>
-<div id="wrap"><img id="scr" alt=""></div>
+<pre id="plog"></pre>
+<div id="wrap"><img id="scr" alt=""><div id="pwmsg"></div></div>
 <div id="mhint">Mouse captured: Esc or Ctrl+Alt+M releases it (that Esc is not sent to the machine)</div>
 <div id="kbd"></div>
 <div id="files"><div class="fh">Programs and files <span id="fcore"></span><button id="fclose">Close</button></div>
@@ -2925,10 +3211,65 @@ function fitNative(){
 }
 addEventListener('resize', fitNative);
 scr.addEventListener('load', fitNative);
+// ---- power (only with the viewer's --power-* options): state, Power off / on, the log; while the rig is
+// off, going down or not up yet, the machine's controls are disabled (the server holds them back too)
+const pwr = document.getElementById('pwr'), pwst = document.getElementById('pwst'), plog = document.getElementById('plog'),
+  pwoff = document.getElementById('pwoff'), pwon = document.getElementById('pwon'), pwcut = document.getElementById('pwcut'),
+  pwmsg = document.getElementById('pwmsg');
+const PW_KEEP = new Set(['bfs', 'bsnd', 'bpix', 'bhelp', 'bkv', 'pwoff', 'pwon', 'pwcut']);
+const PW_TEXT = {'shutting down': 'shutting down ...', starting: 'starting ...'};
+let pwState = '', pwLastResult = '';
+async function powerReq(body){
+  try { const r = await fetch('/power', {method: 'POST', body: JSON.stringify(body)}); const j = await r.json();
+        say('power: ' + (j.msg || (r.ok ? 'ok' : 'refused')), 15); }
+  catch (e) { say('server not reachable'); }
+}
+pwoff.onclick = () => { if (confirm('Power off the rig?\n\nThe module shuts down cleanly first; the plug is switched off only once it has '
+  + 'stopped answering (at least 20 s).\nThe board and everything unsaved on the running core is lost.')) powerReq({op: 'off', confirm: true}); };
+pwon.onclick = () => powerReq({op: 'on'});
+pwcut.onclick = () => { if (confirm('m65d does not answer: the module is hung or already down.\n\nCut the power WITHOUT a clean shutdown? '
+  + 'If Linux on the module is still running, its flash file systems can be damaged.')
+  && confirm('Really cut the power now?')) powerReq({op: 'cut', confirm: 'cut power anyway'}); };
+pwst.onclick = () => { plog.style.display = plog.style.display == 'block' ? 'none' : 'block'; };
+function powerGate(blocked){
+  for (const b of document.querySelectorAll('#bar button, #bar select')) {
+    if (PW_KEEP.has(b.id)) continue;
+    if (blocked) { b.dataset.pwoff = '1'; b.disabled = true; }
+    else if (b.dataset.pwoff) { delete b.dataset.pwoff; b.disabled = false; }
+  }
+  if (blocked) { allup(); if (mLocked) document.exitPointerLock(); if (files.style.display == 'block') filesShow(false); }
+}
+function powerApply(p){                        // -> true while the machine's controls are held back
+  if (!p || !p.enabled) { pwr.hidden = true; delete document.body.dataset.power; return false; }
+  const st = p.state || 'unknown';
+  pwr.hidden = false; document.body.dataset.power = st;
+  pwst.textContent = 'Power: ' + (PW_TEXT[st] || st); pwst.className = 'pw-' + st.replace(' ', '');
+  pwoff.disabled = p.busy || st == 'off';
+  pwon.disabled = p.busy || (st == 'on' && p.m65d) || st == 'shutting down' || st == 'starting';
+  pwcut.hidden = !p.can_cut; pwcut.disabled = p.busy;
+  const last = (p.log || []).slice(-1)[0] || '';
+  pwst.title = (last ? last + '\n' : '') + 'the power log (click)';
+  plog.textContent = (p.log || []).join('\n') || 'no power actions yet';
+  if (p.result && p.result != pwLastResult && !p.busy) { if (pwLastResult || pwState) say('power: ' + p.result, 20); pwLastResult = p.result; }
+  pwState = st;
+  const blocked = st == 'off' || st == 'shutting down' || (st == 'starting' && !p.m65d);
+  pwmsg.textContent = st == 'off' ? 'Powered off' : st == 'shutting down' ? 'Shutting down ...' : blocked ? 'Starting ...' : '';
+  pwmsg.style.display = pwmsg.textContent ? 'block' : 'none';
+  return blocked;
+}
 startStream();
 setInterval(async () => {
   try {
     const s = await (await fetch('/state')).json();
+    if (powerApply(s.power)) {                 // off / going down / not up: no core, no capture, no errors
+      powerGate(true); S = s;
+      const p = s.power, last = (p.log || []).slice(-1)[0] || '';
+      if (Date.now() > noteUntil) st.textContent = p.state == 'off' ? 'powered off' + (p.msg ? ' | ' + p.msg : '')
+        : (p.state + (p.busy && last ? ': ' + last.slice(9) : ''));
+      lastseq = s.seq; stalled = 0;
+      return;
+    }
+    powerGate(false);
     let t = s.paused > 0 ? 'picture paused for a test (' + Math.ceil(s.paused) + ' s)' :
             s.running ? 'live' : 'no picture' + (s.err ? ': ' + s.err : '');
     if (s.m65err) t += ' | ' + s.m65err;
@@ -2947,6 +3288,12 @@ setInterval(async () => {
       else { zsrv.removeAttribute('href'); zsrv.textContent = ''; zsrv.hidden = true; }
     }
     fitNative();
+    if (s.power && s.power.enabled) {
+      const p = s.power, last = (p.log || []).slice(-1)[0] || '';
+      if (p.busy && last) t = 'power: ' + last.slice(9) + ' | ' + t;
+      else if (p.msg) t = 'power: ' + p.msg + ' | ' + t;
+      else if (p.can_cut) t = 'power: m65d does not answer | ' + t;
+    }
     if (Date.now() > noteUntil) st.textContent = t;
     if (s.core !== undefined && (s.core != mCore || (s.ports || '') != mPorts)) { mCore = s.core; mPorts = s.ports || ''; mPaint(); }
     if (s.seq == lastseq && s.paused <= 0) { if (++stalled >= 3) { stalled = 0; startStream(); } } else stalled = 0;
@@ -2967,6 +3314,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     mouse = None
     coreinfo = None
     jobs = None
+    power = None
     x16rom = {}
     x16views = None
 
@@ -2999,6 +3347,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                       "m65err": self.m65.last_err or self.mouse.last_err}
             if cap.disabled:
                 st["err"] = "capture off (--no-capture)"
+            pw = self.power
+            pw.seen = time.time()
+            st["power"] = pw.snapshot() if pw.enabled else {"enabled": False}
+            if pw.blocked():
+                st["m65err"] = ""               # powered off / going down: not an error
             ci = self.coreinfo
             ci.asked = time.time()
             ci.fresh(2.0)
@@ -3019,6 +3372,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(200, cs, "application/octet-stream")
         elif path == "/job":
             self.reply(200, json.dumps(self.jobs.state()))
+        elif path == "/power":
+            if not self.power.enabled:
+                self.reply(404, "{}")
+            else:
+                self.reply(200, json.dumps(self.power.snapshot(lines=60)))
         elif path == "/keylog":                 # diagnosis: what the viewer sent last, what reached the X16
             out = {"keys_last": self.keys.last_line, "x16keylog": None, "note": ""}
             ci = self.coreinfo
@@ -3054,7 +3412,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/chargen":
             # never through the monitor pipe while the Next-compatible core runs: there it can carry the
             # core's ESP UART (its modem would get the monitor command)
-            d = None if self.coreinfo.fam == "zxn" else self.chargen.get()
+            d = None if self.coreinfo.fam == "zxn" or self.power.blocked() else self.chargen.get()
             if d is None:
                 self.reply(503, "{}")
             else:
@@ -3208,6 +3566,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = json.loads(raw) if raw else {}
         except ValueError:
             body = {}
+        if u.path == "/power":
+            self.power_post(body if isinstance(body, dict) else {})
+            return
+        if self.power.blocked() and u.path in ("/keys", "/mouse", "/job", "/cmd"):
+            # powered off, going down or not up yet: nothing reaches the module (no error storm)
+            self.reply(409, json.dumps({"reply": "power: %s" % self.power.state, "ok": False,
+                                        "msg": "power: %s" % self.power.state}))
+            return
         if u.path == "/keys":
             down = [c for c in body.get("down", []) if isinstance(c, str)][:24]
             self.keys.update(str(body.get("sid")), int(body.get("seq", 0)), down)
@@ -3296,6 +3662,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(404, "{}")
 
 
+    def power_post(self, body):
+        """POST /power {op: on | off | cut, confirm}: off needs confirm true, cut the text
+        Power.CUT_CONFIRM and an m65d that does not answer"""
+        pw, op = self.power, body.get("op")
+        if not pw.enabled:
+            self.reply(404, "{}")
+            return
+        if op in ("off", "cut") and self.keys.busy:
+            self.reply(409, json.dumps({"ok": False, "msg": "a Files job owns the machine: wait for it (or Reset)"}))
+            return
+        if op == "cut" and ask(self.m65.host, self.m65.port, "core", timeout=3.0):
+            self.reply(409, json.dumps({"ok": False, "msg": "m65d answers: use Power off (the clean shutdown)"}))
+            return
+        if op in ("off", "cut"):
+            self.keys.release()
+            self.mouse.release()
+        ok, msg = pw.start(op, body.get("confirm"), self.client_address[0])
+        log("power", op, "from", self.client_address[0], "->", msg)
+        self.reply(200 if ok else 409, json.dumps({"ok": ok, "msg": msg}))
+
+
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -3330,10 +3717,20 @@ def main():
     ap.add_argument("--ssh-user", default="root")
     ap.add_argument("--spool", default=os.path.join(here, "m65web_spool"), help="uploads / downloads")
     ap.add_argument("--max-upload", type=int, default=64 << 20)
+    ap.add_argument("--power-on-cmd", default="", metavar="CMD",
+                    help="switches the rig's plug on (split like a shell line, run without a shell)")
+    ap.add_argument("--power-off-cmd", default="", metavar="CMD",
+                    help="switches the plug off; run only once the module is silent after m65d poweroff")
+    ap.add_argument("--power-status-cmd", default="", metavar="CMD", help="prints ON or OFF (recommended)")
+    ap.add_argument("--power-ping-cmd", default="ping -n -q -c 1 -W 1 {host}", metavar="CMD",
+                    help="one liveness probe of the module, exit 0 = answers ({host} = --m65)")
     ap.add_argument("--reset-wait", type=float, default=8.0,
                     help="seconds from an m65d reset to the MEGA65's READY (Files: reset and retry)")
     a = ap.parse_args()
     host, port = a.bind.rsplit(":", 1)
+    pcmd = {k: shlex.split(getattr(a, "power_%s_cmd" % k)) for k in ("on", "off", "status", "ping")}
+    if bool(pcmd["on"]) != bool(pcmd["off"]):
+        ap.error("--power-on-cmd and --power-off-cmd go together")
     # the Next-compatible core: 720x576 at 50 Hz, 720x480 at 60 Hz (its 50/60 bit; keys zxn / zxn60)
     profiles = {"x16": ("640x480", 60), "zxn": ("720x576", 50), "zxn60": ("720x480", 60)}
     for p in a.profile:
@@ -3346,8 +3743,13 @@ def main():
     Handler.cap.disabled = a.no_capture
     Handler.coreinfo = CoreInfo(a.m65, a.ctl_port, active=lambda: Handler.cap.proc is not None or Handler.cap.wanted())
     Handler.coreinfo.listeners.append(Handler.cap.set_core)
+    pw = Handler.power = Power(a.m65, a.ctl_port, pcmd["on"], pcmd["off"], pcmd["status"], pcmd["ping"], Handler.coreinfo)
+    Handler.m65.paused = pw.blocked
+    Handler.cap.off = pw.off
+    Handler.coreinfo.paused = lambda: pw.off() and bool(pw.status_cmd)
     Handler.keys = Keys(Handler.m65, core=lambda: Handler.coreinfo.core, fam=lambda: Handler.coreinfo.fam)
     Handler.mouse = Mouse(a.m65, a.ctl_port)
+    Handler.mouse.paused = pw.blocked
     Handler.chargen = Chargen(a.m65)
     Handler.chargen.port = a.mon_port
     Handler.au = Audio(a.audio, Handler.cap)
