@@ -171,7 +171,7 @@ LAYOUT = [
 
 
 def log(*a):
-    print(time.strftime("%H:%M:%S"), *a, flush=True)
+    print(" ".join([time.strftime("%H:%M:%S")] + [str(x) for x in a]), flush=True)    # one write: threads do not mix
 
 
 # A tenkeyless PC keyboard (ANSI), as (KeyboardEvent.code or None for a gap, width in key units):
@@ -3354,7 +3354,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 st["m65err"] = ""               # powered off / going down: not an error
             ci = self.coreinfo
             ci.asked = time.time()
-            ci.fresh(2.0)
+            if not pw.blocked():                # going down / off / not up: never wait for m65d here
+                ci.fresh(2.0)
             st.update(core=ci.core, switching=ci.switching, ports=ci.ports, slot1=ci.slot1, mouse_cmds=self.mouse.cmds,
                       size=cap.live[0] if cap.proc is not None else "", fps=cap.live[1] if cap.proc is not None else 0,
                       profile="%s@%s" % (cap.size, cap.fps), caps=ci.caps, cores=ci.cores, tools=self.jobs.tools(),
@@ -3687,6 +3688,11 @@ class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], ConnectionError):
+            return                      # a page that went away mid-reply (closed tab, a client's time-out)
+        super().handle_error(request, client_address)
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -3746,7 +3752,9 @@ def main():
     pw = Handler.power = Power(a.m65, a.ctl_port, pcmd["on"], pcmd["off"], pcmd["status"], pcmd["ping"], Handler.coreinfo)
     Handler.m65.paused = pw.blocked
     Handler.cap.off = pw.off
-    Handler.coreinfo.paused = lambda: pw.off() and bool(pw.status_cmd)
+    # m65d is not asked while the module goes down, nor while it is off (the plug status says when it
+    # comes back; without a status command m65d itself is the only sign)
+    Handler.coreinfo.paused = lambda: pw.enabled and (pw.state == "shutting down" or pw.off() and bool(pw.status_cmd))
     Handler.keys = Keys(Handler.m65, core=lambda: Handler.coreinfo.core, fam=lambda: Handler.coreinfo.fam)
     Handler.mouse = Mouse(a.m65, a.ctl_port)
     Handler.mouse.paused = pw.blocked

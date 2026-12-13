@@ -70,8 +70,9 @@ class World:
              "flap": [(1, "m65d", 0), (15, "alive", 0), (19, "alive", 1), (23, "alive", 0)]}
     BOOT = [(3, "alive", 1), (6, "m65d", 1)]
 
-    def __init__(self, base, plug="ON", mode="normal", m65d=True):
+    def __init__(self, base, plug="ON", mode="normal", m65d=True, blackhole=False):
         self.dir = tempfile.mkdtemp(prefix="world", dir=base)
+        self.blackhole, self.held = blackhole, []     # blackhole: m65d's port takes connections, never answers
         self.mode = mode
         self.put("plug", plug)
         self.put("alive", "1" if plug == "ON" else "0")
@@ -155,7 +156,10 @@ class World:
             if not self.m65d:
                 with self.lock:
                     self.down_conns += 1
-                c.close()                   # nobody home: the viewer reads an empty reply
+                if self.blackhole:
+                    self.held.append(c)     # a module going down / booting: the viewer's read times out
+                else:
+                    c.close()               # nobody home: the viewer reads an empty reply
                 continue
             threading.Thread(target=self.client, args=(c,), daemon=True).start()
 
@@ -216,14 +220,17 @@ class Viewer:
             except OSError:
                 time.sleep(0.2)
         self.states = []                # (t, power state) as a page polling every second saw them
+        self.dts = []                   # (t, /state answer time, power state)
         self.polling = True
         threading.Thread(target=self.poll, daemon=True).start()
 
     def poll(self):
         while self.polling:
             try:
+                t0 = time.time()
                 s = self.get("/state")
                 self.states.append((time.time(), s.get("power", {}).get("state")))
+                self.dts.append((t0, time.time() - t0, s.get("power", {}).get("state")))
             except (OSError, ValueError):
                 pass
             time.sleep(1.0)
@@ -453,6 +460,30 @@ def sc_on(src, base):
         v.close()
 
 
+def sc_latency(src, base):
+    """m65d's port takes connections but never answers (booting / going down): /state stays fast"""
+    label = "/state while m65d hangs"
+    w = World(base, plug="OFF", blackhole=True)
+    v = Viewer(src, w)
+    try:
+        v.wait(lambda p: p.get("state") == "off", 10)
+        v.post("/power", {"op": "on"})
+        v.wait(lambda p: not p.get("busy"), 30)
+        time.sleep(3)
+        v.post("/power", {"op": "off", "confirm": True})
+        v.wait(lambda p: not p.get("busy"), 60)
+        out = []
+        for phase in ("starting", "shutting down"):
+            d = [dt for t, dt, st in v.dts if st == phase]
+            out.append((len(d) >= 3 and max(d) < 1.0, "%s: %s: %d answers, slowest %.2f s (< 1 s)" % (
+                label, phase, len(d), max(d) if d else -1)))
+        out.append((w.get("plug") == "OFF" and not w.violations, "%s: off done, no violation" % label))
+        out.append(("Traceback" not in v.log(), "%s: no exception" % label))
+        return out
+    finally:
+        v.close()
+
+
 def sc_capture(src, base):
     """with a picture source: the dongle stays closed while off, opens again after Power on"""
     label = "capture while off"
@@ -553,6 +584,8 @@ MUTANTS = {
     "no-gate": [("        if self.power.blocked() and u.path in", "        if False and u.path in"),
                 ("        if self.paused():\n            return \"\"\n", "")],
     "on-no-wait": [("        while time.time() - t0 < self.UP_LIMIT:\n            time.sleep(1.0)", "        while False:\n            time.sleep(1.0)")],
+    "state-blocks": [("            if not pw.blocked():                # going down", "            if True:                # going down"),
+                     ('(pw.state == "shutting down" or pw.off()', '(pw.off()')],
     "capture-open": [("and time.time() >= self.pause_until and not self.off()", "and time.time() >= self.pause_until")],
     "always-enabled": [('        self.enabled = bool(on_cmd and off_cmd)', '        self.enabled = True')],
 }
@@ -581,6 +614,7 @@ def main():
         ("one at a time", lambda s: sc_one(s, base), ["no-lock"]),
         ("on / while off", lambda s: sc_on(s, base), ["no-gate", "on-no-wait"]),
         ("capture", lambda s: sc_capture(s, base), ["capture-open"]),
+        ("state latency", lambda s: sc_latency(s, base), ["state-blocks"]),
         ("no options", lambda s: sc_noopts(s, base), ["always-enabled"]),
         ("no shell", lambda s: sc_inject(s, base), [None]),
         ("page", lambda s: sc_page(s, base), [None]),
