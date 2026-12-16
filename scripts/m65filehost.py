@@ -7,7 +7,7 @@
   m65filehost.py plan    [--host H]          refresh the public listing, compare, print the plan
   m65filehost.py fetch                       download + unpack + lay out what the plan needs
   m65filehost.py apply   --host H            bring the card in line (adds, replacements; removals listed)
-  m65filehost.py verify  --host H [--full]   read back what the manifest says is on the card
+  m65filehost.py verify  --host H [--sample N]  read back what the manifest says is on the card (all, or N)
   m65filehost.py scan    --host H            the card's whole directory (JSON), read-only
 
 Every changing command takes --dry-run.  State: --state DIR or $M65_FILEHOST_STATE.  Rig: --host or
