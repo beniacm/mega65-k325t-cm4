@@ -114,16 +114,16 @@ try:
     time.sleep(2.5)
     st = state()
     check(st.get("fam") == "zxn" and st.get("zxn_server") == "", "Next, server off: zxn_server '' (%r)" % st.get("zxn_server"))
-    fake.server = "192.168.1.215:80"
+    fake.server = "192.168.77.5:80"
     time.sleep(2.6)
     st = state()
-    check(st.get("zxn_server") == "192.168.1.215:80", "server on: zxn_server 192.168.1.215:80 (%r)" % st.get("zxn_server"))
+    check(st.get("zxn_server") == "192.168.77.5:80", "server on: zxn_server 192.168.77.5:80 (%r)" % st.get("zxn_server"))
     fake.server = ""
     time.sleep(2.6)
     check(state().get("zxn_server") == "", "server off again: zxn_server ''")
-    fake.server = "192.168.1.215:8080"
+    fake.server = "192.168.77.5:8080"
     time.sleep(2.6)
-    check(state().get("zxn_server") == "192.168.1.215:8080", "another port: 192.168.1.215:8080")
+    check(state().get("zxn_server") == "192.168.77.5:8080", "another port: 192.168.77.5:8080")
     fake.core = "mega65"
     time.sleep(2.6)
     st = state()

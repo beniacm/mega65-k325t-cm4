@@ -867,8 +867,8 @@ class PipeTests(unittest.TestCase):
         c.close()
 
     def test_server_refuses_public_peers(self):
-        for addr, ok in (("192.168.1.20", True), ("10.1.2.3", True), ("172.16.0.1", True), ("172.31.255.1", True),
-                         ("169.254.3.4", True), ("127.0.0.1", True), ("fe80::1%eth0", True), ("::ffff:192.168.1.2", True),
+        for addr, ok in (("192.168.77.20", True), ("10.1.2.3", True), ("172.16.0.1", True), ("172.31.255.1", True),
+                         ("169.254.3.4", True), ("127.0.0.1", True), ("fe80::1%eth0", True), ("::ffff:192.168.77.2", True),
                          ("8.8.8.8", False), ("172.32.0.1", False), ("100.64.0.1", False), ("192.0.2.9", False),
                          ("2001:db8::1", False), ("::ffff:8.8.8.8", False), ("junk", False)):
             self.assertEqual(m65esp.allowed_peer(addr), ok, addr)
@@ -888,10 +888,10 @@ class PipeTests(unittest.TestCase):
     def test_lan_route(self):
         with tempfile.NamedTemporaryFile("w", delete=False) as f:
             f.write("Iface\\tDestination\\tGateway\\tFlags\\tRefCnt\\tUse\\tMetric\\tMask\\tMTU\\tWindow\\tIRTT\n"
-                    "eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
-                    "eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n")
+                    "eth0\t00000000\t014DA8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+                    "eth0\t004DA8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n")
         try:
-            self.assertEqual(m65esp.lan_route("192.168.1.215", f.name), ("192.168.1.1", "255.255.255.0"))
+            self.assertEqual(m65esp.lan_route("192.168.77.5", f.name), ("192.168.77.1", "255.255.255.0"))
         finally:
             os.unlink(f.name)
 

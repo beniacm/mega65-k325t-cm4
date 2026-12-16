@@ -181,9 +181,9 @@ with tempfile.TemporaryDirectory() as tmp:
     e3.state_file = os.path.join(tmp, "server")
     check(e3.server_state() == "", "no state file: no esp_server")
     with open(e3.state_file, "w") as fh:
-        fh.write("%d 192.168.1.215 80 3 1\n" % e3.proc.pid)
-    check(e3.server_state() == " esp_server=192.168.1.215:80 esp_accepted=3 esp_open=1",
-          "state file of this modem: esp_server=192.168.1.215:80 esp_accepted=3 esp_open=1")
+        fh.write("%d 192.168.77.5 80 3 1\n" % e3.proc.pid)
+    check(e3.server_state() == " esp_server=192.168.77.5:80 esp_accepted=3 esp_open=1",
+          "state file of this modem: esp_server=192.168.77.5:80 esp_accepted=3 esp_open=1")
 
     class Z:
         lost = 0
@@ -194,13 +194,13 @@ with tempfile.TemporaryDirectory() as tmp:
     class D2:
         core, core_cap, zxn, esp = 6, 0x82, Z(), e3
     r = m65zxn.zxn_command(D2(), "zxn", "status")
-    check(r.endswith("esp=on(pid %d) esp_server=192.168.1.215:80 esp_accepted=3 esp_open=1" % e3.proc.pid),
+    check(r.endswith("esp=on(pid %d) esp_server=192.168.77.5:80 esp_accepted=3 esp_open=1" % e3.proc.pid),
           "zxn status carries esp_server (%s)" % r)
     with open(e3.state_file, "w") as fh:
-        fh.write("%d 192.168.1.215 80 3 1\n" % (e3.proc.pid + 1000))
+        fh.write("%d 192.168.77.5 80 3 1\n" % (e3.proc.pid + 1000))
     check(e3.server_state() == "", "a state file of another process: ignored")
     with open(e3.state_file, "w") as fh:
-        fh.write("%d 192.168.1.215 80 3 1\n" % e3.proc.pid)
+        fh.write("%d 192.168.77.5 80 3 1\n" % e3.proc.pid)
     e3.update(5, 0x80)
     check(e3.server_state() == "", "modem stopped: no esp_server")
 os.environ["M65_ZXN_ESP_SERVER"] = "0"
