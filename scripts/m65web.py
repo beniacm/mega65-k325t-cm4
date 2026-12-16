@@ -830,6 +830,7 @@ class CoreInfo:
         self.fam = "m65"                # keyboard / button family: m65, x16 or zxn (the Next-compatible core)
         self.hz = 50                    # the Next: its 50 / 60 Hz bit (STATUS 60 b6, m65d `zxn status`)
         self.zxn_server = ""            # the Next's modem listens (m65d `zxn status` esp_server=ADDR:PORT)
+        self.x16cfg = None              # the X16 core: m65d `x16 status` (its speed / CPU options) parsed
         self.key = ""                   # the capture profile key last given to the listeners
         self.at = self.tried = 0.0      # time of the last answer from m65d / of the last question
         self.qlock = threading.Lock()
@@ -861,6 +862,29 @@ class CoreInfo:
             return json.loads(r[3:])
         except ValueError:
             return None
+
+    @staticmethod
+    def parse_x16(r):
+        """m65d `x16 status` -> {"options": [...], "cpu", "next", "step", "mhz", "steps": [...], "oc"};
+        a build without the options: {"options": []}; an m65d without the command: {"na": why}"""
+        if r.startswith("ok x16 "):
+            out = {"options": []}
+            for w in r[7:].split():
+                if "=" not in w:
+                    continue
+                k, v = w.split("=", 1)
+                if k == "options":
+                    out[k] = [] if v == "none" else [x for x in v.split(",") if x]
+                elif k in ("step", "mhz", "oc"):
+                    out[k] = int(v) if v.isdigit() else 0
+                elif k == "steps":
+                    out[k] = [int(x) for x in v.split(",") if x.isdigit()]
+                elif k in ("cpu", "next"):
+                    out[k] = v
+            return out
+        if r.startswith("err unknown command"):
+            return {"na": "m65d has no x16 command (an older daemon)"}
+        return {"na": "X16 options: no answer from m65d" if not r else r}
 
     def names(self):
         """the core names `core` accepts from the page: the two flash buttons, plus the registry's"""
@@ -905,6 +929,7 @@ class CoreInfo:
             return
         self.fam = "x16" if self.core == "x16" else "zxn" if self.core_id(self.core) == 6 else "m65"
         self.zxn_server = ""
+        self.x16cfg = self.parse_x16(ask(self.host, self.port, "x16 status")) if self.fam == "x16" else None
         if self.fam == "zxn":
             zs = ask(self.host, self.port, "zxn status")
             m = re.search(r"\bhz=(\d+)", zs)
@@ -2438,6 +2463,8 @@ body[data-power=off] #scr,body[data-power="shutting down"] #scr{opacity:.25}
  <button id="x4080" title="40/80 DISPLAY (the PC's Scroll Lock key): 80x60 &lt;-&gt; 40x30 text">40/80</button>
  <button id="xnmi" title="NMI (RESTORE on the X16's keyboard)">NMI</button>
  <button id="xrst" title="Reset the X16">Reset</button>
+ <button id="xturbo" disabled title="CPU speed">Turbo</button>
+ <button id="xcpu" disabled title="CPU">CPU</button>
  </span><span class="grp zxnonly">
  <button id="znmi" title="The NMI button (a tap: the Multiface NMI; F9 or Left Win)">NMI</button>
  <button id="zdrive" title="The drive button (divMMC NMI; F10 or Right Win)">Drive</button>
@@ -2486,6 +2513,8 @@ body[data-power=off] #scr,body[data-power="shutting down"] #scr{opacity:.25}
 Pause/Break = RUN/STOP (Shift: RUN) &nbsp; Esc = ESC (it does not stop a program; Pause/Break or Ctrl+C does) &nbsp; Scroll Lock = 40/80 DISPLAY &nbsp; Alt = the C= key (left graphic) &nbsp; Shift = right graphic<br>
 Ctrl + 1-8 / Alt + 1-8 = colours, Ctrl + 9 / 0 = RVS ON / OFF &nbsp; F1 LIST, F2 SAVE, F3 LOAD, F4 40/80, F5 RUN, F6 MONITOR, F7 DIR, F8 DOS<br>
 Ctrl + Alt + Del = reset (the daemon's) &nbsp; RUN/STOP, 40/80, NMI and Reset are also buttons in the bar.<br>
+Builds with the speed / CPU options: Turbo = the next CPU speed step, CPU = the other CPU with a reset (at the module's USB
+keyboard: Ctrl + Alt + T and Ctrl + Alt + Shift + C).  VERA, sound, timers and the card keep the real machine's speed; a reset returns to 8 MHz.<br>
 <button id="bklog">X16 key log</button> <span class="na">(what the page sent last and the key numbers that reached the X16)</span>
 <pre id="klog" style="display:none;max-height:180px;overflow:auto;font-size:11px;margin:4px 0"></pre></div>
 <div class="zxnonly">Next-compatible core: the PC keyboard goes to the core's own PS/2 keyboard (its default keymap):<br>
@@ -2934,6 +2963,7 @@ function applyCore(){
     bview.disabled = bkmap.disabled = !lp;
     bview.title = lp ? 'HDMI picture and keyboard: Linux <-> the core (m65d view toggle)' : 'not in this core';
   }
+  x16Apply();
   xnmi.disabled = !hasCap('x16nmi', '1');
   xnmi.title = xnmi.disabled ? 'NMI: not in this bitstream / daemon yet' : 'NMI (RESTORE on the X16 keyboard)';
 }
@@ -3033,6 +3063,40 @@ function tapKey(codes, ms){                    // press codes in order, release 
   setTimeout(() => { for (const c of [...codes].reverse()) down.delete(c); report(); }, ms || 120);
 }
 function x16nmi(){ cmdReply({cmd: 'x16_nmi'}); }
+// the X16's speed / CPU options (m65d `x16 status` in /state x16cfg): the buttons' look from that state
+const CPUN = {'02': '65C02', '816': '65C816'};
+function x16Ctl(x){
+  const t = {dis: true, on: false, text: 'Turbo', title: ''}, c = {dis: true, text: 'CPU', title: ''};
+  if (!x || x.na) { t.title = c.title = (x && x.na) || 'X16 options: not known yet'; return {t, c}; }
+  const o = x.options || [];
+  if (!o.includes('turbo')) t.title = 'this X16 build has no speed option (8 MHz only)';
+  else {
+    t.dis = false; t.on = x.mhz > 8; t.text = 'Turbo ' + x.mhz + ' MHz';
+    t.title = 'CPU speed: click = the next step' + (x.steps && x.steps.length ? ' (' + x.steps.join(' / ') + ' MHz)' : '') +
+      '. VERA, sound, timers and the card keep the real machine\'s speed; a reset returns to 8 MHz (module keyboard: Ctrl+Alt+T)' +
+      (x.oc ? '. OVERCLOCK: this step fails static timing' : '');
+  }
+  const run = CPUN[x.cpu] || '65C02';
+  if (!o.includes('816')) { c.text = 'CPU ' + run; c.title = 'this X16 build has the 65C02 only'; }
+  else {
+    c.dis = false; c.text = 'CPU ' + run;
+    c.title = run + ' runs; click = switch to the ' + (x.cpu == '816' ? '65C02' : '65C816') + ' (resets the machine; module keyboard: Ctrl+Alt+Shift+C)' +
+      (x.next && x.next != x.cpu ? '. Selected for the next reset: ' + CPUN[x.next] : '');
+  }
+  return {t, c};
+}
+const xturbo = document.getElementById('xturbo'), xcpu = document.getElementById('xcpu');
+function x16Apply(){
+  const v = x16Ctl(S.x16cfg);
+  xturbo.disabled = v.t.dis; xturbo.textContent = v.t.text; xturbo.title = v.t.title; xturbo.classList.toggle('on', v.t.on);
+  xcpu.disabled = v.c.dis; xcpu.textContent = v.c.text; xcpu.title = v.c.title;
+}
+xturbo.onclick = () => cmdReply({cmd: 'x16', what: 'speed', arg: 'next'});
+xcpu.onclick = () => {
+  const x = S.x16cfg || {}, to = x.cpu == '816' ? '02' : '816';
+  if (confirm('Switch the X16 to the ' + CPUN[to] + '? The machine is reset (the program in memory is lost, the speed returns to 8 MHz).'))
+    cmdReply({cmd: 'x16', what: 'cpu', arg: to});
+};
 for (const [bid, what] of [['znmi', 'nmi'], ['zdrive', 'drive'], ['zrst', 'soft_reset'], ['zhard', 'hard_reset'],
                            ['z5060', '5060'], ['zturbo', 'turbo']])
   document.getElementById(bid).onclick = () => zxnCmd(what);
@@ -3364,7 +3428,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                       keypath=("pckeys" if self.keys.pc_ok else "keys (fallback: some X16 keys missing)"
                                if self.keys.pc_ok is False else "") if ci.core == "x16" else
                       "pckeys" if ci.fam == "zxn" else "keys", fam=ci.fam, hz=ci.hz,
-                      zxn_server=ci.zxn_server if ci.fam == "zxn" else "")
+                      zxn_server=ci.zxn_server if ci.fam == "zxn" else "",
+                      x16cfg=ci.x16cfg if ci.fam == "x16" else None)
             self.reply(200, json.dumps(st))
         elif path == "/x16chargen":
             cs = self.x16rom.get("charset")
@@ -3629,6 +3694,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.m65.send("zxn " + what)
                 log("cmd zxn", what, "from", self.client_address[0])
                 self.reply(200, "{}")
+                return
+            if c == "x16":                      # the X16's speed / CPU options: m65d `x16 speed|cpu ...`
+                what, arg = body.get("what"), str(body.get("arg", ""))
+                ok = (what == "speed" and (arg in ("next", "max", "min") or arg.isdigit() and len(arg) <= 2)
+                      or what == "cpu" and arg in ("02", "816", "toggle"))
+                if not ok or self.coreinfo.fam != "x16":
+                    self.reply(400, json.dumps({"reply": "unknown action" if not ok else "not on this core"}))
+                    return
+                line = "x16 %s %s" % (what, arg) + (" reset" if what == "cpu" else "")
+                if what == "cpu":
+                    self.keys.release()         # the machine is reset
+                r = ask(self.m65.host, self.m65.port, line, timeout=10.0)
+                self.coreinfo.poke()
+                log("cmd", line, "from", self.client_address[0], "->", r)
+                self.reply(200, json.dumps({"reply": r or "m65d unreachable"}))
                 return
             if c == "x16_nmi":
                 if "1" not in self.coreinfo.caps.get("x16nmi", []):

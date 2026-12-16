@@ -327,6 +327,7 @@ Stream a log to the PC to keep it: `ssh root@<module> tail -F /run/m65/m65d.log 
 | `x16card ls\|df\|get\|put\|rm\|mkdir ...` | files on the X16's card |
 | `x16prg NAME [run]` | a PRG from `/run/m65/upload` straight into the X16's RAM |
 | `x16peek ADDR [N]`, `x16state`, `x16keylog` | X16 low RAM; machine state (`input`, `running`, `halted`, `reset`, `norom`, `unknown`); last 32 key numbers |
+| `x16 status\|speed ...\|cpu ...` | X16 builds with the speed / CPU options: see "CPU speed and CPU select" below |
 | `zxn status\|nmi\|drive\|soft_reset\|hard_reset\|5060\|turbo\|expbus_on\|expbus_off\|kbd_reset` | Next-compatible core: its STATUS decoded; its buttons and function keys (`hard_reset` reloads the JTAG core: no key does it on this board) |
 | `zxncard ls\|df\|get\|put\|rm\|mkdir ...` | files on the Next-compatible core's card image (a write restarts a running core) |
 | `caps` | what this m65d supports (read by the viewer), and `hdmi=own\|fpga` |
@@ -359,6 +360,8 @@ Hotkeys (Ctrl+Alt+key; not passed to the core):
 | Ctrl+Alt+K | `kbdmap toggle` | keyboard map on the Linux screen: one picture, the other, off |
 | Ctrl+Alt+J | `joyswap` | swap joystick ports |
 | Ctrl+Alt+End | `poweroff` | safe power-off |
+| Ctrl+Alt+T | `x16 speed next` | X16 core only: the next CPU speed step |
+| Ctrl+Alt+Shift+C | `x16 cpu toggle reset` | X16 core only: the other CPU, with a machine reset |
 
 Ctrl+Alt+F3, F4, … F8 are the JTAG cores marked `@main` in `cores.conf`, in file order; a key without
 such a core does nothing.  After a hotkey, CTRL and ALT stay out of the matrix until both are released.  Cursor up/left reach
@@ -419,7 +422,8 @@ transfers, for the MEGA65 core, the X16 core and the Next-compatible core (its v
     - Pause/Break = RUN/STOP (Ctrl+C stops a program too); Esc = ESC, which does not stop a program;
       Scroll Lock = 40/80.
     - Bar buttons: RUN/STOP (Shift+click: RUN), 40/80, NMI (greyed out until the bitstream has
-      it) and Reset.
+      it), Reset, Turbo and CPU (builds with the speed / CPU options; greyed out with a tooltip
+      otherwise).
     - An m65d without `pckeys` gets `keys` with the keys that survive the MEGA65 matrix
       (modifiers one step ahead of their key). Some X16 keys (F2/F4/..., Caps Lock, AltGr,
       Page Up, Delete, Menu) are missing then; the status line says so.
@@ -746,6 +750,25 @@ shuts the module down on the machine's power-off request (`M65_X16_POWEROFF=powe
 go to the core as PC key numbers, pads as SNES pads, the mouse as PS/2 packets.  The card is the
 X16 partition above.  `m65flash.py` works while this core runs.
 
+**CPU speed and CPU select.**  Builds with the options (`X16_TURBO`, `X16_CPU816`; the x16-k325t
+repository's `doc/x16_board.md`) run the CPU at 8 MHz and can be switched while they run: the turbo option
+gives speed steps of 16 / 24 MHz and, depending on the build, 32 / 40 MHz; the 65C816 option gives the
+65C816 next to the 65C02.  At every step VERA, the sound chips, the VIA timers, the clock and the card path
+keep the real machine's speed: only the CPU and the memories are faster.  A machine reset returns to 8 MHz;
+the CPU changes only at a machine reset (the choice is kept until the FPGA is loaded again).  Use 8 MHz to
+check software for the real machine.
+- `m65ctl x16 status`: options, CPU running (`cpu=`) and selected for the next reset (`next=`), speed step,
+  MHz, the build's steps (`steps=?` until the first speed command has read them from the core).
+- `m65ctl x16 speed <step>|<MHz>|max|min|next`: at once, e.g. `x16 speed 24`, `x16 speed max`.
+- `m65ctl x16 cpu 02|816|toggle [reset]`: without `reset` the choice waits for the next reset; with it the
+  machine is reset (the program in memory is lost) and m65ctl prints the status once the CPU runs.
+- At the module's USB keyboard (X16 core only): Ctrl+Alt+T = the next speed step (wraps to 8 MHz),
+  Ctrl+Alt+Shift+C = the other CPU with a reset.  The X16 sees neither key; the Ctrl / Alt / Shift held for
+  the hotkey are released to it when the hotkey fires.
+- The viewer: Turbo (the next step, shows the MHz) and CPU (asks first: it resets the machine).
+- `m65ctl status` adds `x16cpu=` / `x16mhz=` on these builds.  Builds without an option answer "no option"
+  and the viewer's buttons stay disabled.
+
 ### VERA-compatible extension, Second Reality X16, Another World
 
 The MEGA65 core carries the X16's video chip VERA and a YM2151 as an extension, off after every
@@ -1000,6 +1023,8 @@ The PC scripts take the module's address from `M65_HOST`: set it (`export M65_HO
 - `m65flash.py boot`: `rockchip/test_m65flash_boot.py`.
 - `scripts/m65filehost.py`: `scripts/test_m65filehost.py` (planning rules, names, D81 writer, the card reader
   on a FAT32 image; uses mkfs.fat + mtools when present).
+- X16 speed / CPU options: `rockchip/test_m65d_x16cfg.py` (m65d with a model of the core's CONFIG logic),
+  `scripts/test_m65web_x16cfg.py` (the viewer's buttons).
 - m65d's picture modes: `rockchip/test_m65d_hdmi.py` (fake bridge, fake DRM connectors, the real
   input hub and key map renderer).
 - Amiga menu and m65d: `rockchip/lxshell/test_lxcore.py`, `test_lxshell.py`, `test_machine.py`,
