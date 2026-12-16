@@ -33,7 +33,7 @@ The combination running on the reference rig (Radxa CM3), tested together:
 | Second Reality X16 for the MEGA65 (`2RX16M65.D81`, `REALITY.M65`) | [`beniacm/2RX16`](https://github.com/beniacm/2RX16) tag `rig-2026-12-10`, built with `make blob TARGET=m65 GIT_REV=e70f262c` (`REALITY.M65` sha256 489536e2..., loader `SECOND.M65` sha256 70d1806e...) |
 | Another World for the MEGA65 (`AW65.D81`; data file `ANOTHER.M65` built from your own copy of the MS-DOS version) | [`beniacm/anotherx16`](https://github.com/beniacm/anotherx16) commit `b2ae508`, built with `make TARGET=m65 d81`; the native version for the stock MEGA65 core (no extension needed): release `m65-native-v0.1` of the same repository |
 | X16 core, flash slot 1 | [`beniacm/x16-k325t`](https://github.com/beniacm/x16-k325t) tag `rig-2026-12-16`: both CPUs (65C02 / 65C816, chosen from the module, in effect at a reset) and CPU speed 8 / 16 / 24 / 32 MHz in one bitstream, built with `X16_CPU816=1 X16_TURBO=1 X16_TURBO_K=4`; configuration data md5 2fb66f46745fe7ec916b6e05d452aa6f, X16 interface version 6; starts as 65C02 at 8 MHz; in flash slot 1 of both boards since 2026-12-16.  Before it: tag `rig-2026-12-09` (bitstream "t4b": 1 MB banked RAM, no module picture, no speed / CPU option; configuration data md5 d5f293f85196e603fff9ada848a8cd85) |
-| Next-compatible core, loaded over JTAG | [`beniacm/next-k325t`](https://github.com/beniacm/next-k325t) tag `rig-2026-12-12`, network build (`ZXN_NET_ESP=1`, machine id 0x1A; configuration data md5 c8d5388207bef4f97d530fe57308f8b5; boots 3 of 3; the same design with machine id 0x0A boots 10 of 10 and fetched files with `.http` byte-exact).  Without the network option: tag `rig-2026-12-11` (machine id 0x1A; configuration data md5 6931c6ea3dd29daaf4328200735a504e; boots 10 of 10 under two placements).  With a real microSD card in J12 (`ZXN_SD_J12=1`): see that repository.  Some modem features of this repository need core changes that are not in the published core yet ("Next-compatible core", Network) |
+| Next-compatible core, loaded over JTAG | [`beniacm/next-k325t`](https://github.com/beniacm/next-k325t) tag `rig-2026-12-12`, network build (`ZXN_NET_ESP=1`, machine id 0x1A; configuration data md5 c8d5388207bef4f97d530fe57308f8b5; boots 3 of 3; the same design with machine id 0x0A boots 10 of 10 and fetched files with `.http` byte-exact).  Without the network option: tag `rig-2026-12-11` (machine id 0x1A; configuration data md5 6931c6ea3dd29daaf4328200735a504e; boots 10 of 10 under two placements).  With a real microSD card in J12 (`ZXN_SD_J12=1`): see that repository.  Tag `rig-2026-12-16` of that repository: the default build unchanged; build options for the modem's receive flow control and UART rate following and for 2 MB of RAM ("Next-compatible core", Network).  The boards run 2 MB + network + flow control + rate following: build command [GAP: to be filled], timing [GAP], configuration md5 [GAP] |
 | C64 core (optional, slot 1 instead of the X16) | `c64mega65-k325t-cm4` branch `qmtech-k325t-cm4`, commit `88c11ff`, `K325T/build.sh radxacm3` |
 | module OS | Radxa Debian 12 image `radxa-cm3-rpi-cm4-io_bookworm_kde_r2`, kernel 6.1.84-18-rk2410-nocsf |
 | daemons (md5 prefixes, tag `rig-2026-12-16`) | `m65d.py` 352b4111, `m65input.py` e7e4bb7f, `m65io.c` 7796b9d8, `m65kbdmap.py` 113372a6, `m65x16.py` a1e1e8c7, `m65x16card.py` decb1927, `x16/x16part.py` a354bfd8, `m65jtag.py` 801b9298, `m65cores.py` 00351810, `m65zxn.py` 6dd217d1, `zxnkeys.py` 51468a18, `m65zxncard.py` 6474f1f7, `m65esp.py` 1b2ddf73, `m65zxnlib.py` 4a0c5bd8, `m65zxncat.py` 43b8043c |
@@ -871,22 +871,25 @@ is gone after a power cycle.
   Tested on one board (December 2026): the system's `.http` fetching a 16 KB file from a LAN web server,
   byte-exact; other network programs (WiFi set-up, `.tcpping`, `.nxtp`, NXtel, terminals) untested.
   With the modem stopped (`zxn esp off`) `.http` creates an empty file and hangs until a soft reset.
-  **Limits of the published core** (`next-k325t` tag `rig-2026-12-12`; the changes below are in that
-  repository's work but not published yet):
-  - No receive flow control towards the modem unless the Next's software enables hardware flow
-    control (the system's `.http` does not): when the software stops reading for a while, the core's
-    512-byte receive FIFO overflows and bytes are lost.  Seen on the board: `.http -r` writing a
-    2.7 MB download to the card arrived 233-352 KB short; downloads into memory up to 86 KB were
-    exact.  Long downloads and downloads written to the card while they arrive need a core build with
-    the receive flow control.
-  - The bridge's bit rate is fixed at 115,200 baud: the modem acknowledges a rate command, but the
-    link then breaks until the Next sets 115,200 again (`.http` does that at every start unless called
-    with `-x`).  Do not pick a higher rate in a program (e.g. `zxdb-dl`'s rate setting); programs that
-    raise the rate for a transfer need a core build whose bridge follows the Next's UART rate.
-  - The published core has 1 MB of RAM: Nexus 2.9 stops with "Not enough free memory" there and
-    needs a core build with 2 MB.  The multi-connection, UDP, server and passive receive modes
-    (Nexus, its Catalog and File Share, GetIt II) were tested only with unpublished builds (receive
-    flow control, rate following, 2 MB); with the published core they are untested.
+  **Which core build:** the network build of `next-k325t` tag `rig-2026-12-12` (1 MB) has neither of
+  the two network changes below; they are part of the network option (`ZXN_NET_ESP=1`) in
+  `next-k325t` tag `rig-2026-12-16` (generics `NET_ESP_FLOW` and `NET_ESP_BAUD`, both 1 by default).
+  - Receive flow control: without it the core pauses the modem only when the Next's software enables
+    hardware flow control (the system's `.http` does not); when the software stops reading for a
+    while, the core's 512-byte receive FIFO overflows and bytes are lost.  Seen on the board with the
+    `rig-2026-12-12` design: `.http -r` writing a 2.7 MB download to the card arrived 233-352 KB short;
+    downloads into memory up to 86 KB were exact.  Long downloads and downloads written to the card
+    while they arrive need a core build with `NET_ESP_FLOW=1` (next-k325t tag `rig-2026-12-16`).
+  - UART rate following: without it the bridge's bit rate is fixed at 115,200 baud; the modem
+    acknowledges a rate command, but the link then breaks until the Next sets 115,200 again (`.http`
+    does that at every start unless called with `-x`), so do not pick a higher rate in a program (e.g.
+    `zxdb-dl`'s rate setting) on such a build.  Programs that raise the rate for a transfer (Nexus File
+    Share) need a core build with `NET_ESP_BAUD=1` (next-k325t tag `rig-2026-12-16`).
+  - RAM: Nexus 2.9 stops with "Not enough free memory" on the 1 MB machine; it needs a core build with
+    `ZXN_RAM_KB=2048` (next-k325t tag `rig-2026-12-16`).  The multi-connection, UDP, server and
+    passive receive modes (Nexus, its Catalog and File Share, GetIt II) were tested on the board with
+    builds that have all three (2 MB, `NET_ESP_FLOW`, `NET_ESP_BAUD`); with the `rig-2026-12-12` build
+    they are untested.
 - **Library** (`rockchip/m65zxnlib.py`, `rockchip/m65zxncat.py`): when the folder
   `/root/m65/zxnext/library` exists when the modem starts, the modem answers the `zxdb-dl` app's API
   host itself (`API_HOST` in `m65zxncat.py`, port 80).  A search lists, in this order and as one list of
@@ -899,7 +902,7 @@ is gone after a power cycle.
   Online files are listed only when the Next can take them: a loadable format (`.tap .tzx .z80 .sna
   .snx .nex .dsk .trd .scl`, also as the one member of a zip), at most `M65_ZXN_LIBRARY_MAX_SIZE` bytes
   (default 163840: about the largest file proven with the app on another Next port; on this board with
-  the published core's design (its J12-card build), library downloads up to 86 KB were checked); the size in a line is the exact size served
+  the `rig-2026-12-12` design (its J12-card build), library downloads up to 86 KB were checked); the size in a line is the exact size served
   (the app compares them).  A search page takes a few seconds (sizes of zipped files are probed, in
   parallel over the two ZXDB mirrors, at most one request per second per host); meanwhile the modem
   sends CR LF, which the app's `.http` skips, so its no-data time-out does not run out.  Ids and
