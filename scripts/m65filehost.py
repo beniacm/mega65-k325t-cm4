@@ -30,7 +30,7 @@ import argparse, collections, datetime, hashlib, html, io, json, os, re, shlex, 
 import subprocess, sys, tempfile, time, unicodedata, urllib.error, urllib.parse, urllib.request, zipfile, zlib
 
 FILEHOST = "https://files.mega65.org/"
-UA = "Mozilla/5.0 (X11; Linux x86_64) generic-client"
+UA = "m65filehost/1.0 (MEGA65 card collection updater)"
 PACE_API = 0.6           # s between API requests (as the 3 Dec client)
 PACE_DL = 1.0            # s between download requests
 M65D_PORT, MON_PORT = 4511, 4510
@@ -442,7 +442,7 @@ def j12_guard(rig):
 
 # ====================================================================== the Filehost client
 class Filehost:
-    """POST to the public php endpoints (no login, generic client name), paced, stops on 403 / 429"""
+    """POST to the public php endpoints (no login, the client names itself m65filehost), paced, stops on 403 / 429"""
 
     def __init__(self):
         self.last = 0.0

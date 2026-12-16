@@ -85,7 +85,7 @@ ID_RANGES = {
 EXT_RANK = [".tap", ".tzx", ".z80", ".sna", ".snx", ".nex", ".dsk", ".trd", ".scl"]
 ZX_MACHINE_WORDS = ("ZX-Spectrum", "Pentagon", "Scorpion", "ATM", "ZX-Evolution", "ZX-UNO",
                     "Timex TC2048", "Timex Tx2068", "Baltic")
-NEXT_MACHINE = "ZX-Spectrum" + " Next"   # ZXInfo's machine type value for the Next (an API value)
+NEXT_MACHINE = "ZX-Spectrum Next"   # ZXInfo's machine type value for that machine (an API value, not our core's name)
 ZXINFO_MACHINES = ["ZXSPECTRUM", "PENTAGON", NEXT_MACHINE, "ATM", "ZX-Evolution", "Timex TC2048",
                    "Timex Tx2068"]
 ZXDB_OK = ("Available", "Never released - recovered")

@@ -657,8 +657,9 @@ catalogue files already on a card in that card's manifest; it writes only the lo
   one manifest per card (`cards/vol-<FAT serial>.json`: path, bytes, sha256, entry, version, date).
   Every file is written atomically.  An interrupted `apply` leaves a journal, and the next `apply`
   resumes it.  There is a log per run in `logs/`.
-- **Rules**: public entries only, no login.  The client name is generic, requests are paced
-  (0.6 s / 1 s), and the script stops on HTTP 403 / 429.  No ROM, core, bitstream, firmware or
+- **Rules**: public entries only, no login.  The client names itself (`m65filehost/1.0`), requests are paced
+  (0.6 s / 1 s), and the script stops on HTTP 403 / 429.  A first `fetch` from an empty state downloads the
+  whole filtered collection (at most `--budget-mb` per run, default 1000 MB): run it rarely.  No ROM, core, bitstream, firmware or
   release-package entries, no alternate-core software, no PC programs, no documents.  From each
   entry only what the MEGA65 can use is laid out: mountable images, their data files, loose
   programs packed into a D81.  Names are ASCII upper case and at most 31 characters, so the
