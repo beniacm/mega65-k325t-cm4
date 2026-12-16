@@ -1987,8 +1987,9 @@ def cmd_apply(a, st):
     t_start = time.time()
     ctx = card_report(a, st, dry=a.dry_run)
     rig, vol, m, res, lay = ctx["rig"], ctx["vol"], ctx["manifest"], ctx["res"], st.layout
-    if not m["files"]:
-        raise Fail("no manifest for card %s: run `adopt --host %s` first" % (vol, a.host), EXIT_RIG)
+    if not os.path.exists(st.p("cards", vol + ".json")):
+        raise Fail("no manifest for card %s: run `adopt --host %s` first (it records the collection files "
+                   "already there; on a card without them it records none)" % (vol, a.host), EXIT_RIG)
     ops = []
     for p in res["replace"] + res["add"]:
         ops.append({"op": "put", "path": p, "src": st.p(lay[p]["src"]), "size": lay[p]["size"],
