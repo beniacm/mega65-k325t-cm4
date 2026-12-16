@@ -11,6 +11,10 @@
                                     # USB keyboard at the module: Ctrl+Alt+F1 / F2 / F12 = core mega65 /
                                     # slot1 / toggle, Ctrl+Alt+F3 .. F8 = core NAME of the JTAG cores
                                     # marked @main in cores.conf, in file order
+   scripts/m65ctl.py x16 status     # X16 option builds: options, CPU running / selected, speed step, MHz
+   scripts/m65ctl.py x16 speed next # speed: <step>|<MHz>|max|min|next, at once (Ctrl+Alt+T: next)
+   scripts/m65ctl.py x16 cpu 816 reset   # CPU 02|816|toggle; with reset: waits until the machine runs
+                                    # again and prints the status (Ctrl+Alt+Shift+C: the other CPU + reset)
 Host via $M65_HOST (required)."""
 import json, os, socket, sys, time
 HOST = os.environ.get("M65_HOST") or sys.exit("set M65_HOST=<module> (the Linux module's address)")
@@ -39,6 +43,19 @@ def mon(cmd, wait=1.0):
             except socket.timeout:
                 pass
         return out.decode("latin-1")
+
+def x16_after_reset(r):
+    """`x16 cpu ... reset` was taken: wait (up to 5 s) for the selected CPU to run, print the status"""
+    want = "cpu=816" if "65C816 selected" in r else "cpu=02"
+    t0, s = time.time(), ""
+    while time.time() - t0 < 5.0:
+        time.sleep(0.25)
+        s = ctl("x16 status")
+        if want in s.split():
+            break
+    print(s)
+    return 0 if want in s.split() else 1
+
 
 def cores():
     r = ctl("cores")
@@ -107,3 +124,7 @@ if __name__ == "__main__":
         print(r)
         if args[0] == "core" and r.startswith("ok loading") and "--nowait" not in sys.argv:
             follow()
+        elif args[0] == "x16" and r.startswith("ok x16 cpu") and "machine reset" in r and "--nowait" not in sys.argv:
+            sys.exit(x16_after_reset(r))
+        elif args[0] == "x16" and r.startswith("err"):
+            sys.exit(1)

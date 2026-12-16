@@ -26,6 +26,8 @@ System keys (never passed to the core), Ctrl + Alt + ...:
     Insert = HDMI picture + keyboard: Linux (the Rockchip's own display, linux_fb) <-> MEGA65
     End = shut the Rockchip down safely; the MEGA65 screen says when it is safe to switch off
     K = the keyboard map (PC key -> MEGA65 key) on the HDMI output; any other key closes it
+    X16 core only (X16_SYSTEM_KEYS): T = the next CPU speed step, Shift+C (Ctrl+Alt+Shift+C) = the other
+    CPU (65C02 <-> 65C816) with a machine reset; elsewhere these keys go to the core as usual
 Mouse: Commodore 1351 in proportional mode on port 2 (all mice summed): the SID POTX/POTY
     values carry the position mod 64 (bits 6..1), left button = fire, right button = up.
     MOUSE_SCALE divides PC mouse counts (modern mice report far more counts than a 1351).
@@ -281,6 +283,14 @@ SYSTEM_KEYS = {111: "reset", 59: "core mega65", 60: "core slot1", 88: "core togg
 # With the keyboard released to Linux only these stay MEGA65 hotkeys (Linux sees every key too:
 # m65d voids Ctrl+Alt+Insert in the console keymap; Ctrl+Alt+End means nothing there)
 LINUX_FOCUS_KEYS = {110, 107}                                                       # Insert, End
+# System keys of the X16 core only (m65d `x16 ...`): code -> (action, Shift needed too).  On the other cores
+# these keys are ordinary keys.  Ctrl+Alt+C without Shift stays an X16 key: the CPU change resets the machine.
+X16_SYSTEM_KEYS = {20: ("x16 speed next", False),                                   # T
+                   46: ("x16 cpu toggle reset", True)}                              # Shift+C
+SHIFT_KEYS = {42, 54}
+# the modifiers the X16 sees released when a hotkey fires (they went to it as pressed) and that stay
+# muted until physically released, so the program sees no Ctrl / Alt / Shift / Win held from a hotkey
+X16_MUTE_KEYS = CTRL_KEYS | ALT_KEYS | SHIFT_KEYS | {125, 126}
 # The keyboard map on the HDMI output (m65d kbdmap, Ctrl+Alt+K; m65kbdmap.py draws it through the
 # Linux picture): the keyboard stays with the core.  The next key that is not a modifier closes the
 # map and is not sent (nor its autorepeat and release); modifiers go to the core as usual, and the
@@ -468,6 +478,7 @@ class InputHub:
         self.keylog = []                    # last key events (m65ctl keylog)
         self.held = {}                      # keycode -> release time (released early, held)
         self.sys_held = set()               # system keys swallowed while held
+        self.x16_mute = set()               # X16 core: modifiers released to it by a hotkey, muted until up
         self.mod_block = False              # a Ctrl+Alt hotkey fired: CTRL / ALT stay out of the
                                             # matrix until both are physically released, so
                                             # Ctrl+Alt+Del is a plain reset (no ALT = utility menu,
@@ -703,10 +714,20 @@ class InputHub:
             self._merge_keys()
         return True
 
+    def _sys_action(self, code):
+        """the action of a system key: SYSTEM_KEYS, on the X16 core also X16_SYSTEM_KEYS (None: not one)"""
+        if code in SYSTEM_KEYS:
+            return SYSTEM_KEYS[code]
+        x = X16_SYSTEM_KEYS.get(code) if getattr(self, "x16", False) else None
+        if x and (not x[1] or self.kbd_keys & SHIFT_KEYS):
+            return x[0]
+        return None
+
     def _sys_combo(self, code, val):
         """a system key with Ctrl+Alt held (press), or the release of one that was taken"""
-        return code in SYSTEM_KEYS and (val == 0 and code in self.sys_held or
-                                        val and self.kbd_keys & CTRL_KEYS and self.kbd_keys & ALT_KEYS)
+        if val == 0 or code in self.sys_held:   # (an autorepeat of a taken key stays taken too)
+            return code in self.sys_held
+        return bool(self.kbd_keys & CTRL_KEYS and self.kbd_keys & ALT_KEYS) and self._sys_action(code) is not None
 
     def _kbd_key(self, dev, code, val):
         self.keylog = (self.keylog + ["%d:%d" % (code, val)])[-20:]
@@ -727,6 +748,11 @@ class InputHub:
             # decoder; autorepeat (2) repeats the make code like a PS/2 keyboard's typematic
             self.zxn_q.append((code, val != 0))
             (dev.keys.add if val else dev.keys.discard)(code)
+        elif getattr(self, "x16", False) and code in self.x16_mute:
+            # a modifier released to the X16 when a hotkey fired: muted until it is physically released
+            if val == 0:
+                self.x16_mute.discard(code)
+            (dev.keys.add if val else dev.keys.discard)(code)
         elif getattr(self, "x16", False) and not self._sys_combo(code, val):
             # X16 core: every key (Caps Lock and Page Up included) as an IBM key number, as the
             # X16's SMC sends them; autorepeat (2) repeats the press like a PS/2 keyboard
@@ -742,11 +768,19 @@ class InputHub:
         elif self._sys_combo(code, val):
             if val == 1:
                 self.mod_block = True
-                if SYSTEM_KEYS[code] == "joyswap":
+                act = self._sys_action(code)
+                if act == "joyswap":
                     self.swap_ports()
                 else:
-                    self.actions.append(SYSTEM_KEYS[code])
+                    self.actions.append(act)
                 self.sys_held.add(code)
+                if getattr(self, "x16", False):
+                    # the X16 got the held modifiers as pressed: release them there now, mute the rest
+                    for k in sorted(self.kbd_keys & X16_MUTE_KEYS - self.x16_mute):
+                        r = m65x16.ibm_key(k, False)
+                        if r is not None:
+                            self.x16_q.append(r)
+                        self.x16_mute.add(k)
             elif val == 0:
                 self.sys_held.discard(code)
         elif val:                               # 1 = press, 2 = autorepeat
@@ -972,6 +1006,7 @@ class InputHub:
         self.zxn = core_id == zxnkeys.ZXN_CORE_ID       # Next: PS/2 set-2 bytes, its own PS/2 decoder
         self.ps2mouse = self.x16 or self.zxn            # PS/2 mouse counts (not the 1351 / Amiga path)
         self.x16_q = []
+        self.x16_mute = set()                           # X16: modifiers muted after a hotkey
         self.zxn_q = []
         self.x16_dx = self.x16_dy = self.x16_btn = 0
         self.zx, self.zy = Axis(), Axis()               # the Next: its own rate limit (counts 1:1)

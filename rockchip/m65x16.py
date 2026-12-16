@@ -7,11 +7,15 @@ Bridge frames (doc/bridge-x16.md, section "x16-k325t board top"):
      payload 01 ROM_WRITE addr[3] data   02 KEYS codes   03 MOUSE bytes   04 RTC_SET 7 x BCD
      05 PADS present + 4 x 2 bytes   06 NV_WRITE addr + bytes   07 NV_CLEAR   08 RAM_WRITE   09 HALT
      0A PEEK addr_hi addr_lo (interface version 5: 64 bytes of low RAM into STATUS 156..219)
+     0B CONFIG one byte (builds with X16_CPU816 / X16_TURBO only): b4 CPU select (65C816; taken at the next
+        machine reset), b2:0 CPU speed value (in effect at once; every machine reset clears it)
   STATUS 60 flags (b0 / b1 toggle per power-off / reset request, b2 NVRAM dirty, b3 ROM valid (kept
          across machine resets since interface version 2), b4 machine in reset, b5 waiting for the
          first ROM, b6 Linux picture shown), 61 free mailbox slots, 64 'X', 65 interface version,
          66-67 VSYNC count, 68-70 ROM bytes of the last load, 72..135 the NVRAM (64 bytes),
-         152-153 peek address echo, 154 peek count, 156..219 the peeked bytes (version 5)
+         152-153 peek address echo, 154 peek count, 156..219 the peeked bytes (version 5),
+         140 the last CONFIG byte, 141 b7 turbo option, b6 65C816 option, b4 the 65C816 runs, b3 overclock,
+         b2:0 the speed value in effect, 142 the CPU clock in effect in MHz (option builds; 0 otherwise)
 Nothing here writes the module's storage.  The ROM file is the user's (never in git)."""
 import collections, threading, time
 
@@ -289,6 +293,168 @@ class X16:
 
     def rtc(self, tm=None):
         self.put(rtc_payload(tm or time.localtime()))
+
+    # ---- CONFIG (builds with the X16_CPU816 / X16_TURBO options, doc/bridge-x16.md)
+    def cfg(self):
+        """STATUS 140..142 decoded, or None off the X16 core.  Builds without the options (and interface
+        versions before 6) read 0 there: no option."""
+        r = self.br.spi.xfer2([0x01, 0] + [0] * 143)[2:]
+        if bytes(r[0:2]) != b"Me" or r[52] != X16_CORE_ID or r[64] != ord("X"):
+            return None
+        last, s, mhz = (r[140], r[141], r[142]) if r[65] >= 6 else (0, 0, 0)
+        return {"turbo": bool(s & CFG_OPT_TURBO), "c816": bool(s & CFG_OPT_816), "is816": bool(s & CFG_IS816),
+                "oc": bool(s & CFG_OC), "step": s & 7, "mhz": mhz, "sel": (last >> 4) & 1, "last": last,
+                "flags": r[60]}
+
+    def cfg_put(self, val, step=None, timeout=0.2):
+        """one CONFIG byte; then STATUS until 140 echoes it (and, given step, 141 shows that step in effect
+        in two equal frames).  The cfg() of that frame, or None when the core did not show it in time."""
+        if not self.put(bytes([SUB_CONFIG, val & 0xFF]), timeout=timeout):
+            return None
+        t0 = time.monotonic()
+        prev = None
+        while time.monotonic() - t0 < timeout:
+            c = self.cfg()
+            if c is not None and c["last"] == val & 0xFF and (step is None or c["step"] == step):
+                if step is None or c == prev:
+                    return c
+                prev = c
+            else:
+                prev = None
+            time.sleep(0.001)
+        return None
+
+
+SUB_CONFIG = 0x0B
+CFG_OPT_TURBO, CFG_OPT_816, CFG_IS816, CFG_OC = 0x80, 0x40, 0x10, 0x08
+CFG_PROBE_STEPS = 5                 # speed values 0..4 (8 .. 40 MHz at most; the build clamps STATUS 142)
+CPU_NAMES = {0: "65C02", 1: "65C816"}
+CFG_USAGE = "err x16 status | speed [<step>|<MHz>|max|min|next] | cpu [02|816|toggle] [reset]"
+
+
+def cfg_options(c):
+    return ",".join(n for n, on in (("turbo", c["turbo"]), ("816", c["c816"])) if on) or "none"
+
+
+class Config:
+    """m65d's `x16` command and hotkeys: the CPU speed and the CPU select of the X16 core's option builds.
+    The step -> MHz table is the build's: probed once (STATUS 142 after each speed value, kept while the
+    MHz rises) at the first speed command and kept until forget() (core change, FPGA reconfiguration)."""
+
+    def __init__(self, x16, reset, log=print):
+        self.x16, self.reset, self.log = x16, reset, log
+        self.steps = None               # [MHz of step 0, 1, ...] of the loaded core, None = not probed
+
+    def forget(self):
+        self.steps = None
+
+    def probe(self, c):
+        """the step table: each speed value in turn (the select kept), its MHz read back; the speed in effect
+        before is restored.  None when a value did not take effect (machine in reset or halted)."""
+        base, orig, table = c["sel"] << 4, c["step"], []
+        try:
+            for s in range(CFG_PROBE_STEPS):
+                r = self.x16.cfg_put(base | s, step=s)
+                if r is None:
+                    return None
+                if table and r["mhz"] <= table[-1]:
+                    break
+                table.append(r["mhz"])
+        finally:
+            self.x16.cfg_put(base | orig, step=orig)
+        self.log("m65x16: speed steps of this build: %s MHz" % ",".join(str(m) for m in table))
+        return table
+
+    def text(self, c):
+        """the status fields (one line)"""
+        if c["turbo"] or c["c816"]:
+            return "options=%s cpu=%s next=%s step=%d mhz=%d steps=%s oc=%d" % (
+                cfg_options(c), "816" if c["is816"] else "02", "816" if c["sel"] else "02", c["step"], c["mhz"] or 8,
+                ",".join(str(m) for m in self.steps) if self.steps else ("8" if not c["turbo"] else "?"), c["oc"])
+        return "options=none (this X16 build has no speed / CPU option)"
+
+    def status_fields(self):
+        """for m65d `status`: ' x16cpu=02 x16mhz=8' on a build with an option, else ''"""
+        c = self.x16.cfg()
+        if c is None or not (c["turbo"] or c["c816"]):
+            return ""
+        return " x16cpu=%s x16mhz=%d" % ("816" if c["is816"] else "02", c["mhz"] or 8)
+
+    def command(self, rest):
+        a = rest.lower().split()
+        c = self.x16.cfg()
+        if c is None:
+            return "err x16: no answer from the X16 core"
+        verb = a[0] if a else "status"
+        if verb == "status":
+            return "ok x16 " + self.text(c)
+        if verb not in ("speed", "cpu"):
+            return CFG_USAGE
+        if not (c["turbo"] or c["c816"]):
+            return "err x16: this X16 build has no speed / CPU option"
+        return self.speed(c, a[1:]) if verb == "speed" else self.cpu(c, a[1:])
+
+    def speed(self, c, a):
+        if not c["turbo"]:
+            return "err x16 speed: this X16 build has no speed option (8 MHz only)"
+        if not a:
+            return "ok x16 speed step %d = %d MHz" % (c["step"], c["mhz"])
+        if self.steps is None:
+            self.steps = self.probe(c)
+            if self.steps is None:
+                return "err x16 speed: the speed steps could not be read (machine in reset or halted?); try again"
+            c = self.x16.cfg() or c
+        steps, arg = self.steps, a[0]
+        if arg == "next":
+            want = c["step"] + 1 if c["step"] + 1 < len(steps) else 0
+        elif arg in ("max", "turbo"):
+            want = len(steps) - 1
+        elif arg in ("min", "normal"):
+            want = 0
+        else:
+            try:
+                n = int(arg[:-3] if arg.endswith("mhz") else arg)
+            except ValueError:
+                return CFG_USAGE
+            if n >= 8:
+                if n not in steps:
+                    return "err x16 speed: %d MHz is not a step of this build (%s MHz)" % (
+                        n, ",".join(str(m) for m in steps))
+                want = steps.index(n)
+            elif 0 <= n < len(steps):
+                want = n
+            else:
+                return "err x16 speed: step %d is not in this build (steps 0..%d = %s MHz)" % (
+                    n, len(steps) - 1, ",".join(str(m) for m in steps))
+        r = self.x16.cfg_put((c["sel"] << 4) | want, step=want)
+        if r is None:
+            return "err x16 speed: step %d sent, not in effect (machine in reset or halted?)" % want
+        return "ok x16 speed step %d = %d MHz%s" % (want, r["mhz"], " (OVERCLOCK: fails static timing)" if r["oc"] else "")
+
+    def cpu(self, c, a):
+        reset = "reset" in a[1:]
+        if not a:
+            return "ok x16 cpu %s runs, %s selected for the next reset" % (
+                CPU_NAMES[int(c["is816"])], CPU_NAMES[c["sel"]])
+        w = {"02": 0, "65c02": 0, "816": 1, "65c816": 1, "toggle": None}.get(a[0], -1)
+        if w == -1 or any(x != "reset" for x in a[1:]):
+            return CFG_USAGE
+        if w is None:
+            w = 0 if c["is816"] else 1
+        if w == 1 and not c["c816"]:
+            return "err x16 cpu: this X16 build has no 65C816 (65C02 only)"
+        if c["c816"] and c["sel"] != w:
+            val = (w << 4) | (c["step"] & 7)        # the speed in effect is kept
+            if self.x16.cfg_put(val) is None:
+                return "err x16 cpu: the CONFIG byte was not taken"
+        name = CPU_NAMES[w]
+        if reset:
+            self.reset()
+            return "ok x16 cpu %s selected; machine reset (speed back to step 0)" % name
+        if bool(c["is816"]) == bool(w):
+            return "ok x16 cpu %s selected and running" % name
+        return "ok x16 cpu %s selected; takes effect at the next reset (now running: %s)" % (
+            name, CPU_NAMES[int(c["is816"])])
 
 
 def text_keys(text):

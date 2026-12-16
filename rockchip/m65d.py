@@ -84,6 +84,11 @@ Control: TCP port 4511, one text command per line, reply "ok ..."/"err ...":
     joyswap                    swap joystick ports 1 <-> 2 (pads and mouse; USB keyboard: Ctrl+Alt+J)
     latency [reset]            USB input event (kernel timestamp) -> INPUT register written:
                                p50/p90/p99/max per device kind, last 4000 updates
+    x16 status|speed ...|cpu ...   the X16 core's option builds (X16_TURBO / X16_CPU816): options, CPU
+                               running / selected, speed step and MHz; `speed <step|MHz|max|min|next>` at
+                               once; `cpu <02|816|toggle> [reset]` (the CPU changes only at a machine reset;
+                               reset = 8 MHz).  USB keyboard on the X16 core: Ctrl+Alt+T = next speed step,
+                               Ctrl+Alt+Shift+C = the other CPU + reset.  Builds without them: "no option"
 Run as root (spidev3.0 is root-only).
 """
 import argparse
@@ -369,6 +374,8 @@ class Daemon:
         self.x16 = m65x16.X16(self.br, os.environ.get("M65_X16_ROM", "/root/m65/x16/rom.bin"),
                               log=lambda m: print(m, flush=True))
         self.x16_retry = 0.0
+        # the option builds' CPU speed / CPU select (`x16` command, hotkeys); step table cached per core
+        self.x16cfg = m65x16.Config(self.x16, lambda: self.command("reset"), log=lambda m: print(m, flush=True))
         self.zxn = m65zxn.Next(self.br)          # Next-compatible core (core id 6)
         # its ESP modem on m65io's monitor pipe (bitstreams with STATUS 51 b1)
         self.esp = m65zxn.EspModem(self.args.mon_port, self.args.stats, log=lambda m: print(m, flush=True))
@@ -768,6 +775,7 @@ class Daemon:
     jtag_loaded = None          # (name, id) of the JTAG core whose bitstream runs now
     jtag_last = None            # the last load's outcome (dict) for `cores` / the viewer
     jtag_rate = None            # bytes/s of the last timed load (estimates)
+    x16cfg = m65x16.Config(None, lambda: None)   # (class default: test fixtures; __init__ makes the real one)
 
     CORE_IDS = {"mega65": 1, "c64": 2, "amiga": 3, "x16": 5}
     CORE_NAMES = {1: "mega65", 2: "c64", 3: "amiga", 4: "vixen32", 5: "x16", 6: "next"}
@@ -1332,6 +1340,8 @@ class Daemon:
             return
         if act == "reset":
             self.command("reset")
+        elif act.startswith("x16 "):            # X16 core hotkeys (m65input.X16_SYSTEM_KEYS)
+            print("m65d: hotkey: " + self.command(act), flush=True)
         elif act.startswith("core "):
             print("m65d: " + self.switch_core(act.split()[1]), flush=True)
 
@@ -1669,7 +1679,7 @@ class Daemon:
                 "x16prg=%d" % self.x16_feature("prg"), "x16keys=type,key,keys,pckeys", "pckeys=5",
                 "x16nmi=%d" % self.x16_feature("nmi"), "x16pads=1",
                 "x16nvram=1", "x16peek=%d" % self.x16_feature("peek"), "x16state=1", "x16keylog=1",
-                "x16cardpath=rest", "corelist=1", "jtag=" + ("cable" if cable_present() else "nocable"),
+                "x16cardpath=rest", "x16cfg=1", "corelist=1", "jtag=" + ("cable" if cable_present() else "nocable"),
                 "zxn=" + ",".join(sorted(list(m65zxn.zxnkeys.SPECIAL) + ["hard_reset"])),
                 "zxncard=" + ("ls,df,get,put,rm,mkdir" if m65zxncard else "none")])
         if cmd == "x16peek":
@@ -1695,6 +1705,11 @@ class Daemon:
             except (ValueError, RuntimeError) as e:
                 return "err x16state: %s" % e
             return "ok x16state %s (%s)" % (state, detail)
+        if cmd == "x16":
+            # the option builds' CPU speed and CPU select (m65x16.Config)
+            if self.core != m65x16.X16_CORE_ID:
+                return "err x16: the X16 core is not running (core %s)" % self.CORE_NAMES.get(self.core, self.core)
+            return self.x16cfg.command(rest)
         if cmd == "x16keylog":
             # the last 32 IBM key numbers sent to core 5: JSON [{"t", "code", "key", "up", "src"}]
             import json as _json
@@ -1741,7 +1756,8 @@ class Daemon:
             return m65x16card.command(card, rest, self.x16_hold, lambda: self.core == m65x16.X16_CORE_ID)
         if cmd == "status":
             st = self.br.status()
-            return ("ok " + " ".join("%s=%s" % kv for kv in st.items()) + " " + self.io_stats()
+            x = self.x16cfg.status_fields() if self.core == m65x16.X16_CORE_ID else ""
+            return ("ok " + " ".join("%s=%s" % kv for kv in st.items()) + x + " " + self.io_stats()
                     + " inputs=" + self.inp.describe())
         if cmd == "temps":
             return "ok " + self.temps()
@@ -2049,6 +2065,7 @@ class Daemon:
                 self.rtc_repeat = True
             reconf = down is not None and self.last_down is not None and down > self.last_down
             if reconf:                                # the FPGA's INPUT register is zero again
+                self.x16cfg.forget()                  # (another bitstream: its own speed steps)
                 self.sent = None
                 self.input_dirty = True
             self.follow_rate(down)
@@ -2062,6 +2079,7 @@ class Daemon:
                 self.x16_step(now)
             if c is not None and c != self.core:
                 self.x16_pc_order, self.x16_pc_repeat = [], None      # the viewer's pckeys set
+                self.x16cfg.forget()
                 self.zxn.reset_state()
                 if self.core is not None:
                     self.kbdmap_close("core change")
