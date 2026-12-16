@@ -27,16 +27,16 @@ The combination running on the reference rig (Radxa CM3), tested together:
 
 | part | version |
 |---|---|
-| this repository | tag `rig-2026-12-12b` (this table only: slot 0 build with the reset fix; files as in `rig-2026-12-12a`); `rig-2026-12-12a` (adds the Next-compatible core's network modem `m65esp.py`, m65d starting it, `zxn esp on\|off`; daemons below); `rig-2026-12-12` (adds the 54 / 81 MHz freezer patch; daemons as in `rig-2026-12-11b`); `rig-2026-12-11b` (adds the Next-compatible core and JTAG loads through a Digilent cable; `rig-2026-12-11a` fixed the switch from the MEGA65 to flash slot 1, which tag `rig-2026-12-11` cannot do with this slot 0 build) |
+| this repository | tag `rig-2026-12-16` (adds: the X16 core's CPU speed / CPU select controls, Ctrl+Alt+F3 .. F8 for JTAG cores, the viewer's mouse on the Next-compatible core and power control, the ESP modem's multi-connection, UDP, server and passive receive modes, the Next-compatible core's library for `zxdb-dl`, `scripts/m65filehost.py`; daemons below); `rig-2026-12-12b` (this table only: slot 0 build with the reset fix; files as in `rig-2026-12-12a`); `rig-2026-12-12a` (adds the Next-compatible core's network modem `m65esp.py`, m65d starting it, `zxn esp on\|off`; daemons below); `rig-2026-12-12` (adds the 54 / 81 MHz freezer patch; daemons as in `rig-2026-12-11b`); `rig-2026-12-11b` (adds the Next-compatible core and JTAG loads through a Digilent cable; `rig-2026-12-11a` fixed the switch from the MEGA65 to flash slot 1, which tag `rig-2026-12-11` cannot do with this slot 0 build) |
 | MEGA65 core, flash slot 0 | `mega65-core-k325t-cm4` tag `rig-2026-12-12a` (built at commit `db3bff373` with the pinned command in that repository's README, section "81 MHz turbo"), target `qmtech-k325t-cm4-radxacm3` with the 40.5 / 81 MHz CPU clock switch, an overclock that fails static timing at 81 MHz (tested on two boards, no guarantee on others), and with the fix for a machine reset during traffic to the VERA-compatible extension (configuration data 7,860,276 bytes as `m65flash.py` counts, md5 2c71c326d48472cca328e98d2c9e0c1b, read back from flash slot 0 of both boards). The builds before it, all without that fix: tag `rig-2026-12-12` (the first 40.5 / 81 MHz build, at commit `191cac6d2`, md5 a1ce6ac65b0ef5f2c1c0c1e059e16559), tag `rig-2026-12-11` (40.5 / 54 MHz, meets timing, the choice for a board not tested at 81 MHz; built at commit `5ba87f7cf`; without the module picture, with the VERA-compatible extension and its turbo access mode, both off by default; md5 0321529f85efb33da51f398d729342ab), tag `rig-2026-12-10` (the extension without the turbo access mode, md5 fdc3e79fbead5c88e371069e8aff479f), tag `rig-2026-12-09` (without the extension, md5 5237d38eaaa010c16e8a27d713164bb7) |
 | MEGA65 freezer | `FREEZER.M65` with the 54 / 81 MHz entry (for both slot 0 builds), `patches/freezer/` (md5 ddcde5b73b564334cd6c93d1adf35ad2; the 54 MHz-only one before: e13de3bdda774c422dcc94b6aaf8cf4a) |
 | Second Reality X16 for the MEGA65 (`2RX16M65.D81`, `REALITY.M65`) | [`beniacm/2RX16`](https://github.com/beniacm/2RX16) tag `rig-2026-12-10`, built with `make blob TARGET=m65 GIT_REV=e70f262c` (`REALITY.M65` sha256 489536e2..., loader `SECOND.M65` sha256 70d1806e...) |
 | Another World for the MEGA65 (`AW65.D81`; data file `ANOTHER.M65` built from your own copy of the MS-DOS version) | [`beniacm/anotherx16`](https://github.com/beniacm/anotherx16) commit `b2ae508`, built with `make TARGET=m65 d81`; the native version for the stock MEGA65 core (no extension needed): release `m65-native-v0.1` of the same repository |
-| X16 core, flash slot 1 | `x16-k325t` tag `rig-2026-12-09` (bitstream "t4b": 1 MB banked RAM, no module picture; configuration data md5 d5f293f85196e603fff9ada848a8cd85, X16 interface version 6) |
-| Next-compatible core, loaded over JTAG | [`beniacm/next-k325t`](https://github.com/beniacm/next-k325t) tag `rig-2026-12-12`, network build (`ZXN_NET_ESP=1`, machine id 0x1A; configuration data md5 c8d5388207bef4f97d530fe57308f8b5; boots 3 of 3; the same design with machine id 0x0A boots 10 of 10 and fetched files with `.http` byte-exact).  Without the network option: tag `rig-2026-12-11` (machine id 0x1A; configuration data md5 6931c6ea3dd29daaf4328200735a504e; boots 10 of 10 under two placements).  With a real microSD card in J12 (`ZXN_SD_J12=1`): see that repository |
+| X16 core, flash slot 1 | [`beniacm/x16-k325t`](https://github.com/beniacm/x16-k325t) tag `rig-2026-12-16`: both CPUs (65C02 / 65C816, chosen from the module, in effect at a reset) and CPU speed 8 / 16 / 24 / 32 MHz in one bitstream, built with `X16_CPU816=1 X16_TURBO=1 X16_TURBO_K=4`; configuration data md5 2fb66f46745fe7ec916b6e05d452aa6f, X16 interface version 6; starts as 65C02 at 8 MHz; in flash slot 1 of both boards since 2026-12-16.  Before it: tag `rig-2026-12-09` (bitstream "t4b": 1 MB banked RAM, no module picture, no speed / CPU option; configuration data md5 d5f293f85196e603fff9ada848a8cd85) |
+| Next-compatible core, loaded over JTAG | [`beniacm/next-k325t`](https://github.com/beniacm/next-k325t) tag `rig-2026-12-12`, network build (`ZXN_NET_ESP=1`, machine id 0x1A; configuration data md5 c8d5388207bef4f97d530fe57308f8b5; boots 3 of 3; the same design with machine id 0x0A boots 10 of 10 and fetched files with `.http` byte-exact).  Without the network option: tag `rig-2026-12-11` (machine id 0x1A; configuration data md5 6931c6ea3dd29daaf4328200735a504e; boots 10 of 10 under two placements).  With a real microSD card in J12 (`ZXN_SD_J12=1`): see that repository.  Some modem features of this repository need core changes that are not in the published core yet ("Next-compatible core", Network) |
 | C64 core (optional, slot 1 instead of the X16) | `c64mega65-k325t-cm4` branch `qmtech-k325t-cm4`, commit `88c11ff`, `K325T/build.sh radxacm3` |
 | module OS | Radxa Debian 12 image `radxa-cm3-rpi-cm4-io_bookworm_kde_r2`, kernel 6.1.84-18-rk2410-nocsf |
-| daemons (md5 prefixes) | `m65d.py` 556aa3e7, `m65input.py` 5639f084, `m65io.c` 7796b9d8, `m65kbdmap.py` 9081578f, `m65x16.py` 9b59f857, `m65x16card.py` decb1927, `x16/x16part.py` a354bfd8, `m65jtag.py` 801b9298, `m65cores.py` cf38cd07, `m65zxn.py` a6ca7913, `zxnkeys.py` 51468a18, `m65zxncard.py` 6474f1f7, `m65esp.py` 16ddf9b3 |
+| daemons (md5 prefixes, tag `rig-2026-12-16`) | `m65d.py` 352b4111, `m65input.py` e7e4bb7f, `m65io.c` 7796b9d8, `m65kbdmap.py` 113372a6, `m65x16.py` a1e1e8c7, `m65x16card.py` decb1927, `x16/x16part.py` a354bfd8, `m65jtag.py` 801b9298, `m65cores.py` 00351810, `m65zxn.py` 6dd217d1, `zxnkeys.py` 51468a18, `m65zxncard.py` 6474f1f7, `m65esp.py` 1b2ddf73, `m65zxnlib.py` 4a0c5bd8, `m65zxncat.py` 43b8043c |
 
 ## Not in this repository
 
@@ -304,6 +304,11 @@ Stream a log to the PC to keep it: `ssh root@<module> tail -F /run/m65/m65d.log 
 `err ...`); `scripts/m65ctl.py mon <cmd>` talks to the MEGA65 serial monitor (TCP 4510).  The host is
 `$M65_HOST` (required: `export M65_HOST=<module>`).
 
+**No authentication.**  m65d (TCP 4511) and m65io (TCP 4510) listen on all of the module's addresses:
+anyone who reaches them can type, read and write the machine's memory, switch and load cores, change
+card files and shut the module down.  Run the rig on a trusted LAN only.  The modem of the
+Next-compatible core opens a further port only while a Next program runs a server (Network, below).
+
 | command | does |
 |---|---|
 | `status`, `temps` | bridge status + m65io counters; module and FPGA temperatures |
@@ -364,7 +369,7 @@ Hotkeys (Ctrl+Alt+key; not passed to the core):
 | Ctrl+Alt+Shift+C | `x16 cpu toggle reset` | X16 core only: the other CPU, with a machine reset |
 
 Ctrl+Alt+F3, F4, … F8 are the JTAG cores marked `@main` in `cores.conf`, in file order; a key without
-such a core does nothing.  After a hotkey, CTRL and ALT stay out of the matrix until both are released.  Cursor up/left reach
+such a core does nothing.  The keyboard map (Ctrl+Alt+K) does not list Ctrl+Alt+T and Ctrl+Alt+Shift+C.  After a hotkey, CTRL and ALT stay out of the matrix until both are released.  Cursor up/left reach
 the MEGA65 both as its dedicated keys and as RIGHT SHIFT + DOWN/RIGHT in the matrix.  On the Amiga
 core the map follows the menu's keyboard mode; on the X16 core the keys go to the core as PC key
 numbers.
@@ -505,17 +510,19 @@ transfers, for the MEGA65 core, the X16 core and the Next-compatible core (its v
   tool first (the job ends with "stopped by Reset").  A card job that resets the machine waits for
   READY; if the card boots the MEGA65 menu system it leaves the menu with `/` and types NEW first.
   - `POST /pause?s=N` releases the devices for N seconds, for a test that needs the raw device.
-- **Security: no authentication.** Bind it to a LAN address only, never to a public interface.
+- **Security: no authentication.** For a trusted LAN only: bind it to a LAN address, never to a public interface.
   - Anyone who can reach the port can:
     - type on, reset and core-switch the machines, and move their mouse;
     - upload files (size-capped, into the spool), run any program on the MEGA65 or X16;
     - copy, overwrite and delete files on their SD cards. The MEGA65's system files are refused:
-      `MEGA65.ROM`, `MEGA65.D81`, `*.M65`, `*.COR`, `*.BIT`.
+      `MEGA65.ROM`, `MEGA65.D81`, `*.M65`, `*.COR`, `*.BIT`;
+    - with the power options: shut the module down, cut and restore the rig's power.
   - Nothing reaches a shell on the PC:
     - the tools get argument lists only;
     - file names are limited to letters, digits and `. _ -` (no paths, no leading `.` or `-`);
     - card paths are checked part by part;
-    - only a fixed set of m65d commands is sent.
+    - only a fixed set of m65d commands is sent;
+    - the power commands are the ones given on the command line; a request only picks on, off or cut.
 
 ## HDMI outputs
 
@@ -849,8 +856,8 @@ is gone after a power cycle.
   (espat driver, `.http`, `.tcpping`, the WiFi set-up program) then reaches the LAN and the internet
   through the module: joining a network always succeeds and stores nothing; single- and multi-connection
   TCP (AT+CIPMUX=1, link ids 0-4: Nexus's socket layer, its Catalog), UDP client links (Nexus's clock:
-  NTP), AT+PING (timed as a TCP connection to port 80), the rate commands (AT+UART_CUR acknowledged:
-  the bitstream's bridge follows the rate the Next sets), no TLS.  Server mode (AT+CIPSERVER, e.g.
+  NTP), AT+PING (timed as a TCP connection to port 80), the rate commands (AT+UART_CUR and AT+UART_DEF
+  acknowledged), no TLS.  Server mode (AT+CIPSERVER, e.g.
   Nexus File Share): the module listens on its LAN address on the port the program asks for, only while
   the program has its server on, and accepts private addresses only; no password is added: **anyone on
   the LAN can reach what the Next program serves while it runs** (`M65_ZXN_ESP_SERVER=0`: server mode
@@ -864,6 +871,22 @@ is gone after a power cycle.
   Tested on one board (December 2026): the system's `.http` fetching a 16 KB file from a LAN web server,
   byte-exact; other network programs (WiFi set-up, `.tcpping`, `.nxtp`, NXtel, terminals) untested.
   With the modem stopped (`zxn esp off`) `.http` creates an empty file and hangs until a soft reset.
+  **Limits of the published core** (`next-k325t` tag `rig-2026-12-12`; the changes below are in that
+  repository's work but not published yet):
+  - No receive flow control towards the modem unless the Next's software enables hardware flow
+    control (the system's `.http` does not): when the software stops reading for a while, the core's
+    512-byte receive FIFO overflows and bytes are lost.  Seen on the board: `.http -r` writing a
+    2.7 MB download to the card arrived 233-352 KB short; downloads into memory up to 86 KB were
+    exact.  Long downloads and downloads written to the card while they arrive need a core build with
+    the receive flow control.
+  - The bridge's bit rate is fixed at 115,200 baud: the modem acknowledges a rate command, but the
+    link then breaks until the Next sets 115,200 again (`.http` does that at every start unless called
+    with `-x`).  Do not pick a higher rate in a program (e.g. `zxdb-dl`'s rate setting); programs that
+    raise the rate for a transfer need a core build whose bridge follows the Next's UART rate.
+  - The published core has 1 MB of RAM: Nexus 2.9 stops with "Not enough free memory" there and
+    needs a core build with 2 MB.  The multi-connection, UDP, server and passive receive modes
+    (Nexus, its Catalog and File Share, GetIt II) were tested only with unpublished builds (receive
+    flow control, rate following, 2 MB); with the published core they are untested.
 - **Library** (`rockchip/m65zxnlib.py`, `rockchip/m65zxncat.py`): when the folder
   `/root/m65/zxnext/library` exists when the modem starts, the modem answers the `zxdb-dl` app's API
   host itself (`API_HOST` in `m65zxncat.py`, port 80).  A search lists, in this order and as one list of
@@ -875,7 +898,8 @@ is gone after a power cycle.
   trees).
   Online files are listed only when the Next can take them: a loadable format (`.tap .tzx .z80 .sna
   .snx .nex .dsk .trd .scl`, also as the one member of a zip), at most `M65_ZXN_LIBRARY_MAX_SIZE` bytes
-  (default 163840, the largest size proven with the app); the size in a line is the exact size served
+  (default 163840: about the largest file proven with the app on another Next port; on this board with
+  the published core's design (its J12-card build), library downloads up to 86 KB were checked); the size in a line is the exact size served
   (the app compares them).  A search page takes a few seconds (sizes of zipped files are probed, in
   parallel over the two ZXDB mirrors, at most one request per second per host); meanwhile the modem
   sends CR LF, which the app's `.http` skips, so its no-data time-out does not run out.  Ids and
@@ -975,7 +999,7 @@ From the browser viewer: start it with `--power-on-cmd CMD --power-off-cmd CMD [
 or OFF).  The page then has "Power off" / "Power on" and the state (on, off, shutting down,
 starting, unknown); one power action at a time, the same state on every page, the steps in the
 power log (click the state).  Power off (confirmed on the page) asks m65d `poweroff`, waits until
-the module no longer answers ping (`--power-ping-cmd`, default `ping -c 1 -W 1`): at least 5 failed
+the module no longer answers ping (`--power-ping-cmd`, default `ping -n -q -c 1 -W 1 {host}`, `{host}` = `--m65`): at least 5 failed
 pings in a row, 1 s apart, and at least 20 s after the request; only then it runs the off command.
 If m65d does not take the request, or the module still answers 120 s later, the plug stays on and
 the page says why.  "Cut power anyway" appears only while m65d does not answer (module hung or
