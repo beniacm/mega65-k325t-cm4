@@ -621,6 +621,57 @@ The [mega65-tools](https://github.com/MEGA65/mega65-tools) reach the board like 
   after every reset, with `ETHLOAD.M65` on the card; then `etherload --discover`,
   `mega65_ftp -e -c "dir" -c "exit"`.  The module itself cannot reach the MEGA65 over Ethernet.
 
+### Updating the Filehost collection on the card
+
+`scripts/m65filehost.py` keeps the MEGA65 software from the public
+[Filehost](https://files.mega65.org) on the MEGA65's card up to date.  It runs again at any time.
+Python standard library only; `7z` is needed only for non-zip archives.  It needs mega65-tools'
+`mega65_ftp` (`--ftp` or `M65_FTP`) and root ssh to the module.
+
+```
+export M65_FILEHOST_STATE=<state folder> M65_HOST=<module> M65_FTP=<mega65_ftp>
+scripts/m65filehost.py plan             # listing -> new / newer version / removed entries, downloads
+scripts/m65filehost.py fetch            # download, unpack, lay out (only what the plan needs)
+scripts/m65filehost.py apply --dry-run  # the card's adds / replacements / left files
+scripts/m65filehost.py apply            # write them (mega65_ftp), then CATALOG.TXT
+scripts/m65filehost.py verify           # read back the manifest's files (--sample N)
+```
+
+`status [--host]` summarises the state and the card.  `scan --host` prints the card's directory.
+`import --from DIR` starts a state from a one-shot catalogue folder.  `adopt --host` records the
+catalogue files already on a card in that card's manifest; it writes only the local state.
+
+- **State** (one folder): listing snapshots, details and version lists per entry, downloads
+  (`dl/<entry>/<version>/`), unpacked trees, `layout.json` + `tree/` (the laid-out card files) and
+  one manifest per card (`cards/vol-<FAT serial>.json`: path, bytes, sha256, entry, version, date).
+  Every file is written atomically.  An interrupted `apply` leaves a journal, and the next `apply`
+  resumes it.  There is a log per run in `logs/`.
+- **Rules**: public entries only, no login.  The client name is generic, requests are paced
+  (0.6 s / 1 s), and the script stops on HTTP 403 / 429.  No ROM, core, bitstream, firmware or
+  release-package entries, no alternate-core software, no PC programs, no documents.  From each
+  entry only what the MEGA65 can use is laid out: mountable images, their data files, loose
+  programs packed into a D81.  Names are ASCII upper case and at most 31 characters, so the
+  freezer lists them.  An entry with several files gets its own folder under GAMES, DEMOS, APPS,
+  GFX, MUSIC, DEV, UTILS or MISC.  Existing paths stay stable: a new version reuses its old names.
+  Entries whose packages put files in the card root (MOS65, CMOS, SIMON65, SC65) and the intro
+  collection are not updated automatically: `fetch` lists them for a review.
+- **Card**: writes go through `mega65_ftp` only, which allocates every file contiguously as
+  mounted images need.  Before every write batch the script checks that `sd image` answers
+  `sd=image ... bus=0`.  After the run it sets `sd auto` (`--sd-after`).  The script reads the
+  card read-only on the module, through the file m65io serves, with the daemons running.  It
+  replaces or deletes a file only when the card's manifest lists it and its sha256 on the card
+  is unchanged.  A file the user changed, or any other file, is left alone and reported.  System
+  files (`MEGA65.ROM`, `MEGA65.D81`, `*.M65`, ...) are never written.  Files that are no longer
+  wanted (older versions under another name, entries removed from the Filehost) stay on the card
+  and are listed; `apply --delete` removes the unchanged ones.  After every batch the written
+  files are read back (sha256, images contiguous).  After the run, all other files must have the
+  same name, size, date and content as before.
+- `CATALOG.TXT` in the card's root lists what the collection put on the card: title, version,
+  date, author, category, one line of description, paths.  `apply` rewrites it.
+- An image file instead of a card (`/root/m65/card.img`) works the same way: m65d's `img=` names it.
+- Exit codes: 0 done, 1 error, 2 usage, 3 Filehost refused, 4 differences found, 5 rig not ready,
+  130 interrupted.
+
 ## MEGA65 ROM
 
 `scripts/make_rom.sh <910828.bin> <patch.zip>` → `sdimage/extra/MEGA65.ROM`:
@@ -928,6 +979,7 @@ build, load and run on the MEGA65 via `m65run`, K = `m65doc`), cc65 2.19 built b
 | `scripts/program.sh [file.bit]` | JTAG load (`scripts/jtag/`: Vivado batch scripts, `setup_jtag_udev.sh`, `sysmon.tcl`, `boot_from_flash.tcl`) |
 | `scripts/make_rom.sh`, `scripts/rom_rtcpatch.py` | MEGA65 ROM |
 | `scripts/sd_populate.sh`, `scripts/make_sdimage.sh` | card image files |
+| `scripts/m65filehost.py` | Filehost collection on the MEGA65's card: plan, fetch, apply, verify |
 | `scripts/capture.sh`, `scripts/m65shot.py` | HDMI capture; MEGA65 text screen rendered from the monitor without the dongle |
 | `scripts/smoke_test.sh` | JTAG load, boot, typing, joystick, capture |
 | `scripts/plugd.py`, `scripts/plugd.service` | smart-plug power-off |
@@ -946,6 +998,8 @@ The PC scripts take the module's address from `M65_HOST`: set it (`export M65_HO
   `sim/bt656/tb_bt656_video.v` (Icarus Verilog, run line in its header).
 - m65io against a bridge model: `rockchip/iotest/run_tests.py`, `rockchip/disktest/run.sh`.
 - `m65flash.py boot`: `rockchip/test_m65flash_boot.py`.
+- `scripts/m65filehost.py`: `scripts/test_m65filehost.py` (planning rules, names, D81 writer, the card reader
+  on a FAT32 image; uses mkfs.fat + mtools when present).
 - m65d's picture modes: `rockchip/test_m65d_hdmi.py` (fake bridge, fake DRM connectors, the real
   input hub and key map renderer).
 - Amiga menu and m65d: `rockchip/lxshell/test_lxcore.py`, `test_lxshell.py`, `test_machine.py`,
