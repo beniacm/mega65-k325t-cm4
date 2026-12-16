@@ -324,6 +324,7 @@ class Catalogue(unittest.TestCase):
                               "description": "<p>A chess game.</p> More text."},
                        "p2": {"title": "Old Tool", "gone": "2026-12-16", "category": "Tool", "type": "Tool"}}
         files = {"GAMES/CHESS65.D81": {"publicid": "p1", "versionid": "v3", "size": 819200},
+                 "GAMES/CHESS-OLD.D81": {"publicid": "p1", "versionid": "v1", "version": "1.0", "size": 819200},
                  "UTILS/OLD.D81": {"publicid": "p2", "versionid": "v1", "size": 819200},
                  "CATALOG.TXT": {"kind": "generated", "size": 1}}
         t = fh.catalogue_text(St, files, "2026-12-16 12:00:00")
@@ -331,6 +332,8 @@ class Catalogue(unittest.TestCase):
         self.assertIn("Game/Board.  A chess game.", t)
         self.assertIn("GAMES/CHESS65.D81", t)
         self.assertIn("(no longer on the Filehost)", t)
+        self.assertRegex(t, r"GAMES/CHESS-OLD.D81 +819200  \(older version v1.0, left on the card\)")
+        self.assertRegex(t, r"GAMES/CHESS65.D81 +819200\r\n")
         self.assertNotIn("CATALOG.TXT ", t)
         self.assertTrue(t.endswith("\r\n"))
         t.encode("ascii")

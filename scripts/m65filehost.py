@@ -1237,6 +1237,14 @@ class State:
             write_json(path, j)
 
 
+def remember(st, path, meta):
+    """every file content ever laid out at a path (adopt accepts any of them as ours)"""
+    k = st.s.setdefault("known", {}).setdefault(path, [])
+    if not any(x["sha256"] == meta["sha256"] for x in k):
+        k.append({f: meta.get(f) for f in ("sha256", "size", "publicid", "versionid", "title", "author",
+                                           "version", "original")})
+
+
 def layout_meta(r, path, src_abs, orig, state):
     return {"publicid": r["publicid"], "versionid": r.get("versionid", ""), "title": r["title"],
             "author": r.get("author", ""), "version": r.get("version", ""), "original": orig,
@@ -1307,6 +1315,8 @@ def cmd_import(a, st):
             "listing": os.path.join("listings", stamp + ".json"), "listing_date": stamp,
             "generated_known": known}
     st._layout = layout
+    for p, m in layout.items():
+        remember(st, p, m)
     st.save_layout()
     st.save()
     LOG("state written: %d entries (%d included), %d laid-out files (%s)" % (
@@ -1632,6 +1642,7 @@ def cmd_fetch(a, st):
         for src, rel, orig in placements:
             link_or_copy(src, st.p("tree", rel))
             lay[rel] = layout_meta(rec, rel, st.p("tree", rel), base + ("" if orig == base else " :: " + orig), st)
+            remember(st, rel, lay[rel])
         rec.update(card_files=[rel for _, rel, _ in placements], dropped=dropped, dup_of=dup_of, placement=note)
         st.entries[pid] = rec
         st.save_layout()
@@ -1713,15 +1724,14 @@ def catalogue_text(st, files, when):
             r = st.entries.get(pid, {})
             fv = files[by[pid][0]]
             title = r.get("title") or fv.get("title") or pid
-            ver = fv.get("version") or r.get("version", "")
+            ver = r.get("version") or fv.get("version", "")
             L.append("%s%s%s%s" % (title, ("  v" + ver) if ver else "",
                                    ("  (" + r["published"] + ")") if r.get("published") else "",
                                    ("  - " + r["author"]) if r.get("author") else ""))
             notes = []
             if r.get("gone"):
                 notes.append("no longer on the Filehost")
-            elif r.get("versionid") and fv.get("versionid") and fv["versionid"] != r["versionid"]:
-                notes.append("older version; the Filehost has v%s" % r.get("version"))
+            old = lambda v: bool(r.get("versionid") and v.get("versionid") and v["versionid"] != r["versionid"])
             cat = html.unescape("%s/%s" % (r.get("category", ""), r.get("type", ""))) if r.get("category") else ""
             d = oneline(r.get("description", ""))
             if cat or d:
@@ -1729,7 +1739,9 @@ def catalogue_text(st, files, when):
             if notes:
                 L.append("    (" + "; ".join(notes) + ")")
             for p in sorted(by[pid], key=str.upper):
-                L.append("    %-50s %9d" % (p, files[p]["size"]))
+                v = files[p]
+                L.append("    %-50s %9d%s" % (p, v["size"], ("  (older version%s, left on the card)" % (
+                    " v" + v["version"] if v.get("version") else "")) if old(v) else ""))
         L.append("")
     return "\r\n".join(ascii_fold(l) for l in L) + "\r\n"
 
@@ -1784,24 +1796,28 @@ def cmd_adopt(a, st):
     st.need()
     rig = Rig(a.host, device=a.device)
     lay = st.layout
-    s = rig.scan(sorted(set(lay) | set(GENERATED)))
+    kn = st.s.get("known", {})
+    s = rig.scan(sorted(set(lay) | set(kn) | set(GENERATED)))
     vol, card = card_id(s), card_index(s)
     m = st.manifest(vol)
     known = st.s.get("generated_known", {})
     adopted, foreign, prot, absent = [], [], [], []
-    for p, meta in sorted(lay.items()):
+    for p in sorted(set(lay) | set(kn)):
         c = card.get(p.upper())
+        cands = ([lay[p]] if p in lay else []) + kn.get(p, [])
+        meta = next((x for x in cands if c is not None and c.get("sha256") == x["sha256"]), None)
         if c is None:
-            absent.append(p)
+            if p in lay:
+                absent.append(p)
         elif protected(p):
             prot.append(p)
-        elif c.get("sha256") == meta["sha256"]:
+        elif meta is not None:
             if c["path"] not in m["files"]:
                 m["files"][c["path"]] = man_rec(meta, c["path"], c, "adopted")
                 adopted.append(c["path"])
         else:
             foreign.append(p)
-            m["foreign"][p] = {"card_sha256": c.get("sha256"), "layout_sha256": meta["sha256"], "date": now_iso()}
+            m["foreign"][p] = {"card_sha256": c.get("sha256"), "date": now_iso()}
     for g in GENERATED:
         c = card.get(g)
         if c and c.get("sha256") in known.get(g, []) and c["path"] not in m["files"]:
