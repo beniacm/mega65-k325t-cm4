@@ -8,12 +8,24 @@ and ordinary UDP sockets on the host (no root needed).
   RX: this host broadcasts UDP to port 6566; the frame must appear in the MEGA65's RX buffer
       ($D6E1.5 = frame received; a 0->1 EDGE on $D6E1.1 releases the shown buffer and
       shows the next frame at $FFDE800: 2-byte header, then the frame).
+The frame's source address and the broadcast assume a /24 LAN: $M65_ETH_SRC, $M65_ETH_BCAST override.
 """
 import os, re, socket, struct, sys, time
 
 HOST = os.environ.get("M65_HOST") or sys.exit("set M65_HOST=<module> (the Linux module's address)")
 MAC = bytes.fromhex("02654D454741")           # locally administered: 02:65:'M''E''G''A'
-M65_IP = "192.168.1.65"                        # source IP we put into the test frame
+
+
+def lan_addresses(host):
+    """(source IP for the test frame, LAN broadcast): $M65_ETH_SRC / $M65_ETH_BCAST, else .65 and .255
+    of the /24 of this host's address towards the module"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect((host, 4510))                    # no packet: only picks the route
+        net = s.getsockname()[0].rsplit(".", 1)[0]
+    return os.environ.get("M65_ETH_SRC", net + ".65"), os.environ.get("M65_ETH_BCAST", net + ".255")
+
+
+M65_IP, LAN_BCAST = lan_addresses(HOST)         # source IP we put into the test frame; RX test target
 
 
 def mon(cmd, wait=0.4):
@@ -101,7 +113,7 @@ def main():
         # sending: each $D6E1.1 write frees the shown buffer and shows the next frame.
         for _ in range(5):
             next_frame()
-        tx.sendto(marker, ("192.168.1.255", 6566))
+        tx.sendto(marker, (LAN_BCAST, 6566))
         time.sleep(0.3)
         for _ in range(4):                          # walk the received frames
             next_frame()                            # show next received frame
